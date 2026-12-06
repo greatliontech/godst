@@ -49,6 +49,9 @@ func dstPageCacheResize(fd int32, size int64)
 //go:linkname dstPageCacheMap runtime.dstPageCacheMap
 func dstPageCacheMap(fd int32, n uintptr, prot int32) uintptr
 
+//go:linkname dstPageCacheMapAnon runtime.dstPageCacheMapAnon
+func dstPageCacheMapAnon(n uintptr, prot int32) uintptr
+
 //go:linkname dstPageCacheUnmap runtime.dstPageCacheUnmap
 func dstPageCacheUnmap(base, n uintptr, state uint8)
 
@@ -70,6 +73,9 @@ func dstPageCacheNextData(fd int32, off, size int64) (dataOff, holeOff int64, ok
 
 //go:linkname dstPageCacheProtect runtime.dstPageCacheProtect
 func dstPageCacheProtect(base, n uintptr, prot int32) bool
+
+//go:linkname dstPageCacheDontNeed runtime.dstPageCacheDontNeed
+func dstPageCacheDontNeed(base, n uintptr) bool
 
 //go:linkname dstPageCacheResetRegion runtime.dstPageCacheResetRegion
 func dstPageCacheResetRegion()

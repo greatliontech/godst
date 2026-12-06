@@ -80,6 +80,11 @@ func dstFutexResolve(addr *uint32) (dstFutexKey, syscall.Errno, bool) {
 	if !handled || errno != 0 {
 		return dstFutexKey{}, errno, handled
 	}
+	if entry.node == nil {
+		// Shared FUTEX_WAIT/FUTEX_WAKE is modeled only on MAP_SHARED file pages;
+		// private anonymous memory meets the fence like non-mapping addresses.
+		return dstFutexKey{}, 0, false
+	}
 	mapStart, _, errno := dstMMapRange(entry.data)
 	if errno != 0 {
 		return dstFutexKey{}, errno, true

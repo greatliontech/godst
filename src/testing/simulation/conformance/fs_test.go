@@ -595,6 +595,105 @@ func fsMmapProbe(slot, length int) op {
 	}
 }
 
+// fsMmapProtNoneDontNeedProbe exercises MAP_SHARED PROT_NONE + Mprotect +
+// MADV_DONTNEED against the slot's open file and records the resulting error
+// or post-hint byte hash.
+func fsMmapProtNoneDontNeedProbe(slot, length int) op {
+	return op{
+		name: fmt.Sprintf("mmap-prot-none-dontneed(slot %d, %d bytes)", slot, length),
+		run: func(w *world) outcome {
+			f := slotFile(w, slot)
+			if f == nil {
+				return outcome{Err: nilSlot, N: -1}
+			}
+			data, err := syscall.Mmap(int(f.Fd()), 0, length, syscall.PROT_NONE, syscall.MAP_SHARED)
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			if err := syscall.Mprotect(data, syscall.PROT_READ); err != nil {
+				_ = syscall.Munmap(data)
+				return outcome{Err: errClass(err), N: -1}
+			}
+			if err := syscall.Madvise(data, syscall.MADV_DONTNEED); err != nil {
+				_ = syscall.Munmap(data)
+				return outcome{Err: errClass(err), N: -1}
+			}
+			h := contentHash(data)
+			if err := syscall.Munmap(data); err != nil {
+				return outcome{Err: errClass(err), N: -1, State: h}
+			}
+			return outcome{N: -1, State: h}
+		},
+	}
+}
+
+// fsAnonMmapProbe exercises MAP_PRIVATE|MAP_ANON (including PROT_NONE,
+// MAP_NORESERVE, Mprotect transitions, MADV_DONTNEED page-rounding across
+// RW/RO/PROT_NONE, and error errnos) identically on the host and in sim.
+func fsAnonMmapProbe() op {
+	return op{
+		name: "mmap-anon-private-dontneed",
+		run: func(_ *world) outcome {
+			const page = 4096
+			var parts []string
+			for _, bad := range []struct {
+				tag   string
+				off   int64
+				len   int
+				prot  int
+				flags int
+			}{
+				{"zero", 0, 0, syscall.PROT_READ, syscall.MAP_PRIVATE | syscall.MAP_ANON},
+				{"unaligned", 1, page, syscall.PROT_READ, syscall.MAP_PRIVATE | syscall.MAP_ANON},
+				{"notype", 0, page, syscall.PROT_READ, syscall.MAP_ANON},
+				{"bothtypes", 0, page, syscall.PROT_READ, syscall.MAP_PRIVATE | syscall.MAP_SHARED | syscall.MAP_ANON},
+			} {
+				_, err := syscall.Mmap(-1, bad.off, bad.len, bad.prot, bad.flags)
+				parts = append(parts, bad.tag+"="+errClass(err))
+			}
+
+			b, err := syscall.Mmap(-1, page, 2*page, syscall.PROT_NONE, syscall.MAP_PRIVATE|syscall.MAP_ANON|syscall.MAP_NORESERVE)
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			if err := syscall.Mprotect(b, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
+				_ = syscall.Munmap(b)
+				return outcome{Err: errClass(err), N: -1}
+			}
+			for i := range b {
+				b[i] = byte(0x30 + (i % 13))
+			}
+			// Sub-page MADV_DONTNEED rounds up to 4096, zeroing page 0 while preserving page 1.
+			if err := syscall.Madvise(b[:7], syscall.MADV_DONTNEED); err != nil {
+				_ = syscall.Munmap(b)
+				return outcome{Err: errClass(err), N: -1}
+			}
+			parts = append(parts, "p0="+contentHash(b[:page]), "p1="+contentHash(b[page:]))
+
+			// MADV_DONTNEED under PROT_NONE zeroes page 1; re-enabling PROT_READ observes zeros.
+			if err := syscall.Mprotect(b[page:], syscall.PROT_NONE); err != nil {
+				_ = syscall.Munmap(b)
+				return outcome{Err: errClass(err), N: -1}
+			}
+			if err := syscall.Madvise(b[page:], syscall.MADV_DONTNEED); err != nil {
+				_ = syscall.Munmap(b)
+				return outcome{Err: errClass(err), N: -1}
+			}
+			if err := syscall.Mprotect(b[page:], syscall.PROT_READ); err != nil {
+				_ = syscall.Munmap(b)
+				return outcome{Err: errClass(err), N: -1}
+			}
+			parts = append(parts, "p1z="+contentHash(b[page:]))
+			parts = append(parts, "unalign-madv="+errClass(syscall.Madvise(b[1:page], syscall.MADV_DONTNEED)))
+			parts = append(parts, "part-unmap="+errClass(syscall.Munmap(b[:page:page])))
+			if err := syscall.Munmap(b); err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			return outcome{N: -1, State: strings.Join(parts, ",")}
+		},
+	}
+}
+
 // dnMmap probes mmap on the null device (host: ENODEV).
 func dnMmap(slot int) op {
 	return op{
@@ -978,7 +1077,12 @@ func fsCoverageOps() []op {
 	mm := track(fsOpen("mapped", os.O_RDWR|os.O_CREATE, 0o644, true))
 	add(fsWrite(mm, pat(4096, 9)))
 	add(fsMmapProbe(mm, 4096))
+	add(fsMmapProtNoneDontNeedProbe(mm, 4096))
 	add(fsClose(mm))
+	mmWO := track(fsOpen("mapped", os.O_WRONLY, 0, true))
+	add(fsMmapProtNoneDontNeedProbe(mmWO, 4096)) // EACCES: write-only fd lacks FMODE_READ
+	add(fsClose(mmWO))
+	add(fsAnonMmapProbe())
 
 	// O_SYNC write path (commit semantics are unobservable without a
 	// crash; the differential arm pins the call shape and counts).

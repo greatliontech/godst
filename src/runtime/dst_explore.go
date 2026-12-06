@@ -128,6 +128,7 @@ const (
 // only forgoes an interleaving). goyield requeues the current G and reschedules
 // through dstFindRunnable, so the seam never runs a blocked G; soundness is
 // inherited from Seq 5 unchanged.
+//
 //go:nosplit
 func dstYieldAccess(addr, size uintptr, write bool, filter bool, allowKernel bool, pc uintptr) {
 	gp := getg()
@@ -394,6 +395,19 @@ func dstCoarseDep(id uintptr, write bool) {
 		return
 	}
 	dstYieldAccess(id, 1, write, false, true, sys.GetCallerPC())
+}
+
+// dstCoarseRangeDep is the byte-span form of dstCoarseDep for simulated VM
+// operations (munmap, mprotect, anonymous MADV_DONTNEED) whose effect covers
+// [addr, addr+size) of a mapping rather than a single opaque handle pointer.
+//
+//go:linkname dstCoarseRangeDep
+//go:nosplit
+func dstCoarseRangeDep(addr, size uintptr, write bool) {
+	if addr == 0 || size == 0 {
+		return
+	}
+	dstYieldAccess(addr, size, write, false, true, sys.GetCallerPC())
 }
 
 // dstCoarseRecord attaches an additional coarse dependency identity to the
@@ -679,6 +693,7 @@ const (
 // and assignment makes a sim-candidate-without-an-index unrepresentable.
 // The sim bubble's own drain and root ARE members and keep their
 // access/edge-path seqs.
+//
 //go:nosplit
 func dstEnsureSeq(gp *g) uint64 {
 	if !gp.dstSimG {
@@ -1131,6 +1146,7 @@ func dstCommitAccess(gp *g, seq uint64, addr, size uintptr, write bool, pc uintp
 // filtered) access commits inline with no reschedule, so announce order == commit
 // order and it is logged at dstAccessYield (step = dstScheduleStep). Allocation-free;
 // the dstScheduledSelect caller runs under sched.lock, so this must not allocate.
+//
 //go:nosplit
 func dstRecordAccess(seq uint64, addr, size uintptr, write bool, pc uintptr, count uint64, step int) {
 	if dstAccLogN < len(dstAccLogSeq) {

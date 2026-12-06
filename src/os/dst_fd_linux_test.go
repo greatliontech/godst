@@ -2505,3 +2505,269 @@ func TestDSTFSVirtualFDFlockReleasedWithProcessUnderMapping(t *testing.T) {
 		}
 	})
 }
+
+func TestDSTMmapAnonPrivateProtNoneAndDontNeed(t *testing.T) {
+	const page = 4096
+	runOnce := func() uintptr {
+		var firstAddr uintptr
+		simulation.Run(7, func() {
+			simulation.Host("h", func() {
+				// Disk quota of 0 blocks must never block anonymous RAM mappings.
+				simulation.LimitDisk("h", 0)
+				defer simulation.UnlimitDisk("h")
+
+				// 1. Reserve 3 pages with PROT_NONE (lazy-commit arena idiom).
+				b, err := syscall.Mmap(-1, 0, 3*page, syscall.PROT_NONE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+				if err != nil {
+					t.Fatalf("Mmap(MAP_PRIVATE|MAP_ANON, PROT_NONE): %v", err)
+				}
+				firstAddr = uintptr(unsafe.Pointer(&b[0]))
+
+				// 2. Upgrade pages 0..1 to RW, populate non-zero bytes.
+				if err := syscall.Mprotect(b[:2*page], syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
+					t.Fatalf("Mprotect(RW): %v", err)
+				}
+				for i := range b[:2*page] {
+					b[i] = 0xa5
+				}
+
+				// 3. Sub-page MADV_DONTNEED [:5] zaps the entire first 4096-byte page
+				// and leaves page 1 intact.
+				if err := syscall.Madvise(b[:5], syscall.MADV_DONTNEED); err != nil {
+					t.Fatalf("Madvise(MADV_DONTNEED [:5]): %v", err)
+				}
+				for i, got := range b[:page] {
+					if got != 0 {
+						t.Fatalf("page 0 byte %d after sub-page MADV_DONTNEED = %#x, want 0", i, got)
+					}
+				}
+				if b[page] != 0xa5 || b[2*page-1] != 0xa5 {
+					t.Fatalf("page 1 altered by page 0 MADV_DONTNEED: %#x, %#x", b[page], b[2*page-1])
+				}
+
+				// 4. MADV_DONTNEED on a PROT_READ page zeroes it while keeping PROT_READ;
+				// MADV_DONTNEED on a PROT_NONE page zeroes it so re-enabling PROT_READ reads 0.
+				for i := range b[:2*page] {
+					b[i] = 0x5c
+				}
+				if err := syscall.Mprotect(b[:page], syscall.PROT_READ); err != nil {
+					t.Fatalf("Mprotect(RO): %v", err)
+				}
+				if err := syscall.Madvise(b[:page], syscall.MADV_DONTNEED); err != nil {
+					t.Fatalf("Madvise(MADV_DONTNEED) on RO page: %v", err)
+				}
+				if b[0] != 0 || b[page-1] != 0 {
+					t.Fatalf("RO page after MADV_DONTNEED = (%#x, %#x), want (0, 0)", b[0], b[page-1])
+				}
+				if err := syscall.Mprotect(b[page:2*page], syscall.PROT_NONE); err != nil {
+					t.Fatalf("Mprotect(PROT_NONE) page 1: %v", err)
+				}
+				if r1, _, e := syscall.Syscall(syscall.SYS_MADVISE, uintptr(unsafe.Pointer(&b[page])), page, syscall.MADV_DONTNEED); r1 != 0 || e != 0 {
+					t.Fatalf("raw SYS_MADVISE(MADV_DONTNEED) on PROT_NONE page = (%#x, %v), want (0, 0)", r1, e)
+				}
+				if err := syscall.Mprotect(b[page:2*page], syscall.PROT_READ); err != nil {
+					t.Fatalf("Mprotect(PROT_READ) page 1: %v", err)
+				}
+				if b[page] != 0 || b[2*page-1] != 0 {
+					t.Fatalf("PROT_NONE page after MADV_DONTNEED + Mprotect(RO) = (%#x, %#x), want (0, 0)", b[page], b[2*page-1])
+				}
+
+				// 5. Unaligned MADV_DONTNEED, partial Munmap, and fenced shared FUTEX on anon memory.
+				if err := syscall.Madvise(b[1:page], syscall.MADV_DONTNEED); !errors.Is(err, syscall.EINVAL) {
+					t.Fatalf("unaligned Madvise(MADV_DONTNEED) = %v, want EINVAL", err)
+				}
+				if err := syscall.Munmap(b[:page:page]); !errors.Is(err, syscall.EINVAL) {
+					t.Fatalf("partial anon Munmap = %v, want EINVAL", err)
+				}
+				expectDSTRawSyscallPanic(t, func() {
+					syscall.Syscall6(syscall.SYS_FUTEX, uintptr(unsafe.Pointer(&b[0])), 0, 0, 0, 0, 0)
+				})
+				if err := syscall.Munmap(b); err != nil {
+					t.Fatalf("Munmap anon: %v", err)
+				}
+
+				// 6. MAP_NORESERVE, page-aligned nonzero/negative offsets, and ignored fd on MAP_ANON,
+				// plus deterministic refusals for unaligned offset, bad flags, and write-only prot.
+				for _, tc := range []struct {
+					name  string
+					fd    int
+					off   int64
+					prot  int
+					flags int
+					want  syscall.Errno
+				}{
+					{"noreserve", -1, 0, syscall.PROT_READ | syscall.PROT_WRITE, syscall.MAP_PRIVATE | syscall.MAP_ANON | syscall.MAP_NORESERVE, 0},
+					{"aligned-pos-off", -1, page, syscall.PROT_READ, syscall.MAP_PRIVATE | syscall.MAP_ANON, 0},
+					{"aligned-neg-off", -1, -page, syscall.PROT_READ, syscall.MAP_PRIVATE | syscall.MAP_ANON, 0},
+					{"ignored-fd", 99999, 0, syscall.PROT_READ, syscall.MAP_PRIVATE | syscall.MAP_ANON, 0},
+					{"unaligned-off", -1, 1, syscall.PROT_READ, syscall.MAP_PRIVATE | syscall.MAP_ANON, syscall.EINVAL},
+					{"shared-anon", -1, 0, syscall.PROT_READ, syscall.MAP_SHARED | syscall.MAP_ANON, syscall.EINVAL},
+					{"missing-type", -1, 0, syscall.PROT_READ, syscall.MAP_ANON, syscall.EINVAL},
+					{"both-types", -1, 0, syscall.PROT_READ, syscall.MAP_PRIVATE | syscall.MAP_SHARED | syscall.MAP_ANON, syscall.EINVAL},
+					{"write-only-prot", -1, 0, syscall.PROT_WRITE, syscall.MAP_PRIVATE | syscall.MAP_ANON, syscall.EACCES},
+					{"exec-prot", -1, 0, syscall.PROT_READ | syscall.PROT_EXEC, syscall.MAP_PRIVATE | syscall.MAP_ANON, syscall.EACCES},
+				} {
+					m, err := syscall.Mmap(tc.fd, tc.off, page, tc.prot, tc.flags)
+					if tc.want == 0 {
+						if err != nil {
+							t.Fatalf("%s: Mmap = %v, want nil", tc.name, err)
+						}
+						if err := syscall.Munmap(m); err != nil {
+							t.Fatalf("%s: Munmap = %v", tc.name, err)
+						}
+					} else if !errors.Is(err, tc.want) {
+						t.Fatalf("%s: Mmap = %v, want %v", tc.name, err, tc.want)
+					}
+				}
+			})
+
+			// 7. MAP_SHARED file PROT_NONE (O_RDWR, O_RDONLY, and O_WRONLY EACCES) +
+			// non-destructive MADV_DONTNEED on dirty MAP_SHARED pages.
+			simulation.Host("h", func() {
+				if err := os.WriteFile("/shared", []byte("abcd"), 0o644); err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+				fRW, err := os.OpenFile("/shared", os.O_RDWR, 0)
+				if err != nil {
+					t.Fatalf("OpenFile RW: %v", err)
+				}
+				defer fRW.Close()
+				fRO, err := os.Open("/shared")
+				if err != nil {
+					t.Fatalf("Open RO: %v", err)
+				}
+				defer fRO.Close()
+				fWO, err := os.OpenFile("/shared", os.O_WRONLY, 0)
+				if err != nil {
+					t.Fatalf("OpenFile WO: %v", err)
+				}
+				defer fWO.Close()
+
+				if _, err := syscall.Mmap(int(fWO.Fd()), 0, page, syscall.PROT_NONE, syscall.MAP_SHARED); !errors.Is(err, syscall.EACCES) {
+					t.Fatalf("O_WRONLY MAP_SHARED PROT_NONE = %v, want EACCES", err)
+				}
+				mRO, err := syscall.Mmap(int(fRO.Fd()), 0, 4, syscall.PROT_NONE, syscall.MAP_SHARED)
+				if err != nil {
+					t.Fatalf("O_RDONLY MAP_SHARED PROT_NONE: %v", err)
+				}
+				if err := syscall.Mprotect(mRO, syscall.PROT_READ|syscall.PROT_WRITE); !errors.Is(err, syscall.EACCES) {
+					t.Fatalf("O_RDONLY PROT_NONE -> RW = %v, want EACCES", err)
+				}
+				if err := syscall.Mprotect(mRO, syscall.PROT_READ); err != nil {
+					t.Fatalf("O_RDONLY PROT_NONE -> RO: %v", err)
+				}
+				if string(mRO) != "abcd" {
+					t.Fatalf("mRO = %q, want abcd", mRO)
+				}
+				_ = syscall.Munmap(mRO)
+
+				mRW, err := syscall.Mmap(int(fRW.Fd()), 0, 4, syscall.PROT_NONE, syscall.MAP_SHARED)
+				if err != nil {
+					t.Fatalf("O_RDWR MAP_SHARED PROT_NONE: %v", err)
+				}
+				if err := syscall.Mprotect(mRW, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
+					t.Fatalf("O_RDWR PROT_NONE -> RW: %v", err)
+				}
+				mRW[0] = 'Z'
+				if err := syscall.Madvise(mRW, syscall.MADV_DONTNEED); err != nil {
+					t.Fatalf("MAP_SHARED MADV_DONTNEED: %v", err)
+				}
+				if string(mRW) != "Zbcd" {
+					t.Fatalf("MAP_SHARED bytes after MADV_DONTNEED = %q, want Zbcd", mRW)
+				}
+				_ = syscall.Munmap(mRW)
+			})
+		})
+		return firstAddr
+	}
+	a1 := runOnce()
+	a2 := runOnce()
+	if a1 == 0 || a1 != a2 {
+		t.Fatalf("anonymous Mmap address across identical seeds = (%#x, %#x), want equal non-zero", a1, a2)
+	}
+}
+
+func TestDSTMmapAnonHardwareFaults(t *testing.T) {
+	const page = 4096
+	t.Run("anon initial PROT_NONE read faults", func(t *testing.T) {
+		faultShapeInProcess(t,
+			func(t *testing.T) func() {
+				b, err := syscall.Mmap(-1, 0, page, syscall.PROT_NONE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+				if err != nil {
+					t.Fatalf("Mmap: %v", err)
+				}
+				return func() {
+					pcSinkOS.Store(uint32(b[0]))
+				}
+			},
+			func(died, recovered, peerRan bool, _ error) {
+				if !died || recovered || !peerRan {
+					t.Errorf("anon PROT_NONE read: died=%v recovered=%v peerRan=%v, want true/false/true", died, recovered, peerRan)
+				}
+			})
+	})
+	t.Run("shared file initial PROT_NONE read faults", func(t *testing.T) {
+		faultShapeInProcess(t,
+			func(t *testing.T) func() {
+				if err := os.WriteFile("/fnone", make([]byte, page), 0o644); err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+				f, err := os.Open("/fnone")
+				if err != nil {
+					t.Fatalf("Open: %v", err)
+				}
+				b, err := syscall.Mmap(int(f.Fd()), 0, page, syscall.PROT_NONE, syscall.MAP_SHARED)
+				f.Close()
+				if err != nil {
+					t.Fatalf("Mmap: %v", err)
+				}
+				return func() {
+					pcSinkOS.Store(uint32(b[0]))
+				}
+			},
+			func(died, recovered, peerRan bool, _ error) {
+				if !died || recovered || !peerRan {
+					t.Errorf("shared PROT_NONE read: died=%v recovered=%v peerRan=%v, want true/false/true", died, recovered, peerRan)
+				}
+			})
+	})
+	t.Run("anon PROT_READ write faults", func(t *testing.T) {
+		faultShapeInProcess(t,
+			func(t *testing.T) func() {
+				b, err := syscall.Mmap(-1, 0, page, syscall.PROT_READ, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+				if err != nil {
+					t.Fatalf("Mmap: %v", err)
+				}
+				pcSinkOS.Store(uint32(b[0]))
+				return func() {
+					b[0] = 1
+				}
+			},
+			func(died, recovered, peerRan bool, _ error) {
+				if !died || recovered || !peerRan {
+					t.Errorf("anon PROT_READ write: died=%v recovered=%v peerRan=%v, want true/false/true", died, recovered, peerRan)
+				}
+			})
+	})
+	t.Run("anon munmap then read faults", func(t *testing.T) {
+		faultShapeInProcess(t,
+			func(t *testing.T) func() {
+				b, err := syscall.Mmap(-1, 0, page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+				if err != nil {
+					t.Fatalf("Mmap: %v", err)
+				}
+				b[0] = 9
+				if err := syscall.Munmap(b); err != nil {
+					t.Fatalf("Munmap: %v", err)
+				}
+				return func() {
+					pcSinkOS.Store(uint32(b[0]))
+				}
+			},
+			func(died, recovered, peerRan bool, _ error) {
+				if !died || recovered || !peerRan {
+					t.Errorf("anon post-Munmap read: died=%v recovered=%v peerRan=%v, want true/false/true", died, recovered, peerRan)
+				}
+			})
+	})
+}

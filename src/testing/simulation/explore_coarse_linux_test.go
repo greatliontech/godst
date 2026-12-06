@@ -10,6 +10,7 @@ import (
 	"os"
 	"syscall"
 	"testing"
+	"testing/synctest"
 )
 
 // Coarse cross-process dependency model acceptance (exploration.md,
@@ -301,5 +302,150 @@ func TestDSTExploreCoarseFlockCloseRelease(t *testing.T) {
 	t.Logf("schedules=%d exhausted=%v uninstrumented=%v outcomes=%v", res.Schedules, res.Exhausted, res.Uninstrumented, outcomes)
 	if !outcomes["blocked"] || !outcomes["granted"] {
 		t.Fatalf("close-release order not explored both ways: outcomes %v", outcomes)
+	}
+}
+
+// TestDSTExploreVMRangeOrder verifies that dstMadvise(MADV_DONTNEED),
+// dstMprotect, and dstMunmap announce their full 4 KiB-aligned byte span via
+// dstCoarseRangeDep rather than only &data[0]: with synctest.Wait() parking
+// the coordinator without channel sync announces, the ONLY conflict between the
+// two worker goroutines is loadWord at offset page+100 vs the VM range op on
+// [page, page+8) (or [0, 2*page) for Munmap), exploring both interleavings in
+// exact exhaustion.
+func TestDSTExploreVMRangeOrder(t *testing.T) {
+	if !dstBuilt() {
+		t.Skip("requires -tags dst")
+	}
+	if !dstRaceEnabledFP() {
+		t.Skip("requires -tags dst -race: atomic loads on mapped pages are instrumented by the dst-race compiler mode")
+	}
+	const page = 4096
+	const sentinel = uint32(0x5a5a5a5a)
+
+	t.Run("madvise-dontneed", func(t *testing.T) {
+		const maxRuns = 100
+		var outcomes [maxRuns]uint32
+		var hasOutcome [maxRuns]bool
+		runs := 0
+		sut := func() error {
+			idx := runs
+			runs++
+			b, err := syscall.Mmap(-1, 0, 2*page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+			if err != nil {
+				return err
+			}
+			word := (*uint32)(mmapWordPtr(b[page+100:]))
+			storeWord(word, sentinel)
+
+			go func() {
+				outcomes[idx] = loadWord(word)
+				hasOutcome[idx] = true
+			}()
+			go func() {
+				if err := syscall.Madvise(b[page:page+8], syscall.MADV_DONTNEED); err != nil {
+					panic(err)
+				}
+			}()
+			synctest.Wait()
+			return nil
+		}
+		res := ExploreWith(1, ExploreOptions{Mode: DPOR, MaxSchedules: maxRuns}, sut)
+		if len(res.Failures) > 0 {
+			t.Fatalf("unexpected failures: %+v", res.Failures)
+		}
+		if !res.Exhausted {
+			t.Fatalf("expected exhausted DPOR sweep, got %+v", res)
+		}
+		var seenPre, seenPost bool
+		for i := range runs {
+			if !hasOutcome[i] {
+				t.Fatalf("run %d recorded no outcome", i)
+			}
+			switch outcomes[i] {
+			case sentinel:
+				seenPre = true
+			case 0:
+				seenPost = true
+			default:
+				t.Fatalf("run %d unexpected word value %#x", i, outcomes[i])
+			}
+		}
+		if !seenPre || !seenPost {
+			t.Fatalf("MADV_DONTNEED range conflict did not explore both orders: seenPre=%v seenPost=%v (schedules=%d)", seenPre, seenPost, res.Schedules)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		op   func(b []byte) error
+	}{
+		{
+			name: "mprotect-none",
+			op: func(b []byte) error {
+				return syscall.Mprotect(b[page:page+8], syscall.PROT_NONE)
+			},
+		},
+		{
+			name: "munmap",
+			op: func(b []byte) error {
+				return syscall.Munmap(b)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const maxRuns = 100
+			var outcomes [maxRuns]uint32
+			var survived [maxRuns]bool
+			runs := 0
+			sut := func() error {
+				idx := runs
+				runs++
+				Host("h", func() {
+					go Process("victim", func() {
+						b, err := syscall.Mmap(-1, 0, 2*page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+						if err != nil {
+							panic(err)
+						}
+						word := (*uint32)(mmapWordPtr(b[page+100:]))
+						storeWord(word, sentinel)
+
+						go func() {
+							outcomes[idx] = loadWord(word)
+							survived[idx] = true
+						}()
+						go func() {
+							if err := tc.op(b); err != nil {
+								panic(err)
+							}
+						}()
+						select {}
+					})
+				})
+				synctest.Wait()
+				CrashHost("h")
+				return nil
+			}
+			res := ExploreWith(1, ExploreOptions{Mode: DPOR, MaxSchedules: maxRuns}, sut)
+			if len(res.Failures) > 0 {
+				t.Fatalf("unexpected failures: %+v", res.Failures)
+			}
+			if !res.Exhausted {
+				t.Fatalf("expected exhausted DPOR sweep, got %+v", res)
+			}
+			var seenSurvived, seenFaulted bool
+			for i := range runs {
+				if survived[i] {
+					if outcomes[i] != sentinel {
+						t.Fatalf("run %d survived %s read %#x, want %#x", i, tc.name, outcomes[i], sentinel)
+					}
+					seenSurvived = true
+				} else {
+					seenFaulted = true
+				}
+			}
+			if !seenSurvived || !seenFaulted {
+				t.Fatalf("%s range conflict did not explore both orders: seenSurvived=%v seenFaulted=%v (schedules=%d)", tc.name, seenSurvived, seenFaulted, res.Schedules)
+			}
+		})
 	}
 }

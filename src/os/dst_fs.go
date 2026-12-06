@@ -1839,6 +1839,9 @@ func dstKernelRaceAcquire(addr unsafe.Pointer)
 //go:linkname dstCoarseDep runtime.dstCoarseDep
 func dstCoarseDep(id uintptr, write bool)
 
+//go:linkname dstCoarseRangeDep runtime.dstCoarseRangeDep
+func dstCoarseRangeDep(addr, size uintptr, write bool)
+
 //go:linkname dstCoarseRecord runtime.dstCoarseRecord
 func dstCoarseRecord(id uintptr, write bool)
 

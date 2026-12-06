@@ -107,7 +107,73 @@ func dstMMapRange(data []byte) (uintptr, uintptr, syscall.Errno) {
 	return start, end, 0
 }
 
+func dstMMapAlignedLen(n uintptr) uintptr {
+	if n > ^uintptr(0)-(dstMMapPageSize-1) {
+		return n
+	}
+	return (n + dstMMapPageSize - 1) &^ (dstMMapPageSize - 1)
+}
+
+func dstMMapProtValid(prot int) bool {
+	return prot == syscall.PROT_NONE || prot == syscall.PROT_READ || prot == syscall.PROT_READ|syscall.PROT_WRITE
+}
+
+func dstAnonMmap(offset int64, length int, prot int, flags int) ([]byte, syscall.Errno, bool) {
+	if !dstFSActive() {
+		return nil, 0, false
+	}
+	if length <= 0 {
+		return nil, syscall.EINVAL, true
+	}
+	// Linux ksys_mmap_pgoff requires offset_in_page(offset) == 0 before
+	// ignoring pgoff and fd on MAP_ANONYMOUS.
+	if offset&(dstMMapPageSize-1) != 0 {
+		return nil, syscall.EINVAL, true
+	}
+	if flags&^syscall.MAP_NORESERVE != syscall.MAP_PRIVATE|syscall.MAP_ANON {
+		return nil, syscall.EINVAL, true
+	}
+	if !dstMMapProtValid(prot) {
+		return nil, syscall.EACCES, true
+	}
+	writable := prot&syscall.PROT_WRITE != 0
+	host, proc := dstFSCurrentNode()
+
+	dstMMapRegistry.mu.Lock()
+	mapLen := uintptr(length)
+	mapBase := dstPageCacheMapAnon(mapLen, int32(prot))
+	if mapBase == 0 {
+		dstMMapRegistry.mu.Unlock()
+		return nil, syscall.ENOMEM, true
+	}
+	data := unsafe.Slice((*byte)(unsafe.Pointer(mapBase)), length)
+	dstMMapRollLocked()
+	key, errno := dstMMapKey(data)
+	if errno != 0 {
+		dstPageCacheUnmap(mapBase, mapLen, dstSpanRetired)
+		dstMMapRegistry.mu.Unlock()
+		return nil, errno, true
+	}
+	dstMMapRegistry.nextSeq++
+	dstMMapRegistry.maps[key] = append(dstMMapRegistry.maps[key], &dstMMapEntry{
+		data:       data,
+		mapBase:    mapBase,
+		mapLen:     mapLen,
+		seq:        dstMMapRegistry.nextSeq,
+		epoch:      dstFSEpoch(),
+		host:       host,
+		proc:       proc,
+		writable:   writable,
+		fdWritable: true,
+	})
+	dstMMapRegistry.mu.Unlock()
+	return data, 0, true
+}
+
 func dstFDMmap(fd int, offset int64, length int, prot int, flags int) ([]byte, syscall.Errno, bool) {
+	if flags&syscall.MAP_ANON != 0 {
+		return dstAnonMmap(offset, length, prot, flags)
+	}
 	entry, handled, errno := dstFDLookup(fd)
 	if !handled || errno != 0 {
 		return nil, errno, handled
@@ -118,7 +184,7 @@ func dstFDMmap(fd int, offset int64, length int, prot int, flags int) ([]byte, s
 	if offset%dstMMapPageSize != 0 {
 		return nil, syscall.EINVAL, true
 	}
-	if prot != syscall.PROT_READ && prot != syscall.PROT_READ|syscall.PROT_WRITE {
+	if !dstMMapProtValid(prot) {
 		return nil, syscall.EACCES, true
 	}
 	writable := prot&syscall.PROT_WRITE != 0
@@ -161,16 +227,12 @@ func dstFDMmap(fd int, offset int64, length int, prot int, flags int) ([]byte, s
 	// cannot hold is the carve's deterministic ENOMEM below.
 
 	dstMMapRegistry.mu.Lock()
-	mprot := syscall.PROT_READ
-	if writable {
-		mprot |= syscall.PROT_WRITE
-	}
 	// The mapping starts at file offset 0 and runs to the end of the window the
 	// caller asked for; the caller's window is the tail of it. Pages past the
 	// file's end are mapped but not backed: they trap on access, exactly as a
 	// reservation over a short file does in production.
 	mapLen := uintptr(offset) + uintptr(length)
-	mapBase := dstPageCacheMap(file.node.pc.fd, mapLen, int32(mprot))
+	mapBase := dstPageCacheMap(file.node.pc.fd, mapLen, int32(prot))
 	if mapBase == 0 {
 		// The region is exhausted — deterministically: the bump pointer is a
 		// pure function of the run's mapping sequence. Production's mmap says
@@ -211,26 +273,16 @@ func dstFDMmap(fd int, offset int64, length int, prot int, flags int) ([]byte, s
 	return data, 0, true
 }
 
-func dstMMapLookupRange(data []byte) (*dstMMapEntry, syscall.Errno, bool) {
-	start, end, errno := dstMMapRange(data)
-	if errno != 0 {
-		return nil, errno, true
-	}
-	host, proc := dstFSCurrentNode()
-	dstMMapRegistry.mu.Lock()
+func dstMMapLookupRangeLocked(start, end uintptr, host, proc uint32) (*dstMMapEntry, syscall.Errno, bool) {
 	dstMMapRollLocked()
 	var foundOther bool
 	for _, bucket := range dstMMapRegistry.maps {
 		for _, candidate := range bucket {
 			mapStart, mapEnd, errno := dstMMapRange(candidate.data)
-			if errno != 0 {
-				continue
-			}
-			if start < mapStart || end > mapEnd {
+			if errno != 0 || start < mapStart || end > mapEnd {
 				continue
 			}
 			if candidate.epoch == dstFSEpoch() && candidate.host == host && candidate.proc == proc {
-				dstMMapRegistry.mu.Unlock()
 				return candidate, 0, true
 			}
 			if candidate.epoch == dstFSEpoch() {
@@ -238,16 +290,30 @@ func dstMMapLookupRange(data []byte) (*dstMMapEntry, syscall.Errno, bool) {
 			}
 		}
 	}
-	dstMMapRegistry.mu.Unlock()
 	if foundOther {
 		return nil, syscall.EINVAL, true
 	}
 	return nil, 0, false
 }
 
+func dstMMapLookupRange(data []byte) (*dstMMapEntry, syscall.Errno, bool) {
+	start, end, errno := dstMMapRange(data)
+	if errno != 0 {
+		return nil, errno, true
+	}
+	host, proc := dstFSCurrentNode()
+	dstMMapRegistry.mu.Lock()
+	entry, errno, handled := dstMMapLookupRangeLocked(start, end, host, proc)
+	dstMMapRegistry.mu.Unlock()
+	return entry, errno, handled
+}
+
 // dstMMapLiveThroughLocked counts this run's live mappings taken through
 // file's description. The mapping registry's lock is held.
 func dstMMapLiveThroughLocked(file *dstFile) int {
+	if file == nil {
+		return 0
+	}
 	n := 0
 	for _, bucket := range dstMMapRegistry.maps {
 		for _, entry := range bucket {
@@ -275,7 +341,7 @@ func dstMMapReleaseFileLocked(file *dstFile) *dstFlockPending {
 
 func dstMunmap(data []byte) (syscall.Errno, bool) {
 	if len(data) > 0 && dstFSActive() {
-		dstCoarseDep(uintptr(unsafe.Pointer(&data[0])), true)
+		dstCoarseRangeDep(uintptr(unsafe.Pointer(&data[0])), dstMMapAlignedLen(uintptr(len(data))), true)
 	}
 	errno, handled, pending := dstMunmapLocked(data)
 	dstFlockReleasePending(pending)
@@ -416,6 +482,9 @@ func dstMprotect(data []byte, prot int) (syscall.Errno, bool) {
 	if errno != 0 {
 		return errno, true
 	}
+	if dstFSActive() {
+		dstCoarseRangeDep(start, dstMMapAlignedLen(end-start), true)
+	}
 	host, proc := dstFSCurrentNode()
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
@@ -453,14 +522,14 @@ func dstMprotect(data []byte, prot int) (syscall.Errno, bool) {
 		return syscall.EINVAL, true
 	}
 	if foundCurrent {
-		// A mapping may not gain a permission its file DESCRIPTOR never had:
-		// VM_MAYWRITE follows the fd's access mode at map time, not the
-		// map-time prot — so an O_RDWR-backed read-only mapping may upgrade
-		// to PROT_READ|PROT_WRITE, and PROT_NONE is always permitted, as
-		// Linux gives. Only the R/W bits are modeled (as at map time); the
-		// page cache itself is opened read-write, so only the model knows
-		// the descriptor's mode.
-		if prot&^(syscall.PROT_READ|syscall.PROT_WRITE) != 0 {
+		// A mapping may not gain a permission its backing never had: on file
+		// mappings VM_MAYWRITE follows the fd's access mode at map time, not
+		// the map-time prot — so an O_RDWR-backed read-only or PROT_NONE
+		// mapping may upgrade to PROT_READ|PROT_WRITE, while an O_RDONLY-backed
+		// one may not; private anonymous mappings always carry VM_MAYWRITE, and
+		// PROT_NONE is always permitted. Only PROT_NONE, PROT_READ, and
+		// PROT_READ|PROT_WRITE are modeled (as at map time).
+		if !dstMMapProtValid(prot) {
 			return syscall.EACCES, true
 		}
 		if prot&syscall.PROT_WRITE != 0 && !fdWritable {
@@ -484,16 +553,24 @@ func dstMprotect(data []byte, prot int) (syscall.Errno, bool) {
 }
 
 func dstMadvise(data []byte, advice int) (syscall.Errno, bool) {
-	entry, errno, handled := dstMMapLookupRange(data)
+	start, end, errno := dstMMapRange(data)
+	if errno != 0 {
+		return errno, true
+	}
+	if advice == syscall.MADV_DONTNEED && dstFSActive() {
+		if pre, e, ok := dstMMapLookupRange(data); ok && e == 0 && pre.node == nil {
+			dstCoarseRangeDep(start, dstMMapAlignedLen(end-start), true)
+		}
+	}
+	host, proc := dstFSCurrentNode()
+	dstMMapRegistry.mu.Lock()
+	defer dstMMapRegistry.mu.Unlock()
+	entry, errno, handled := dstMMapLookupRangeLocked(start, end, host, proc)
 	if !handled || errno != 0 {
 		return errno, handled
 	}
 	// madvise(2) requires a page-aligned start address; the deterministic
-	// analog is the subrange's file offset (see dstMprotect).
-	start, _, errno := dstMMapRange(data)
-	if errno != 0 {
-		return errno, true
-	}
+	// analog is the subrange's mapping offset (see dstMprotect).
 	entryStart, _, errno := dstMMapRange(entry.data)
 	if errno != 0 {
 		return errno, true
@@ -504,6 +581,13 @@ func dstMadvise(data []byte, advice int) (syscall.Errno, bool) {
 	switch advice {
 	case syscall.MADV_NORMAL, syscall.MADV_RANDOM, syscall.MADV_SEQUENTIAL, syscall.MADV_WILLNEED,
 		dstMadvPopulateRead, syscall.MADV_HUGEPAGE, dstMadvCold:
+		return 0, true
+	case syscall.MADV_DONTNEED:
+		if entry.node == nil {
+			if !dstPageCacheDontNeed(start, dstMMapAlignedLen(end-start)) {
+				return syscall.EINVAL, true
+			}
+		}
 		return 0, true
 	}
 	return syscall.EINVAL, true

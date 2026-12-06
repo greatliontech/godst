@@ -14,3 +14,4 @@ import (
 func mmapWordPtr(data []byte) unsafe.Pointer { return unsafe.Pointer(&data[0]) }
 func mmapWordUintptr(w *uint32) uintptr      { return uintptr(unsafe.Pointer(w)) }
 func storeWord(w *uint32, v uint32)          { atomic.StoreUint32(w, v) }
+func loadWord(w *uint32) uint32              { return atomic.LoadUint32(w) }

@@ -3980,7 +3980,7 @@ func main() {
 	if out, err := bcmd.CombinedOutput(); err != nil {
 		t.Fatalf("build probe: %v\n%s", err, out)
 	}
-	chain := `^runtime\.(dstAccessYield|dstAccessYieldRange|dstSyncAcquire|dstAtomicYield|dstSyncObserve|dstCoarseDep|dstCoarseRecord|dstYieldPoint|dstYieldAccess|dstEnsureSeq|dstAccessMaybeShared|dstCommitAccess|dstRecordAccess|dstRecordSyncEvent|dstRecordSyncEventID|dstRecordSyncAcquireID|dstRecordSyncReleaseID|goyield)$`
+	chain := `^runtime\.(dstAccessYield|dstAccessYieldRange|dstSyncAcquire|dstAtomicYield|dstSyncObserve|dstCoarseDep|dstCoarseRangeDep|dstCoarseRecord|dstYieldPoint|dstYieldAccess|dstEnsureSeq|dstAccessMaybeShared|dstCommitAccess|dstRecordAccess|dstRecordSyncEvent|dstRecordSyncEventID|dstRecordSyncAcquireID|dstRecordSyncReleaseID|goyield)$`
 	cmd := exec.Command(testenv.GoToolPath(t), "tool", "objdump", "-s", chain, exe)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()

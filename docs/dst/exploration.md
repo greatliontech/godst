@@ -411,7 +411,7 @@ mutex is sound and is exactly the interleaving Gap A needs.
   nothing real (an unheld LOCK_UN, a wake that woke nobody, an aliased identity — the futex id
   arithmetic can in principle alias another node's pointer) is never load-bearing for pruning,
   because every coarse HB event rides a same-id WRITE announce, so the reorder is always seeded
-  and the per-trace re-analysis drops an edge the reordered trace does not exhibit. *Recorded
+  and the per-trace re-analysis drops an edge the reordered trace does not exhibit. Simulated VM range operations (`Munmap`, `Mprotect`, and anonymous `Madvise(MADV_DONTNEED)`) likewise announce their 4096-aligned `[addr, addr+size)` span as a write conflict via `runtime.dstCoarseRangeDep`, so under `-tags dst -race` DPOR detects overlaps against compiler-instrumented loads, stores, and atomics anywhere inside the affected pages (`TestDSTExploreVMRangeOrder`). *Recorded
   incompleteness (the honest bounds):* plain shared Go memory between goroutines of ONE process,
   and atomics/loads/stores on mmap'd pages, remain the `-tags dst -race` build's domain.
   `Exhausted` remains, as everywhere, a claim over the visible dependency relation. Enforced by

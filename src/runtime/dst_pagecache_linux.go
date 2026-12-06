@@ -500,10 +500,18 @@ func dstPageCacheMap(fd int32, n uintptr, prot int32) uintptr {
 	if n == 0 {
 		throw("dst: empty page cache mapping")
 	}
+	lock(&dstMapRegion.lock)
+	// Enforce the 64-bit / 4096-divisible-page / canonical-VA host floor before
+	// checking dstMapRegionSize (which is 0 on 32-bit targets), so unsupported
+	// hosts always throw the capability fatal rather than returning ENOMEM.
+	dstMapRegionReserveLocked()
+	if n > dstMapRegionSize {
+		unlock(&dstMapRegion.lock)
+		return 0
+	}
 	if rem := n % dstPageCachePageSize; rem != 0 {
 		n += dstPageCachePageSize - rem
 	}
-	lock(&dstMapRegion.lock)
 	base := dstMapRegionCarveLocked(n)
 	if base == ^uintptr(0) {
 		unlock(&dstMapRegion.lock)
@@ -513,6 +521,40 @@ func dstPageCacheMap(fd int32, n uintptr, prot int32) uintptr {
 	if err != 0 || uintptr(p) != base {
 		unlock(&dstMapRegion.lock)
 		throw("dst: page cache mapping failed")
+	}
+	dstSpanAddLocked(base, n)
+	unlock(&dstMapRegion.lock)
+	return base
+}
+
+// dstPageCacheMapAnon carves an anonymous private mapping of n bytes with prot
+// from the canonical mapping region and returns its base, or 0 when the region
+// cannot hold n (the caller's deterministic ENOMEM).
+//
+//go:linkname dstPageCacheMapAnon
+func dstPageCacheMapAnon(n uintptr, prot int32) uintptr {
+	if n == 0 {
+		throw("dst: empty anonymous mapping")
+	}
+	lock(&dstMapRegion.lock)
+	dstMapRegionReserveLocked()
+	if n > dstMapRegionSize {
+		unlock(&dstMapRegion.lock)
+		return 0
+	}
+	if rem := n % dstPageCachePageSize; rem != 0 {
+		n += dstPageCachePageSize - rem
+	}
+	base := dstMapRegionCarveLocked(n)
+	if base == ^uintptr(0) {
+		unlock(&dstMapRegion.lock)
+		return 0
+	}
+	p, err := mmap(unsafe.Pointer(base), n, prot,
+		_MAP_ANON|_MAP_PRIVATE|_dstMapFixed|_dstMapNoReserve, -1, 0)
+	if err != 0 || uintptr(p) != base {
+		unlock(&dstMapRegion.lock)
+		throw("dst: anonymous mapping failed")
 	}
 	dstSpanAddLocked(base, n)
 	unlock(&dstMapRegion.lock)
@@ -609,8 +651,23 @@ func dstPageCacheClose(fd int32) {
 //
 //go:linkname dstPageCacheProtect
 func dstPageCacheProtect(base, n uintptr, prot int32) bool {
+	if rem := n % dstPageCachePageSize; rem != 0 {
+		n += dstPageCachePageSize - rem
+	}
 	ret, _ := mprotect(unsafe.Pointer(base), n, prot)
 	return ret == 0
+}
+
+// dstPageCacheDontNeed zaps [base, base+n) of a live anonymous private mapping
+// via MADV_DONTNEED, releasing committed pages and zeroing them on subsequent
+// reads regardless of the range's current protection.
+//
+//go:linkname dstPageCacheDontNeed
+func dstPageCacheDontNeed(base, n uintptr) bool {
+	if rem := n % dstPageCachePageSize; rem != 0 {
+		n += dstPageCachePageSize - rem
+	}
+	return madvise(unsafe.Pointer(base), n, _MADV_DONTNEED) == 0
 }
 
 // dstPageCacheFatal aborts the harness with reason: the os layer's capability

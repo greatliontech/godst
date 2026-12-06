@@ -1095,8 +1095,8 @@ real Linux — so co-located processes mapping the same file range observe each 
 is visible through every mapping, and a store through a writable mapping is visible to `read(2)`, because
 they are the same pages, not because a ledger copies them. Overlapping and bridging windows, and windows
 mapped before a file grew, all cohere the same way; `sync/atomic` operations on shared mapped bytes are
-genuine shared-memory atomics. `PROT_READ` requires a readable fd and `PROT_READ|PROT_WRITE` a read/write
-fd; protection is **hardware**, per view: a store through a read-only mapping faults. A fault inside a
+genuine shared-memory atomics. `PROT_NONE` and `PROT_READ` require a readable fd and `PROT_READ|PROT_WRITE` a read/write
+fd; protection is **hardware**, per view: a store through a read-only mapping or any access through a `PROT_NONE` mapping faults. Private anonymous mappings — `syscall.Mmap(fd, offset, length, prot, MAP_PRIVATE|MAP_ANON)` (with optional `MAP_NORESERVE`; `fd` and any 4096-aligned `offset` are ignored, matching Linux `ksys_mmap_pgoff`, while non-4096-aligned offsets answer `EINVAL`) — carve deterministic zero-filled private pages from the same canonical region with `PROT_NONE`, `PROT_READ`, or `PROT_READ|PROT_WRITE` and always carry `VM_MAYWRITE` (`Mprotect` may transition freely between `PROT_NONE`, `PROT_READ`, and `PROT_READ|PROT_WRITE`), consuming zero simulated disk quota (`LimitDisk`) and remaining fenced for shared `SYS_FUTEX`. A fault inside a
 mapping — a store through a read-only view, or an access to a page the file does not have — is the
 simulated process's death: unswallowable (checked ahead of `recover`'s reach, `debug.SetPanicOnFault`
 included), killing exactly the touching process while peers and the harness run on, as production SIGBUS
@@ -1107,12 +1107,10 @@ a canonical reserved region at bump-allocated offsets, reset at the run boundary
 address within a process and across invocations — the address is observable (the SUT holds the slice), so
 replay-exactness owns it; region exhaustion is therefore also deterministic and reports `ENOMEM`.
 **Host capability floor — and its true scope**: the page-cache backing is universal (every regular
-file's bytes live in a memfd from birth), so a 64-bit host with 4096-divisible pages and address
-space for the canonical region is a requirement of the simulated FILESYSTEM as a whole, not of the
-mapping feature: on a 32-bit host, a coarser-than-4096-page host (e.g. 16K-page Apple-silicon VMs),
+file's bytes live in a memfd from birth) and anonymous private mappings carve from the same region, so a 64-bit host with 4096-divisible pages and address
+space for the canonical region is a requirement of the simulated FILESYSTEM and VM as a whole: on a 32-bit host, a coarser-than-4096-page host (e.g. 16K-page Apple-silicon VMs),
 or a VA-39 host whose address space cannot hold the region (e.g. default Raspberry Pi OS), the FIRST
-regular-file creation — any `os.Create` — throws loudly and deterministically, before any mapping
-exists. The mapping
+regular-file creation (`os.Create`) or anonymous `Mmap` throws loudly and deterministically. The mapping
 lifetime is independent of the descriptor lifetime: closing the fd does not unmap it; `Munmap` unregisters
 exactly the mapping passed to it — and a later touch of the unmapped range is the toucher's own death,
 as production SIGSEGV delivers it. The run epoch resets any residue, closing every page cache and
@@ -1121,7 +1119,7 @@ machine died, is gone with its owner: touching it is a loud, NAMED harness abort
 would deliver the toucher its own SIGSEGV; a mapping reached after its owner's death means a slice
 crossed a process boundary (outside the model — see below), and naming that beats laundering it as one
 more process death. Never a silent read, and never an "unexpected fault address" that reads as a
-harness bug. Attempts to create writable private mappings, map without the
+harness bug. Attempts to create file-backed private mappings (`MAP_PRIVATE` without `MAP_ANON`), shared anonymous mappings (`MAP_SHARED|MAP_ANON`), write-only (`PROT_WRITE` without `PROT_READ`) or executable protections, map without the
 required fd access mode, or unmap only a subrange fail deterministically. Offsets validate against a
 **fixed simulated page size of 4096** — never the host's page geometry, which is machine state (every
 16K-aligned offset is also 4K-aligned, so host-derived offsets stay valid; the host MMU enforces at its
@@ -1142,18 +1140,18 @@ loud deterministic refusal — a harness limit stated here so it is never mistak
 Empty `Mprotect`, `Madvise`, and `Munmap` ranges return `EINVAL` through both named wrappers and
 raw-ABI `Syscall`/`Syscall6`: an empty range names no mapping, so its address cannot establish
 simulated ownership. `RawSyscall`/`RawSyscall6` retain the boundary's no-P refusal rule.
-`Mprotect` and `Madvise` on a non-empty subrange whose file offset is not 4096-aligned are `EINVAL`
+`Mprotect` and `Madvise` on a non-empty subrange whose file or mapping offset is not 4096-aligned are `EINVAL`
 (the deterministic analog of the kernel's page-aligned-address requirement).
-`Mprotect` may set any R/W protection the mapping's file DESCRIPTOR allowed at map time —
-VM_MAYWRITE follows the fd's access mode, not the map-time prot, so an `O_RDWR`-backed read-only
-mapping may upgrade to `PROT_READ|PROT_WRITE` and `PROT_NONE` is always permitted, while an
-`O_RDONLY`-backed mapping may never gain write (`TestDSTFSVirtualFDMmapReadOnlyShared`); protections
-beyond the R/W bits are unmodeled, refused as at map time.
+`Mprotect` may set `PROT_NONE`, `PROT_READ`, or `PROT_READ|PROT_WRITE` subject to the mapping's `VM_MAYWRITE` —
+on file mappings `VM_MAYWRITE` follows the fd's access mode at map time, not the map-time prot, so an `O_RDWR`-backed read-only or `PROT_NONE`
+mapping may upgrade to `PROT_READ|PROT_WRITE`, an
+`O_RDONLY`-backed mapping may never gain write (`TestDSTFSVirtualFDMmapReadOnlyShared`), and `MAP_PRIVATE|MAP_ANON` mappings always carry `VM_MAYWRITE` (`PROT_NONE` is always permitted); protections
+outside `PROT_NONE` / `PROT_READ` / `PROT_READ|PROT_WRITE` are unmodeled and refused `EACCES` as at map time.
 Process teardown unmaps the victim process's mappings — no write-back exists or is needed, since the
 bytes were the page cache's all along, visible to survivors and to a restart; a HOST crash instead
 rewinds the page cache to the durable image (exit and crash move no durability boundary). `Madvise`
 accepts the page-cache hints used by database readers (`MADV_NORMAL`, `MADV_RANDOM`,
-`MADV_SEQUENTIAL`, `MADV_WILLNEED`, `MADV_POPULATE_READ`, `MADV_HUGEPAGE`, `MADV_COLD`); unsupported
+`MADV_SEQUENTIAL`, `MADV_WILLNEED`, `MADV_POPULATE_READ`, `MADV_HUGEPAGE`, `MADV_COLD`) plus `MADV_DONTNEED`: on a `MAP_SHARED` file mapping `MADV_DONTNEED` is a non-destructive reclaim hint (dirty and synced page-cache bytes remain intact, matching Linux), whereas on a `MAP_PRIVATE|MAP_ANON` mapping `MADV_DONTNEED` zaps the 4096-rounded page range in the hardware mapping regardless of current `PROT_NONE`/`PROT_READ`/`PROT_READ|PROT_WRITE` protection so subsequent reads observe zeros; unsupported
 advice values fail deterministically. Mapping slices are process-owned
 capabilities, not an IPC channel: passing one to another simulated process is outside the model, while
 file writes by any process on the same simulated host update mappings through the shared page cache.
