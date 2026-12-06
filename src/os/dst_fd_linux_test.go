@@ -2687,6 +2687,53 @@ func TestDSTMmapAnonPrivateProtNoneAndDontNeed(t *testing.T) {
 	}
 }
 
+// TestDSTMmapAnonBeforeFirstFilesystemOp pins epoch initialization when
+// MAP_PRIVATE|MAP_ANON is the VERY FIRST simulated operation in a run (before
+// any os.OpenFile, LimitDisk, or directory lookup initializes dstFS.disks):
+// creating and reading a regular file afterward, and unmapping the earlier
+// anonymous slice, must neither reset dstMapRegion mid-run nor alias the new
+// file's internal page-cache view onto the anonymous slice's address range.
+func TestDSTMmapAnonBeforeFirstFilesystemOp(t *testing.T) {
+	const reserve = 2 << 20
+	simulation.Run(1, func() {
+		simulation.Host("h", func() {
+			anon, err := syscall.Mmap(-1, 0, reserve, syscall.PROT_NONE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+			if err != nil {
+				t.Fatalf("Mmap anon first op: %v", err)
+			}
+			if err := syscall.Mprotect(anon[:4096], syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
+				t.Fatalf("Mprotect anon: %v", err)
+			}
+			anon[0] = 0x7e
+
+			// First filesystem op of the run: must carve disjointly above anon.
+			if err := os.WriteFile("/cloned", []byte("durable-payload"), 0o644); err != nil {
+				t.Fatalf("WriteFile after anon Mmap: %v", err)
+			}
+			if anon[0] != 0x7e {
+				t.Fatalf("anon[0] clobbered by first file creation: got %#x, want 0x7e", anon[0])
+			}
+			// Unmapping anon re-covers its range PROT_NONE; the file's view must
+			// remain readable via ReadAt/pread.
+			if err := syscall.Munmap(anon); err != nil {
+				t.Fatalf("Munmap anon: %v", err)
+			}
+			f, err := os.Open("/cloned")
+			if err != nil {
+				t.Fatalf("Open /cloned: %v", err)
+			}
+			defer f.Close()
+			buf := make([]byte, len("durable-payload"))
+			if _, err := f.ReadAt(buf, 0); err != nil {
+				t.Fatalf("ReadAt /cloned after anon Munmap: %v", err)
+			}
+			if string(buf) != "durable-payload" {
+				t.Fatalf("ReadAt /cloned = %q, want durable-payload", buf)
+			}
+		})
+	})
+}
+
 func TestDSTMmapAnonHardwareFaults(t *testing.T) {
 	const page = 4096
 	t.Run("anon initial PROT_NONE read faults", func(t *testing.T) {

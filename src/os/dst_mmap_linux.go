@@ -139,6 +139,15 @@ func dstAnonMmap(offset int64, length int, prot int, flags int) ([]byte, syscall
 	writable := prot&syscall.PROT_WRITE != 0
 	host, proc := dstFSCurrentNode()
 
+	// Roll the filesystem epoch before carving from dstMapRegion: dstFSRoll
+	// resets the shared mapping region whenever a run's first filesystem
+	// operation sees dstFS.disks == nil, so an anonymous mapping taken before
+	// any file operation must initialize the run's dstFS epoch first or the
+	// later file operation would reset dstMapRegion on top of the live slice.
+	dstFS.mu.Lock()
+	defer dstFS.mu.Unlock()
+	dstFSRoll()
+
 	dstMMapRegistry.mu.Lock()
 	mapLen := uintptr(length)
 	mapBase := dstPageCacheMapAnon(mapLen, int32(prot))
