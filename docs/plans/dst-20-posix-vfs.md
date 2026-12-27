@@ -1,8 +1,8 @@
 # POSIX Container & Overlay VFS (`go1.27.5-dst.20`)
 
 1. Unified VFS `namei` dentry lookup kernel (`src/os/`)
-   - [ ] Consolidate unrooted `dstFSResolveDentryWalk`, confined `dstRootWalkLocked`, and `HostFS` path walks onto one physical component-wise `namei` lookup kernel (`src/os/dst_namei.go`) parameterized by `(startDentry, rootCeiling, maxSymlinks, lookupFlags)` with zero behavioral drift
-   - [ ] Verify `os` and `testing/simulation/conformance` suites under `-tags dst` and `-tags dst -race`
+   - [x] Consolidate unrooted `dstFSResolveDentryWalk`, confined `dstRootWalkLocked`, and `HostFS` path walks onto one physical component-wise `namei` lookup kernel (`src/os/dst_namei.go`) parameterized by `(startDentry, rootCeiling, maxSymlinks, lookupFlags)` with zero behavioral drift
+   - [x] Verify `os` and `testing/simulation/conformance` suites under `-tags dst` and `-tags dst -race`
 
 2. Ownership (`uid=7777, gid=7777`), Linux owner `rwx` DAC (`EACCES`), `Chown*`, and `FileInfo.Sys()` (`*syscall.Stat_t`)
    - [ ] Track live and durable `(uid, gid)` (`7777:7777`) on `dstFSNode` (including mkfs `/`, `/tmp`, `/dev`, `/dev/null`) and enforce Linux owner `rwx` DAC (`MAY_EXEC` traversal, `MAY_WRITE|MAY_EXEC` directory mutation, `MAY_READ`/`MAY_WRITE` open/truncate, open-description handle permissions)

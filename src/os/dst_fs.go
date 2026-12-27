@@ -483,22 +483,6 @@ func (d *dstFSDentry) isDeadLocked(root *dstFSDentry) bool {
 	return false
 }
 
-func (cur *dstFSDentry) dentryChainLocked(root *dstFSDentry) []*dstFSDentry {
-	if cur == nil || cur == root {
-		return []*dstFSDentry{root}
-	}
-	var rev []*dstFSDentry
-	for p := cur; p != nil && p != root; p = p.parent {
-		rev = append(rev, p)
-	}
-	stack := make([]*dstFSDentry, 1, 1+len(rev)+4)
-	stack[0] = root
-	for i := len(rev) - 1; i >= 0; i-- {
-		stack = append(stack, rev[i])
-	}
-	return stack
-}
-
 // attachEntryLocked links child into parent under name, tracking live directory
 // parent-edge counts (dirLinks) so unlinking one alias of a crash-recovered
 // dual-alias directory leaves the surviving alias live. Caller holds dstFS.mu.
@@ -728,111 +712,32 @@ func dstFSFencedLink(op, oldname, newname string) (error, bool) {
 // the base name, and the target node (nil if absent). Caller holds dstFS.mu. Errors
 // are bare errnos; callers wrap.
 func dstFSResolve(name string) (parent *dstFSNode, base string, node *dstFSNode, errno error) {
-	return dstFSResolveWalk(name, true)
+	res, errno := dstFSNameiHereLocked(name, true)
+	return res.parentNode, res.base, res.node, errno
 }
 
-func dstFSResolveDentry(name string) (parentDentry *dstFSDentry, base string, node *dstFSNode, nodeDentry *dstFSDentry, errno error) {
-	return dstFSResolveDentryWalk(name, true)
-}
-
-// dstFSResolveWalk is dstFSResolve with the FINAL component's trailing-slash
-// directory assertion optional. rename(2) needs it suppressed: the kernel
-// checks both paths' trailing slashes against the SOURCE's type only after
-// both parent walks and the old final's lookup (fs/namei.c do_renameat2's
-// "unless the source is a directory trailing slashes give -ENOTDIR"), so a
-// resolve-time assertion would fire ahead of errors that precede it
-// (host-probed: rename("missing", "existingfile/") is ENOENT, not ENOTDIR).
-// Intermediate-component walk errors are unaffected.
-func dstFSResolveWalk(name string, assertFinalSlash bool) (parent *dstFSNode, base string, node *dstFSNode, errno error) {
-	pd, base, node, _, errno := dstFSResolveDentryWalk(name, assertFinalSlash)
-	if pd != nil {
-		parent = pd.node
+func dstFSNameiHereLocked(name string, assertFinalSlash bool) (dstNameiRes, error) {
+	var flags dstLookupFlags
+	if assertFinalSlash {
+		flags |= dstLookupAssertFinalSlash
 	}
-	return parent, base, node, errno
+	return dstFSNameiHereFlagsLocked(name, flags)
 }
 
-func dstFSResolveDentryWalk(name string, assertFinalSlash bool) (parentDentry *dstFSDentry, base string, node *dstFSNode, nodeDentry *dstFSDentry, errno error) {
+func dstFSNameiHereFlagsLocked(name string, flags dstLookupFlags) (dstNameiRes, error) {
 	if name == "" {
-		return nil, "", nil, nil, syscall.ENOENT
+		return dstNameiRes{}, syscall.ENOENT
 	}
 	disk := dstFSDiskHere()
-	rootDentry := disk.rootDentry
-	comps, trailingSlash := dstFSComponents(name)
-	trailingSlash = trailingSlash && assertFinalSlash
-	// stack holds the dentry chain from rootDentry. Relative paths start at the
-	// process's working directory dentry chain (fs->pwd); `..` pops toward root,
-	// and at root stays (POSIX: `/..` == `/`).
-	stack := []*dstFSDentry{rootDentry}
+	start := disk.rootDentry
 	if name[0] != '/' {
-		stack = dstFSCwdDentryHere().dentryChainLocked(rootDentry)
+		start = dstFSCwdDentryHere()
 	}
-	terminalDir := func() (*dstFSDentry, string, *dstFSNode, *dstFSDentry, error) {
-		// A path ending in `.`/`..` (or all-slashes) resolves to the current dir. A
-		// trailing slash on a directory is fine.
-		cur := stack[len(stack)-1]
-		if len(stack) == 1 {
-			return nil, "/", cur.node, cur, nil
-		}
-		return stack[len(stack)-2], cur.name, cur.node, cur, nil
-	}
-	for i, elem := range comps {
-		last := i == len(comps)-1
-		cur := stack[len(stack)-1]
-		switch elem {
-		case ".":
-			if last {
-				return terminalDir()
-			}
-		case "..":
-			if len(stack) > 1 {
-				stack = stack[:len(stack)-1]
-			}
-			if last {
-				return terminalDir()
-			}
-		default:
-			if last {
-				n := cur.node.entries[elem]
-				if trailingSlash && n != nil && !n.isDir {
-					return nil, "", nil, nil, syscall.ENOTDIR
-				}
-				var nd *dstFSDentry
-				if n != nil && n.isDir {
-					nd = cur.childLocked(elem, n)
-				}
-				return cur, elem, n, nd, nil
-			}
-			n := cur.node.entries[elem]
-			if n == nil {
-				return nil, "", nil, nil, syscall.ENOENT
-			}
-			if !n.isDir {
-				return nil, "", nil, nil, syscall.ENOTDIR
-			}
-			stack = append(stack, cur.childLocked(elem, n))
-		}
-	}
-	// No components (root, or all trailing slashes) → the root directory.
-	return terminalDir()
-}
-
-// dstFSComponents splits name into path components WITHOUT collapsing `.`/`..`
-// (those are resolved physically by the walk in dstFSResolveDentryWalk, starting
-// from root for absolute paths or dstFSCwdDentryHere for relative paths) — only
-// redundant slashes are dropped. It reports whether a non-root path had a
-// trailing slash (which asserts the target is a directory).
-func dstFSComponents(name string) (comps []string, trailingSlash bool) {
-	trailingSlash = len(name) > 1 && name[len(name)-1] == '/'
-	start := 0
-	for i := 0; i <= len(name); i++ {
-		if i == len(name) || name[i] == '/' {
-			if i > start {
-				comps = append(comps, name[start:i])
-			}
-			start = i + 1
-		}
-	}
-	return comps, trailingSlash
+	return dstNameiLocked(name, dstNameiReq{
+		disk:        disk,
+		startDentry: start,
+		flags:       flags,
+	})
 }
 
 // dstMkdir implements Mkdir on the simulated tree.
@@ -842,9 +747,6 @@ func dstMkdir(name string, perm FileMode) (handled bool, err error) {
 	}
 	dstCoarsePathDep(name, true)
 	dstDiskDelayPath(name)
-	if dstProcReserved(name) {
-		return true, &PathError{Op: "mkdir", Path: name, Err: dstErrUnsupportedFS}
-	}
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
@@ -863,10 +765,11 @@ func dstMkdir(name string, perm FileMode) (handled bool, err error) {
 	if trimmed == "" {
 		trimmed = name // "/" and all-slash names keep their root resolution
 	}
-	parentDentry, base, node, _, errno := dstFSResolveDentry(trimmed)
+	res, errno := dstFSNameiHereLocked(trimmed, true)
 	if errno != nil {
 		return wrap(errno)
 	}
+	parentDentry, base, node := res.parentDentry, res.base, res.node
 	if node != nil {
 		return wrap(syscall.EEXIST)
 	}
@@ -1047,20 +950,15 @@ func dstRemove(name string) (handled bool, err error) {
 	}
 	dstCoarsePathDep(name, true)
 	dstDiskDelayPath(name)
-	if dstProcReserved(name) {
-		return true, &PathError{Op: "remove", Path: name, Err: dstErrUnsupportedFS}
-	}
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	wrap := func(e error) (bool, error) { return true, &PathError{Op: "remove", Path: name, Err: e} }
-	if name == "" {
-		return wrap(syscall.ENOENT)
-	}
-	parent, base, node, errno := dstFSResolve(name)
+	res, errno := dstFSNameiHereLocked(name, true)
 	if errno != nil {
 		return wrap(errno)
 	}
+	parent, base, node := res.parentNode, res.base, res.node
 	if node == nil {
 		return wrap(syscall.ENOENT)
 	}
@@ -1091,22 +989,20 @@ func dstRemoveAll(name string) (handled bool, err error) {
 	}
 	dstCoarsePathDep(name, true)
 	dstDiskDelayPath(name)
-	if dstProcReserved(name) {
-		return true, &PathError{Op: "removeall", Path: name, Err: dstErrUnsupportedFS}
-	}
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	if name == "" {
 		return true, nil // RemoveAll("") is a no-op success, like the host
 	}
-	parent, base, node, errno := dstFSResolve(name)
+	res, errno := dstFSNameiHereLocked(name, true)
 	if errno != nil {
 		if errno == syscall.ENOENT {
 			return true, nil
 		}
 		return true, &PathError{Op: "removeall", Path: name, Err: errno}
 	}
+	parent, base, node := res.parentNode, res.base, res.node
 	if node == nil {
 		return true, nil
 	}
@@ -1145,9 +1041,6 @@ func dstLink(oldname, newname string) (handled bool, err error) {
 	}
 	dstCoarsePathDep2(oldname, newname, true)
 	dstDiskDelayPath2(oldname, newname)
-	if dstProcReserved(oldname) || dstProcReserved(newname) {
-		return true, &LinkError{Op: "link", Old: oldname, New: newname, Err: dstErrUnsupportedFS}
-	}
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
@@ -1155,24 +1048,26 @@ func dstLink(oldname, newname string) (handled bool, err error) {
 	if oldname == "" || newname == "" {
 		return wrap(syscall.ENOENT)
 	}
-	_, _, oldNode, errno := dstFSResolveWalk(oldname, false)
+	oldRes, errno := dstFSNameiHereLocked(oldname, false)
 	if errno != nil {
 		return wrap(errno)
 	}
+	oldNode := oldRes.node
 	if oldNode == nil {
 		return wrap(syscall.ENOENT)
 	}
-	if _, oldSlash := dstFSComponents(oldname); oldSlash && !oldNode.isDir {
+	if oldRes.trailingSlash && !oldNode.isDir {
 		return wrap(syscall.ENOTDIR)
 	}
-	newParentDentry, newBase, newNode, _, errno := dstFSResolveDentryWalk(newname, false)
+	newRes, errno := dstFSNameiHereLocked(newname, false)
 	if errno != nil {
 		return wrap(errno)
 	}
+	newParentDentry, newBase, newNode := newRes.parentDentry, newRes.base, newRes.node
 	if newNode != nil {
 		return wrap(syscall.EEXIST)
 	}
-	if _, newSlash := dstFSComponents(newname); newSlash {
+	if newRes.trailingSlash {
 		return wrap(syscall.ENOENT)
 	}
 	disk := dstFSDiskHere()
@@ -1210,9 +1105,6 @@ func dstRenameFlags(oldname, newname string, noreplace bool) (handled bool, err 
 	}
 	dstCoarsePathDep2(oldname, newname, true)
 	dstDiskDelayPath2(oldname, newname)
-	if dstProcReserved(oldname) || dstProcReserved(newname) {
-		return true, &LinkError{Op: "rename", Old: oldname, New: newname, Err: dstErrUnsupportedFS}
-	}
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
@@ -1234,16 +1126,16 @@ func dstRenameFlags(oldname, newname string, noreplace bool) (handled bool, err 
 	// newpath successfully (host-probed on ext4 and tmpfs alike). The
 	// final-slash walk assertion is therefore suppressed here and
 	// applied at the source-type stage below.
-	oldParentDentry, oldBase, oldNode, _, errno := dstFSResolveDentryWalk(oldname, false)
+	oldRes, errno := dstFSNameiHereLocked(oldname, false)
 	if errno != nil {
 		return wrap(errno)
 	}
-	_, oldTrailingSlash := dstFSComponents(oldname)
-	newParentDentry, newBase, newNode, _, errno := dstFSResolveDentryWalk(newname, false)
+	oldParentDentry, oldBase, oldNode, oldTrailingSlash := oldRes.parentDentry, oldRes.base, oldRes.node, oldRes.trailingSlash
+	newRes, errno := dstFSNameiHereLocked(newname, false)
 	if errno != nil {
 		return wrap(errno)
 	}
-	_, newTrailingSlash := dstFSComponents(newname)
+	newParentDentry, newBase, newNode, newTrailingSlash := newRes.parentDentry, newRes.base, newRes.node, newRes.trailingSlash
 	if terminal := path.Base(oldname); terminal == "." || terminal == ".." {
 		return wrap(syscall.EBUSY)
 	}
@@ -1334,19 +1226,21 @@ func dstStatName(op, name string) (FileInfo, bool, error) {
 	}
 	dstCoarsePathDep(name, false)
 	dstDiskDelayPath(name)
-	if fi, handled, err := dstProcStatName(op, name); handled {
-		return fi, true, err
-	}
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
-	if name == "" {
-		return nil, true, &PathError{Op: op, Path: name, Err: syscall.ENOENT}
-	}
-	_, _, node, errno := dstFSResolve(name)
+	res, errno := dstFSNameiHereFlagsLocked(name, dstLookupAssertFinalSlash|dstLookupAllowProc)
 	if errno != nil {
 		return nil, true, &PathError{Op: op, Path: name, Err: errno}
 	}
+	if res.procAbs != "" {
+		fi, procErr := dstProcStatInfoAbsLocked(filepathlite.Base(name), res.procAbs)
+		if procErr != nil {
+			return nil, true, &PathError{Op: op, Path: name, Err: procErr}
+		}
+		return fi, true, nil
+	}
+	node := res.node
 	if node == nil {
 		return nil, true, &PathError{Op: op, Path: name, Err: syscall.ENOENT}
 	}
@@ -1371,9 +1265,6 @@ func dstTruncateName(name string, size int64) (handled bool, err error) {
 	}
 	dstCoarsePathDep(name, true)
 	dstDiskDelayPath(name)
-	if dstProcReserved(name) {
-		return true, &PathError{Op: "truncate", Path: name, Err: dstErrUnsupportedFS}
-	}
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
@@ -1384,10 +1275,11 @@ func dstTruncateName(name string, size int64) (handled bool, err error) {
 	if size < 0 {
 		return wrap(syscall.EINVAL)
 	}
-	_, _, node, errno := dstFSResolve(name)
+	res, errno := dstFSNameiHereLocked(name, true)
 	if errno != nil {
 		return wrap(errno)
 	}
+	node := res.node
 	if node == nil {
 		return wrap(syscall.ENOENT)
 	}
@@ -1460,20 +1352,15 @@ func dstChmod(name string, mode FileMode) (handled bool, err error) {
 	}
 	dstCoarsePathDep(name, true)
 	dstDiskDelayPath(name)
-	if dstProcReserved(name) {
-		return true, &PathError{Op: "chmod", Path: name, Err: dstErrUnsupportedFS}
-	}
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	wrap := func(e error) (bool, error) { return true, &PathError{Op: "chmod", Path: name, Err: e} }
-	if name == "" {
-		return wrap(syscall.ENOENT)
-	}
-	_, _, node, errno := dstFSResolve(name)
+	res, errno := dstFSNameiHereLocked(name, true)
 	if errno != nil {
 		return wrap(errno)
 	}
+	node := res.node
 	if node == nil {
 		return wrap(syscall.ENOENT)
 	}
@@ -1502,20 +1389,15 @@ func dstChtimes(name string, atime, mtime time.Time) (handled bool, err error) {
 	}
 	dstCoarsePathDep(name, true)
 	dstDiskDelayPath(name)
-	if dstProcReserved(name) {
-		return true, &PathError{Op: "chtimes", Path: name, Err: dstErrUnsupportedFS}
-	}
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	wrap := func(e error) (bool, error) { return true, &PathError{Op: "chtimes", Path: name, Err: e} }
-	if name == "" {
-		return wrap(syscall.ENOENT)
-	}
-	_, _, node, errno := dstFSResolve(name)
+	res, errno := dstFSNameiHereLocked(name, true)
 	if errno != nil {
 		return wrap(errno)
 	}
+	node := res.node
 	if node == nil {
 		return wrap(syscall.ENOENT)
 	}
@@ -1569,20 +1451,15 @@ func dstChdir(dir string) (handled bool, err error) {
 	dstCoarseDep(dstCoarseNamespaceID(), false)
 	dstCoarseRecord(dstCoarseCwdID(), true)
 	dstDiskDelayPath(dir)
-	if dstProcReserved(dir) {
-		return true, &PathError{Op: "chdir", Path: dir, Err: dstErrUnsupportedFS}
-	}
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	wrap := func(e error) (bool, error) { return true, &PathError{Op: "chdir", Path: dir, Err: e} }
-	if dir == "" {
-		return wrap(syscall.ENOENT)
-	}
-	_, _, node, nodeDentry, errno := dstFSResolveDentry(dir)
+	res, errno := dstFSNameiHereLocked(dir, true)
 	if errno != nil {
 		return wrap(errno)
 	}
+	node, nodeDentry := res.node, res.nodeDentry
 	if node == nil {
 		return wrap(syscall.ENOENT)
 	}
@@ -1645,9 +1522,6 @@ func dstOpenFile(name string, flag int, perm FileMode) (f *File, handled bool, e
 	// /proc carry the same cwd + namespace read conflict in a single yield.
 	dstCoarsePathDep(name, flag&(O_CREATE|O_TRUNC) != 0)
 	dstDiskDelayPath(name)
-	if f, handled, err := dstProcOpenFile(name, flag); handled {
-		return f, true, err
-	}
 	wrap := func(e error) (*File, bool, error) {
 		return nil, true, &PathError{Op: "open", Path: name, Err: e}
 	}
@@ -1659,10 +1533,18 @@ func dstOpenFile(name string, flag int, perm FileMode) (f *File, handled bool, e
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
 
-	parentDentry, base, node, nodeDentry, errno := dstFSResolveDentry(name)
+	res, errno := dstFSNameiHereFlagsLocked(name, dstLookupAssertFinalSlash|dstLookupAllowProc)
 	if errno != nil {
 		return wrap(errno)
 	}
+	if res.procAbs != "" {
+		pf, procErr := dstProcOpenAbsFileLocked(name, res.procAbs, flag)
+		if procErr != nil {
+			return wrap(procErr)
+		}
+		return pf, true, nil
+	}
+	parentDentry, base, node, nodeDentry := res.parentDentry, res.base, res.node, res.nodeDentry
 	disk := dstFSDiskHere()
 
 	accWrite := flag&(O_WRONLY|O_RDWR) != 0
@@ -1746,22 +1628,17 @@ func dstOpenDir(name string) (f *File, handled bool, err error) {
 	}
 	dstCoarsePathDep(name, false)
 	dstDiskDelayPath(name)
-	if dstProcReserved(name) {
-		return nil, true, &PathError{Op: "open", Path: name, Err: dstErrUnsupportedFS}
-	}
 	wrap := func(e error) (*File, bool, error) {
 		return nil, true, &PathError{Op: "open", Path: name, Err: e}
 	}
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
-	if name == "" {
-		return wrap(syscall.ENOENT)
-	}
-	_, _, node, nodeDentry, errno := dstFSResolveDentry(name)
+	res, errno := dstFSNameiHereLocked(name, true)
 	if errno != nil {
 		return wrap(errno)
 	}
+	node, nodeDentry := res.node, res.nodeDentry
 	if node == nil {
 		return wrap(syscall.ENOENT)
 	}
@@ -1968,28 +1845,18 @@ func (d *dstFile) diskDelay() {
 }
 
 func dstDiskDelayPath(name string) {
-	dstKernelSectionEnter()
-	slow := dstDiskSlow.Load()
-	dstKernelSectionExit()
-	if slow && !dstProcReserved(name) {
-		dstDiskDelayHere()
-	}
+	dstDiskDelayNames(name, "", false)
 }
 
 func dstDiskDelayPath2(a, b string) {
-	dstKernelSectionEnter()
-	slow := dstDiskSlow.Load()
-	dstKernelSectionExit()
-	if slow && !dstProcReserved(a) && !dstProcReserved(b) {
-		dstDiskDelayHere()
-	}
+	dstDiskDelayNames(a, b, true)
 }
 
-// dstDiskDelayHere is diskDelay for a named (path) op, which has no handle: it sleeps
-// the calling host's disk latency before the op takes the tree lock. The brief lock
-// is only to look up the host's disk (a map read); the sleep happens after releasing
-// it. Gated like diskDelay so an unslowed run pays only the atomic load.
-func dstDiskDelayHere() {
+// dstDiskDelayNames is diskDelay for a named (path) op, which has no handle: it
+// sleeps the calling host's disk latency before the op takes dstFS.mu, without
+// materializing an untouched host's disk or sleeping on synthetic /proc lookups
+// (which never touch disk media — DST-FAULT-SOUND).
+func dstDiskDelayNames(a, b string, two bool) {
 	dstKernelSectionEnter()
 	if !dstDiskSlow.Load() {
 		dstKernelSectionExit()
@@ -1997,12 +1864,36 @@ func dstDiskDelayHere() {
 	}
 	dstFS.mu.Lock()
 	dstFSRoll()
-	lat := dstFSDiskHere().latency.Load()
+	host, _ := dstFSCurrentNode()
+	d := dstFS.disks[host]
+	var lat int64
+	if d != nil {
+		lat = d.latency.Load()
+		if lat > 0 && (dstIsProcPathLocked(d, a) || (two && dstIsProcPathLocked(d, b))) {
+			lat = 0
+		}
+	}
 	dstFS.mu.Unlock()
 	dstKernelSectionExit()
 	if lat > 0 {
 		time.Sleep(time.Duration(lat))
 	}
+}
+
+func dstIsProcPathLocked(disk *dstFSDisk, name string) bool {
+	if name == "" {
+		return false
+	}
+	start := disk.rootDentry
+	if name[0] != '/' {
+		start = dstFSCwdDentryHere()
+	}
+	res, err := dstNameiLocked(name, dstNameiReq{
+		disk:        disk,
+		startDentry: start,
+		flags:       dstLookupNoDentry | dstLookupAllowProc,
+	})
+	return err == nil && res.procAbs != ""
 }
 
 // diskEIO returns syscall.EIO if this handle's disk is under a host-wide EIO fault

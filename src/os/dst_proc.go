@@ -33,35 +33,25 @@ func dstSelfPidNS() (ns uint32, ok bool)
 // deterministically from (run seed, host, boot count) in the runtime.
 const dstProcBootIDPath = "/proc/sys/kernel/random/boot_id"
 
-// dstProcOpenFile returns a generated procfs file for the small synthetic /proc
-// surface DST supports. It is an overlay, not a disk node: procfs is kernel identity
-// state derived from the runtime pid registry, not mutable filesystem content.
-func dstProcOpenFile(name string, flag int) (*File, bool, error) {
-	data, ident, base, handled, errno := dstProcStatData(name)
-	if !handled {
-		return nil, false, nil
-	}
-	if errno != nil {
-		return nil, true, &PathError{Op: "open", Path: name, Err: errno}
+// dstProcOpenAbsFileLocked returns a generated procfs *File for the synthetic
+// /proc surface DST models. Caller holds dstFS.mu.
+func dstProcOpenAbsFileLocked(displayPath, procAbs string, flag int) (*File, error) {
+	data, ident, base, errno := dstProcStatDataAbs(procAbs)
+	if errno != 0 {
+		return nil, errno
 	}
 	if flag&(O_WRONLY|O_RDWR|O_CREATE|O_TRUNC) != 0 {
-		return nil, true, &PathError{Op: "open", Path: name, Err: syscall.EACCES}
+		return nil, syscall.EACCES
 	}
-	dstKernelSectionEnter()
-	defer dstKernelSectionExit()
-	return dstNewFile(&dstProcFile{data: data, name: name, base: base, ident: ident}, name), true, nil
+	return dstNewFile(&dstProcFile{data: data, name: displayPath, base: base, ident: ident}, displayPath), nil
 }
 
-func dstProcStatName(op, name string) (FileInfo, bool, error) {
-	data, ident, base, handled, errno := dstProcStatData(name)
-	if !handled {
-		return nil, false, nil
+func dstProcStatInfoAbsLocked(displayBase, procAbs string) (FileInfo, error) {
+	_, ident, _, errno := dstProcStatDataAbs(procAbs)
+	if errno != 0 {
+		return nil, errno
 	}
-	if errno != nil {
-		return nil, true, &PathError{Op: op, Path: name, Err: errno}
-	}
-	_ = data // proc leaves report size 0, like Linux procfs.
-	return &dstFileInfo{name: base, mode: 0o444, ident: ident}, true, nil
+	return &dstFileInfo{name: displayBase, mode: 0o444, ident: ident}, nil
 }
 
 func dstProcReadlink(name string) (string, bool, error) {
@@ -69,11 +59,17 @@ func dstProcReadlink(name string) (string, bool, error) {
 		return "", false, nil
 	}
 	dstCoarsePathDep(name, false)
-	abs := dstProcAbs(name)
-	if abs == "" {
+	if name == "" {
 		return "", false, nil
 	}
-	target, errno := dstProcReadlinkAbs(abs)
+	dstFS.mu.Lock()
+	dstFSRoll()
+	res, errno := dstFSNameiHereFlagsLocked(name, dstLookupNoDentry|dstLookupAllowProc)
+	dstFS.mu.Unlock()
+	if errno != nil || res.procAbs == "" {
+		return "", false, nil
+	}
+	target, errno := dstProcReadlinkAbs(res.procAbs)
 	if errno != nil {
 		return "", true, &PathError{Op: "readlink", Path: name, Err: errno}
 	}
@@ -108,8 +104,8 @@ func dstProcReadlinkAbs(abs string) (string, error) {
 	}
 	_, isStat := dstProcStatPID(trimmed)
 	if isStat || trimmed == dstProcBootIDPath || trimmed == "/proc/self/ns/pid" {
-		_, _, _, _, errno := dstProcStatDataAbs(abs)
-		if errno == nil {
+		_, _, _, errno := dstProcStatDataAbs(abs)
+		if errno == 0 {
 			errno = syscall.EINVAL
 		}
 		return "", errno
@@ -140,19 +136,7 @@ func dstProcLeafExists(trimmed string) bool {
 	return false
 }
 
-func dstProcReserved(name string) bool {
-	return dstFSActive() && dstProcAbs(name) != ""
-}
-
-func dstProcStatData(name string) (data []byte, ident, base string, handled bool, errno error) {
-	abs := dstProcAbs(name)
-	if abs == "" {
-		return nil, "", "", false, nil
-	}
-	return dstProcStatDataAbs(abs)
-}
-
-func dstProcStatDataAbs(abs string) (data []byte, ident, base string, handled bool, errno error) {
+func dstProcStatDataAbs(abs string) (data []byte, ident, base string, errno syscall.Errno) {
 	if stringslite.HasSuffix(abs, "/") {
 		// A trailing slash asserts directory-ness; on a proc LEAF that EXISTS
 		// the host answers ENOTDIR (the filesystem section's trailing-slash
@@ -164,41 +148,38 @@ func dstProcStatDataAbs(abs string) (data []byte, ident, base string, handled bo
 			trimmed = trimmed[:len(trimmed)-1]
 		}
 		if dstProcLeafExists(trimmed) {
-			return nil, abs, "", true, syscall.ENOTDIR
+			return nil, abs, "", syscall.ENOTDIR
 		}
-		return nil, abs, "", true, syscall.ENOENT
+		return nil, abs, "", syscall.ENOENT
 	}
 	if abs == dstProcBootIDPath {
 		hi, lo, host, boot, ok := dstHostBootIdent()
 		if !ok {
-			return nil, abs, "", true, syscall.ENOENT
+			return nil, abs, "", syscall.ENOENT
 		}
 		data, ident := dstProcBootIDContents(hi, lo, host, boot)
-		return data, ident, "boot_id", true, nil
+		return data, ident, "boot_id", 0
 	}
 	pidText, ok := dstProcStatPID(abs)
 	if !ok {
-		return nil, abs, "", true, syscall.ENOENT
+		return nil, abs, "", syscall.ENOENT
 	}
 	pid, ok := dstProcResolvePID(pidText)
 	if !ok {
-		return nil, abs, "", true, syscall.ENOENT
+		return nil, abs, "", syscall.ENOENT
 	}
 	start, slot, ok := dstPidStarttime(int32(pid))
 	if !ok {
-		return nil, abs, "", true, syscall.ENOENT
+		return nil, abs, "", syscall.ENOENT
 	}
-	_, _, host, boot, ok := dstHostBootIdent()
-	if !ok {
-		return nil, abs, "", true, syscall.ENOENT
-	}
+	_, _, host, boot, _ := dstHostBootIdent()
 	// The identity uses the canonical pid form scoped to (epoch, host, boot,
 	// slot, start), so /proc/self/stat and /proc/<own-pid>/stat are one file to
 	// SameFile within one task incarnation while distinct runs, machines,
 	// reboots, and reused pids (Options.PIDMax, even within one 10ms USER_HZ
 	// tick) never share a procfs inode.
 	ident = "/proc/" + strconv.Itoa(pid) + "/stat#e" + strconv.FormatUint(dstFSEpoch(), 10) + "#h" + strconv.Itoa(int(host)) + "#b" + strconv.FormatUint(boot, 10) + "#s" + strconv.Itoa(int(slot)) + "#t" + strconv.FormatUint(start, 10)
-	return []byte(dstProcStatContents(pid, start)), ident, "stat", true, nil
+	return []byte(dstProcStatContents(pid, start)), ident, "stat", 0
 }
 
 // dstProcBootIDContents renders the boot_id leaf: the canonical lowercase
@@ -273,99 +254,6 @@ func dstProcStatContents(pid int, start uint64) string {
 	// for the Linux proc_pid_stat shape a liveness-recovery reader parses
 	// (pid-reuse detection compares this starttime).
 	return pidText + " (dst) R " + ppid + " 0 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 " + startText + "\n"
-}
-
-func dstProcAbs(name string) string {
-	if name == "" {
-		return ""
-	}
-	dstFS.mu.Lock()
-	defer dstFS.mu.Unlock()
-	dstFSRoll()
-	comps, trailing := dstFSComponents(name)
-	disk := dstFSDiskHere()
-	dentryStack := []*dstFSDentry{disk.rootDentry}
-	var stack []string
-	if name[0] != '/' {
-		dentryStack = dstFSCwdDentryHere().dentryChainLocked(disk.rootDentry)
-		stack = make([]string, 0, len(dentryStack)-1+len(comps))
-		for _, d := range dentryStack[1:] {
-			stack = append(stack, d.name)
-		}
-	} else {
-		stack = make([]string, 0, len(comps))
-	}
-	invalidProc := false
-	for _, c := range comps {
-		if invalidProc {
-			stack = append(stack, c)
-			continue
-		}
-		switch c {
-		case ".":
-			if dstProcStackIsLeaf(stack) {
-				invalidProc = true
-				stack = append(stack, c)
-			}
-			continue
-		case "..":
-			if len(stack) > 1 && stack[0] == "proc" {
-				invalidProc = true
-				stack = append(stack, c)
-				continue
-			}
-			if len(stack) > 0 {
-				stack = stack[:len(stack)-1]
-				if len(dentryStack) > 1 {
-					dentryStack = dentryStack[:len(dentryStack)-1]
-				}
-			}
-		default:
-			if dstProcStackIsLeaf(stack) {
-				invalidProc = true
-				stack = append(stack, c)
-				continue
-			}
-			if len(stack) == 0 && c == "proc" {
-				stack = append(stack, c)
-				continue
-			}
-			if len(stack) == 0 || stack[0] != "proc" {
-				cur := dentryStack[len(dentryStack)-1]
-				next := cur.node.entries[c]
-				if next == nil || !next.isDir {
-					return ""
-				}
-				dentryStack = append(dentryStack, cur.childLocked(c, next))
-			}
-			stack = append(stack, c)
-		}
-	}
-	if len(stack) == 0 || stack[0] != "proc" {
-		return ""
-	}
-	// []byte append rather than strings.Builder: os sits below the strings
-	// package in the dependency policy (go/build's TestDependencies scans
-	// tag-excluded files too, so dst files conform like os's own code).
-	b := make([]byte, 0, len(name)+1)
-	for _, c := range stack {
-		b = append(b, '/')
-		b = append(b, c...)
-	}
-	if trailing {
-		b = append(b, '/')
-	}
-	return string(b)
-}
-
-func dstProcStackIsLeaf(stack []string) bool {
-	if len(stack) == 3 && stack[0] == "proc" && stack[2] == "stat" {
-		return true
-	}
-	if len(stack) == 5 && stack[0] == "proc" && stack[1] == "sys" && stack[2] == "kernel" && stack[3] == "random" && stack[4] == "boot_id" {
-		return true
-	}
-	return len(stack) == 4 && stack[0] == "proc" && stack[1] == "self" && stack[2] == "ns" && stack[3] == "pid"
 }
 
 var _ dstFileBackend = (*dstProcFile)(nil)

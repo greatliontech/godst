@@ -69,35 +69,23 @@ func (h dstHostFS) resolveLocked(op, name string) (*dstFSNode, string, error) {
 		d = newDstFSDisk()
 		dstFS.nextIno = savedIno
 	}
-	node := d.root
-	base := "."
-	// Walk the cleaned fs path within this host's tree. fs.ValidPath guarantees no
-	// leading/trailing slash, no empty/"."/".." elements, so the split is safe.
-	if name != "." {
-		rest := name
-		for {
-			i := 0
-			for i < len(rest) && rest[i] != '/' {
-				i++
-			}
-			elem := rest[:i]
-			if !node.isDir {
-				dstFS.mu.Unlock()
-				return nil, "", &PathError{Op: op, Path: name, Err: syscall.ENOTDIR}
-			}
-			next := node.entries[elem]
-			if next == nil {
-				dstFS.mu.Unlock()
-				return nil, "", &PathError{Op: op, Path: name, Err: syscall.ENOENT}
-			}
-			node, base = next, elem
-			if i == len(rest) {
-				break
-			}
-			rest = rest[i+1:]
-		}
+	res, errno := dstNameiLocked(name, dstNameiReq{
+		disk:  d,
+		flags: dstLookupAssertFinalSlash | dstLookupBypassDAC | dstLookupNoDentry | dstLookupNoProc,
+	})
+	if errno != nil {
+		dstFS.mu.Unlock()
+		return nil, "", &PathError{Op: op, Path: name, Err: errno}
 	}
-	return node, base, nil
+	if res.node == nil {
+		dstFS.mu.Unlock()
+		return nil, "", &PathError{Op: op, Path: name, Err: syscall.ENOENT}
+	}
+	base := res.base
+	if res.parentNode == nil {
+		base = "."
+	}
+	return res.node, base, nil
 }
 
 func dstHostSortedDirEntriesLocked(node *dstFSNode) []fs.DirEntry {

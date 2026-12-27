@@ -7,7 +7,6 @@
 package os
 
 import (
-	"path"
 	"unsafe" // go:linkname + coarse fault identities
 )
 
@@ -66,7 +65,7 @@ func dstApplyDiskFaultOp(op, host uint32, arg int64, name string) {
 		d.wbFail = false
 	case diskOpFailFile:
 		dstCoarseRecord(dstCoarseNamespaceForHost(host), false)
-		node := dstFSNodeAt(d.root, name)
+		node := dstFSNodeAt(d, name)
 		if node == nil || node.isDir || node.isDevice() {
 			// Per-file EIO is scoped to a regular file's blocks; a directory (and
 			// the root, which an empty path resolves to) is a no-op. This is a
@@ -85,7 +84,7 @@ func dstApplyDiskFaultOp(op, host uint32, arg int64, name string) {
 		d.eioFiles[node] = true
 	case diskOpHealFile:
 		dstCoarseRecord(dstCoarseNamespaceForHost(host), false)
-		if node := dstFSNodeAt(d.root, name); node != nil && d.eioFiles != nil {
+		if node := dstFSNodeAt(d, name); node != nil && d.eioFiles != nil {
 			dstCoarseNodeRecord(node, true)
 			delete(d.eioFiles, node)
 		}
@@ -111,7 +110,7 @@ func dstApplyDiskFaultOp(op, host uint32, arg int64, name string) {
 		d.latency.Store(0)
 	case diskOpCorruptFile:
 		dstCoarseRecord(dstCoarseNamespaceForHost(host), false)
-		node := dstFSNodeAt(d.root, name)
+		node := dstFSNodeAt(d, name)
 		if node == nil || node.isDir || node.isDevice() || node.synced.size == 0 {
 			// Bit rot corrupts durable media. A missing target or a directory is
 			// a no-op as for FailFile; a file whose durable image has no
@@ -176,33 +175,17 @@ func dstFSDiskForHost(host uint32) *dstFSDisk {
 	return d
 }
 
-// dstFSNodeAt resolves a host-absolute path against root and returns the target
-// node, or nil if it does not exist. Unlike dstFSResolve it takes an explicit root
-// (a fault targets a host that may not be the caller's) and no process cwd (the
-// harness names absolute paths). Caller holds dstFS.mu.
-func dstFSNodeAt(root *dstFSNode, name string) *dstFSNode {
-	clean := path.Clean("/" + name)
-	if clean == "/" {
-		return root
+// dstFSNodeAt resolves a host-absolute path against d.rootDentry and returns
+// the target node, or nil if it does not exist. Unlike dstFSResolve it takes an
+// explicit host disk (a fault targets a host that may not be the caller's), no
+// process cwd, and bypasses user-process DAC. Caller holds dstFS.mu.
+func dstFSNodeAt(d *dstFSDisk, name string) *dstFSNode {
+	res, err := dstNameiLocked("/"+name, dstNameiReq{
+		disk:  d,
+		flags: dstLookupAssertFinalSlash | dstLookupBypassDAC | dstLookupNoDentry | dstLookupNoProc,
+	})
+	if err != nil {
+		return nil
 	}
-	dir := root
-	rest := clean[1:]
-	for {
-		i := 0
-		for i < len(rest) && rest[i] != '/' {
-			i++
-		}
-		next := dir.entries[rest[:i]]
-		if next == nil {
-			return nil
-		}
-		if i == len(rest) {
-			return next
-		}
-		if !next.isDir {
-			return nil
-		}
-		dir = next
-		rest = rest[i+1:]
-	}
+	return res.node
 }

@@ -125,3 +125,18 @@ func DSTSetRootCloseObserver(fn func(name string)) {
 
 // DSTSMaxBytes exposes the modeled s_maxbytes for the white-box tests.
 func DSTSMaxBytes() int64 { return dstSMaxBytes }
+
+// DSTErrUnsupportedFS exposes the fenced-operation sentinel for errors.Is
+// assertions in package os_test without .Error() substring matching.
+var DSTErrUnsupportedFS = dstErrUnsupportedFS
+
+// DSTNameiEmptyUnconfinedPrecondition invokes dstNameiLocked("", ...) and
+// dstProcStatDataAbs outside a bubble directly to exercise their
+// stage-independent totality guards.
+func DSTNameiEmptyUnconfinedPrecondition() (nameiErr error, procErrno uint) {
+	d := &dstFSDisk{root: &dstFSNode{isDir: true}}
+	d.rootDentry = &dstFSDentry{node: d.root, name: "/"}
+	_, nameiErr = dstNameiLocked("", dstNameiReq{disk: d, startDentry: d.rootDentry})
+	_, _, _, errno := dstProcStatDataAbs(dstProcBootIDPath)
+	return nameiErr, uint(errno)
+}

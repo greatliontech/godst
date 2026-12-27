@@ -147,12 +147,16 @@ func dstStatfs(path string, buf *syscall.Statfs_t) (syscall.Errno, bool) {
 	}
 	dstCoarsePathDep(path, false)
 	dstDiskDelayPath(path)
-	if _, _, _, handled, errno := dstProcStatData(path); handled {
-		if errno != nil {
-			if e, ok := errno.(syscall.Errno); ok {
-				return e, true
-			}
-			return syscall.EIO, true
+	dstFS.mu.Lock()
+	defer dstFS.mu.Unlock()
+	dstFSRoll()
+	res, errno := dstFSNameiHereFlagsLocked(path, dstLookupAssertFinalSlash|dstLookupAllowProc)
+	if errno != nil {
+		return errno.(syscall.Errno), true
+	}
+	if res.procAbs != "" {
+		if _, _, _, procErrno := dstProcStatDataAbs(res.procAbs); procErrno != 0 {
+			return procErrno, true
 		}
 		if buf == nil {
 			return syscall.EFAULT, true
@@ -160,19 +164,7 @@ func dstStatfs(path string, buf *syscall.Statfs_t) (syscall.Errno, bool) {
 		dstFillProcStatfs(buf)
 		return 0, true
 	}
-	dstFS.mu.Lock()
-	defer dstFS.mu.Unlock()
-	dstFSRoll()
-	if path == "" {
-		return syscall.ENOENT, true
-	}
-	_, _, node, errno := dstFSResolve(path)
-	if errno != nil {
-		if e, ok := errno.(syscall.Errno); ok {
-			return e, true
-		}
-		return syscall.EIO, true
-	}
+	node := res.node
 	if node == nil {
 		return syscall.ENOENT, true
 	}
