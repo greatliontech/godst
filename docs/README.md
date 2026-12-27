@@ -1,16 +1,17 @@
 # godst — Deterministic Simulation Testing for Go
 
-`godst` is upstream Go plus a deterministic simulation substrate (`testing/simulation`) that executes unmodified concurrent and distributed Go programs as a **pure, reproducible function of a `uint64` seed**:
+`godst` is upstream Go plus a deterministic simulation substrate (`testing/simulation`) built directly on Go's `testing/synctest` goroutine bubble — extending `synctest`'s virtual clock and durable-quiescence model across the runtime, compiler, and standard library so unmodified concurrent and distributed Go programs execute as a **pure, reproducible function of a `uint64` seed**:
 
-- **Deterministic scheduling & randomness:** goroutine scheduling, `select` poll order, value-keyed map iteration, `math/rand`, `math/rand/v2`, `hash/maphash`, and `crypto/rand` derive from per-goroutine seeded streams.
+- **Deterministic scheduling & randomness:** goroutine scheduling derives from a dedicated per-bubble seeded stream, while `select` poll order, value-keyed map iteration, `math/rand`, `math/rand/v2`, `hash/maphash`, and `crypto/rand` derive from per-goroutine seeded streams.
 - **Virtual time & per-host clocks:** `time` runs on a `synctest` virtual clock advancing instantly at durable quiescence, with per-host static/seeded clock skew, crystal drift, and mid-run NTP steps.
 - **In-memory TCP & UDP network:** per-host loopback (`127.0.0.1` / `::1` / `localhost`) and routable `10.0.0.<id>` full-mesh TCP and UDP (`*net.UDPConn`, `ListenPacket`, `ListenUDP`, `DialUDP`) with independent per-host TCP/UDP port spaces, configurable latency, jitter, bandwidth throttling, UDP packet loss/duplication/reorder (`LinkConfig`), TCP send-buffer backpressure, half-close (`CloseWrite`/`CloseRead`), keepalive, `TCP_USER_TIMEOUT`, `SO_REUSEADDR`, UDP `SO_REUSEPORT` load-balancing groups, `SO_RCVBUF`/`SO_SNDBUF`, connected-UDP `ECONNREFUSED`, partitions, and connection resets.
 - **Crash-faithful in-memory storage & VM:** per-host sparse 4 KiB page-cache filesystems (`os`, `os.Root`), `MAP_SHARED` file and `MAP_PRIVATE | MAP_ANON` anonymous `mmap` (`PROT_NONE` reservations and `MADV_DONTNEED` page zapping included), `flock`, OFD byte-range locks, `fallocate`, `SEEK_DATA`/`SEEK_HOLE`, shared `futex`, power-loss durability tears (`CrashHost` + `CrashTear`), `fsyncgate` writeback failures, `ENOSPC` quotas, disk latency, and platter bit-rot.
 - **Multi-host / multi-process isolation:** independent per-`(host, boot)` PID spaces, `PIDNamespace` isolation, `/proc/<pid>/stat` + `boot_id`, per-invocation file/socket/environment ownership, and deterministic STW garbage collection.
 - **Systematic schedule exploration:** Level-2 memory-access-granularity preemption and source-DPOR (`Explore`, `ExploreWith`, `ExploreTest`, `Replay`) paired with the `-race` detector as a deterministic data-race oracle.
 
-This manual covers building, running, the complete `testing/simulation` public API, idiomatic usage patterns, modeled standard-library surfaces, and determinism rules. Companion specifications live in:
+This manual covers building, running, the complete `testing/simulation` public API, idiomatic usage patterns, modeled standard-library surfaces, and determinism rules. Companion architecture and specification documents live in:
 
+- [architecture.md](architecture.md) — systems architecture overview: how `testing/simulation` extends the `testing/synctest` bubble across the runtime, compiler, and OS surfaces, zero-deviation primary-toolchain parity, per-goroutine RNG causality, access-level DPOR, multi-host kernel/network models, differential Linux conformance, and upstream Go porting.
 - [dst/design.md](dst/design.md) — top-tier soundness/zero-deviation contracts, runtime hooks, network/filesystem/pipe models, and interception fences.
 - [dst/faults.md](dst/faults.md) — Universe / Host / Process distributed model and every fault axis.
 - [dst/exploration.md](dst/exploration.md) — `Random` / `PCT` scheduling strategies and Level-2 DPOR + race oracle.
@@ -31,7 +32,7 @@ From a clone (requires `task` and an existing Go bootstrap toolchain):
 task install
 ```
 
-This builds a packaged distribution, validates both untagged and `-tags dst` execution in an isolated environment, installs it under `~/.local/godst/<version>` (linked at `~/.local/godst/current`), and writes `~/.local/bin/go` and `~/.local/bin/gofmt` with `GOTOOLCHAIN=local` baked in and `GOROOT` cleared.
+This builds a packaged distribution, validates both untagged and `-tags dst` execution in an isolated environment, installs it under `~/.local/godst/<version>` (linked at `~/.local/godst/current`), writes a `~/.local/bin/go` launcher with `GOTOOLCHAIN=local` baked in and `GOROOT` cleared, and symlinks `~/.local/bin/gofmt`.
 
 When invoking an extracted tarball or repo build directly without the installed launcher, always pin both `GOROOT` and `GOTOOLCHAIN=local`:
 
@@ -264,7 +265,7 @@ func TestExploreQueue(t *testing.T) {
 // Pinned regression test promoted from an ExploreTest failure report.
 func TestReplayQueueRegression(t *testing.T) {
 	res := simulation.Replay(1, simulation.Failure{
-		Schedule: []uint64{1, 2, 3, 2, 3, 1},
+		Schedule: []uint64{0x1, 0x4},
 	}, sutQueue)
 	if res.Failed() {
 		t.Fatalf("replay failed: err=%v raced=%v", res.Err, res.Raced)
@@ -573,8 +574,8 @@ func Sometimes(name string, prob float64) bool
 
 - **`Sometimes(name, prob)`** evaluates a deterministic two-level rare-event / fault-injection decision inside SUT or harness code (FoundationDB `BUGGIFY` semantics):
   1. **Argument validation (uniform in both `-tags dst` and untagged builds):** `name` must be non-empty and `prob` must be a finite `float64` in `[0.0, 1.0]` (`NaN`, `< 0`, or `> 1` panics immediately, even outside an active run or at `prob == 0`, so invalid fault-site wiring fails fast in ordinary unit tests).
-  2. **Boundary gates:** Returns `false` with zero RNG draws when `prob == 0`, in untagged (`!dst`) builds, outside an active simulation run, or from a foreign goroutine outside the active bubble.
-  3. **Two-level activation:** In `-tags dst` builds inside the active simulation bubble, level 1 hashes `(seed, name)` statelessly to enable each distinct site name for approximately **50% of seeds** — preventing simultaneous activation of every fault hook from starving deep multi-step state space on every run. Level 2 draws from the calling goroutine's dedicated `dstBugRand` stream (`true` when `prob == 1.0` or the draw `< prob`).
+  2. **Boundary gates:** Returns `false` with zero RNG draws in untagged (`!dst`) builds, outside an active simulation run, from a foreign goroutine outside the active bubble, or when `prob == 0`. Inside the active simulation bubble in `-tags dst` builds, `prob == 1` unconditionally records the activation and returns `true` on 100% of seeds with zero `dstBugRand` draws.
+  3. **Two-level activation (`0 < prob < 1`):** Inside the active simulation bubble, level 1 hashes `(seed, name)` statelessly to enable each distinct site name for approximately **50% of seeds** — preventing simultaneous activation of every fault hook from starving deep multi-step state space on every run. On enabled seeds, level 2 draws from the calling goroutine's dedicated `dstBugRand` stream and returns `true` when the draw is `< prob`.
   4. **Observation neutrality & DPOR commutativity:** `dstBugRand` is completely isolated from `g.dstrand` (`math/rand`, `crypto/rand`, `maphash`, map/`select` order), `dstSchedRand`, and `dstFaultRand`, allocates zero Go heap memory, and emits zero synchronization edges — adding or removing `Sometimes` calls that return `false` never shifts schedules, RNG draws, or `DPOR` equivalence classes.
   5. **Failure-only active-site diagnostics:** Every site where `Sometimes` returns `true` is recorded in an off-heap 256-slot ledger (`name`, hit count, and first-fired relative virtual timestamp) and rendered automatically only when `Test`, `TestWith`, `WorldTest`, or `ExploreTest` fails (silent on passing runs, even under `-test.v`).
 
@@ -740,4 +741,4 @@ Unmodified application and library code (`net/http`, `crypto/tls`, custom binary
 2. **Launch crashable processes with `go simulation.Process(...)`:** Never call `CrashProcess` or `CrashHost` on a process/host whose goroutine set includes the simulation's root driver goroutine; start server processes on child goroutines and drive faults from the root script.
 3. **Never share Go memory across simulated `Process` boundaries if crashing them:** Real OS processes share only the host filesystem, shared `MAP_SHARED` files, and the network. If Process A holds a Go `sync.Mutex` or channel shared in-memory with Process B and Process A is killed via `CrashProcess`, Process A's threads stop without unwinding and that Go mutex stays locked forever (as documented in [dst/faults.md](dst/faults.md)).
 4. **Do not let pointer-keyed map iteration drive externally visible order:** Value-keyed maps (`string`, integers, structs without pointers) iterate deterministically under `-tags dst`, whereas `map[*T]V` hashes heap addresses that can vary with allocator history. Sort keys or key by deterministic IDs when order affects wire/disk output.
-5. **Respect interception fences:** Operations that would leak host nondeterminism or mutate the host OS — `os/exec`, `cgo` calls, `os/signal` (`Notify`, `Ignore`, `Reset`, `Stop`, `Ignored`), `os.Executable`, Unix/raw/multicast sockets, arbitrary external DNS lookups, and unmodeled raw syscalls — panic immediately with `"unsupported under deterministic simulation"` naming the operation. Non-bubble goroutines outside the simulation remain completely unfenced.
+5. **Respect interception fences:** Operations that would leak host nondeterminism or mutate the host OS fail closed inside simulation bubbles — returning `"unsupported under deterministic simulation"` errors on error-returning APIs (`os/exec`, `os.StartProcess`, `syscall.ForkExec`, `os.Executable`, Unix/raw/multicast sockets, and external DNS lookups; `EBADF` on raw host-fd `close`) and panicking immediately on errorless or raw trap surfaces (`cgo` calls, `os/signal`, `(*os.File).Fd()` on simulated pipes or `InheritFile` capabilities, ungranted host `*os.File` I/O, and unmodeled raw syscalls). Non-bubble goroutines outside the simulation remain completely unfenced.

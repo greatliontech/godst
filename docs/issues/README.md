@@ -9,31 +9,66 @@ resolved entry is deleted.
 
 ## Open
 
+- **remaining L3 fault primitives (`OOM`, `Straggle`, `PauseProcess`/`PauseHost`, stream `ShortRead`, disk latency jitter, `EvictCache`)** —
+  Lands: pending feature (`godst` L3 fault-primitives completion track, ahead of
+  L4 fault orchestration). Completes allocation-budget `OOM` self-crash,
+  `Straggle` runnable-priority floor, virtual-time process/host freeze
+  (`PauseProcess` / `PauseHost` advancing universe virtual time across the
+  pause), seeded TCP/pipe read-boundary splitting, seeded `SlowDisk` tail-latency
+  jitter, and spontaneous clean page-cache eviction surfacing `CorruptFile`
+  platter bit-rot on live hosts. See
+  [l3-gray-and-resource-faults.md](l3-gray-and-resource-faults.md).
+- **declarative fault orchestration, seeded `FaultPolicy` exploration, `Reached` non-vacuity gates, and `WitnessLog` (`Options.Faults`, `Options.FaultPolicy`, `Failure.Faults`)** —
+  Lands: pending feature (`godst` L4 fault-orchestration track; follows
+  [l3-gray-and-resource-faults.md](l3-gray-and-resource-faults.md)). Adds
+  declarative `{Kind, Victim, Activation}` fault sets across
+  `RunWith`/`TestWith`/`World`/`WorldTest`/`ExploreWith`/`ExploreTest`,
+  `HostConfig.Zone` and group/zone targeting sugar, seeded `Options.FaultPolicy`
+  exploration with per-scenario `Swarm` fault-kind masking driven by
+  stream-isolated `dstFaultRand`, unified `Failure.Faults` capture/replay (plus
+  the `Options` comparability audit), off-heap `Reached` + `RequireReached` /
+  `RequireCoverage` campaign non-vacuity assertions, and a crash-safe,
+  TSan/DPOR-neutral `WitnessLog`. See
+  [declarative-faults-and-policy-exploration.md](declarative-faults-and-policy-exploration.md).
+- **failure shrinking for fault sets and schedules (`Explore` / `Replay` minimization)** —
+  Lands: pending feature (`godst` L4 fault-orchestration track; follows
+  [declarative-faults-and-policy-exploration.md](declarative-faults-and-policy-exploration.md)).
+  Adds an internal abort-tolerant structured shrink runner using 3-stage slice
+  reduction (`shrinkSliceLen`), a 5-tier lexicographic `Failure` comparator with
+  visited-digest memoization and `acceptedIncumbents` cycle prevention, two-step
+  `tr.aborted` / `tr.procs` schedule re-recording, `verdictKey` failure-class
+  pinning with deferred final diagnostics, sound `-race` TSan boundaries, and
+  deterministic `MaxShrinkTrials` convergence reporting. See
+  [failure-shrinking.md](failure-shrinking.md).
+- **deterministic virtual process signals (`os/signal`, `SignalProcess`, `syscall.Kill(pid, sig)`)** —
+  Lands: pending feature (`godst` process-lifecycle track; follows L4 fault
+  orchestration). Models per-`(host, procSlot)` virtual signal tables for
+  in-bubble `os/signal` without mutating host `rt_sigaction` state, plus
+  `simulation.SignalProcess` and namespace-scoped `syscall.Kill(pid, sig)` for
+  graceful `SIGTERM`/`SIGINT`/`SIGHUP` drain vs. `SIGKILL`/`CrashHost` races.
+  See [virtual-process-signals.md](virtual-process-signals.md).
+- **simulated local IPC (`AF_UNIX` `unix` / `unixpacket` / `unixgram`, named FIFO `S_IFIFO` stream I/O, and pipe virtual FDs)** —
+  Lands: pending feature (`godst` local-IPC track; builds on POSIX VFS `S_IFSOCK`
+  and `S_IFIFO` inodes and virtual FDs). Models stream, seqpacket, and datagram
+  Unix domain sockets bound to per-host VFS `ModeSocket` entries, POSIX
+  reader/writer rendezvous stream I/O on `ModeNamedPipe` VFS entries, and pipe
+  virtual FDs (`(*os.File).Fd()` + `SYS_PIPE`/`SYS_PIPE2`, retiring
+  `pipe-fd-fenced`). See [unix-domain-sockets.md](unix-domain-sockets.md).
+- **network fidelity and `Sim-DNS` (`*net.TCPConn`, post-`FIN` delayed `RST`, `MSG_PEEK`, `x/net/quic` UDP OOB, declared-host DNS)** —
+  Lands: pending feature (`godst` network-fidelity track). Attaches simulated TCP
+  state out-of-line on `netFD` to return concrete `*net.TCPConn`/`*net.TCPListener`
+  (`DialTCP`/`ListenTCP`), models 1-RTT post-`FIN` `RST` delivery (retiring
+  `net-first-write-after-fin`), adds `MSG_PEEK|MSG_DONTWAIT` and `*net.UDPConn`
+  `x/net/quic` OOB/dual-stack support, and resolves declared `Host` names via
+  `Sim-DNS`. See [network-fidelity-and-sim-dns.md](network-fidelity-and-sim-dns.md).
 - **raw and zoned block devices (`S_IFBLK`, `BLK*` ioctls, `O_DIRECT`, ZNS/SMR, `io_uring`)** —
-  Lands: deferred until triggered by user when `dataport`'s storage-node
-  extent-store specification settles (user-authorized deferral; zero retrofit to
-  existing `testing/simulation` signatures or filesystem consumers). Models raw
-  block device nodes (`HostConfig` device declarations), `BLKGETSIZE64` /
-  `BLKSSZGET` / `BLKPBSZGET` / `BLKDISCARD` ioctls, strict `O_DIRECT` buffer and
-  offset alignment, volatile drive write-cache loss across `CrashHost` (distinct
-  from kernel page-cache survival across `CrashProcess`), sector-granular torn
-  writes, optional ZNS/SMR sequential write-pointer and open-zone enforcement,
-  and a deterministic `io_uring` block-I/O subset. See
-  [raw-and-zoned-block-devices.md](raw-and-zoned-block-devices.md).
-- **simulated Unix domain sockets (`unix` / `unixpacket` over per-host VFS `S_IFSOCK` inodes)** —
-  Lands: deferred until triggered by user when a workload requires local IPC over
-  `AF_UNIX` sockets (user-authorized deferral; zero retrofit — additive unfencing
-  in `net` and `os` reusing `dstWireEnd` and per-host VFS trees). Models stream and
-  seqpacket Unix domain sockets bound to per-host filesystem `ModeSocket` entries,
-  enforcing `EADDRINUSE` until `os.Remove`, host-local isolation, and `CrashHost`
-  socket durability semantics. See
-  [unix-domain-sockets.md](unix-domain-sockets.md).
+  Lands: deferred until triggered by user if a v2 storage workload targets raw
+  `/dev/nvme*` or ZNS block devices (`dataport` v1 standardized on buffered
+  `pread`/`pwrite` + `fdatasync` + `FADV_DONTNEED`; user-authorized deferral;
+  zero retrofit to existing `testing/simulation` signatures or filesystem
+  consumers). See [raw-and-zoned-block-devices.md](raw-and-zoned-block-devices.md).
 - **declarative sub-host process UTS and root-directory overrides (`ProcessConfig.Hostname` / `RootDir`)** —
   Lands: deferred until triggered by user if a co-pod container workload requires
   distinct hostnames or chroot trees on a shared host filesystem (user-authorized
-  deferral; zero retrofit — additive fields on `ProcessConfig`). Records why raw
-  Linux `unshare`/`setns`/`mount` syscalls remain permanently out of scope (`Host`
-  already models full machine/container isolation and `ProcessConfig.PIDNamespace`
-  models shared-disk PID namespace isolation) while preserving the declarative
-  `ProcessConfig` path for sub-host UTS or root-path overrides. See
+  deferral; zero retrofit — additive fields on `ProcessConfig`). See
   [sub-host-process-uts-and-rootdir.md](sub-host-process-uts-and-rootdir.md).

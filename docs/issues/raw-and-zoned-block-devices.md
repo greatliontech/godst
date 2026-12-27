@@ -1,30 +1,33 @@
 # Raw and zoned block devices (`S_IFBLK`, `BLK*` ioctls, `O_DIRECT`, ZNS/SMR, `io_uring`)
 
-**Lands:** deferred until triggered by user when `dataport`'s storage-node
-extent-store specification settles (user-authorized deferral; zero retrofit to
-existing `testing/simulation` signatures or filesystem-backed consumers).
+**Lands:** deferred until triggered by user if a v2 storage workload targets raw
+`/dev/nvme*` or ZNS block devices directly (`dataport` v1 standardized on
+buffered `pread`/`pwrite` + `fdatasync` + `posix_fadvise(FADV_DONTNEED)`; user-authorized
+deferral; zero retrofit to existing `testing/simulation` signatures or
+filesystem-backed consumers).
 
 ## Context and deferral rationale
 
-Filesystem-backed storage engines (`pando`, `tugboat/wal`, `protodb`) operate on
-regular files, directories, `mmap`, `flock`, and `fallocate` over each simulated
-host's in-memory POSIX VFS (`src/os/dst_fs.go`). By contrast, raw block-device
-engines such as `dataport` bypass the filesystem and write directly to `/dev/nvme*`
-or `/dev/sd*` block nodes (`S_IFBLK`) using `O_DIRECT` aligned `pread`/`pwrite`
-(or `io_uring`), block `ioctl` geometry queries, trim/discard commands, and
-optional ZNS/host-managed SMR sequential-zone state machines.
+Filesystem-backed storage engines (`pando`, `tugboat/wal`, `protodb`, `varve`,
+and `dataport` v1's buffered extent store using `pread`/`pwrite` + `fdatasync` +
+`FADV_DONTNEED`, with `SYS_FADVISE64` scheduled in the POSIX VFS expansion)
+operate on regular files, directories, `mmap`, `flock`/OFD locks, and
+`fallocate` over each simulated host's in-memory POSIX VFS (`src/os/dst_fs.go`). By contrast, raw block-device or ZNS engines bypass the
+filesystem and write directly to `/dev/nvme*` or `/dev/ng*` block/char nodes
+(`S_IFBLK`) using `O_DIRECT` aligned `pread`/`pwrite` (or `io_uring`), block
+`ioctl` geometry queries, trim/discard commands, and ZNS/host-managed SMR
+sequential-zone state machines.
 
 Currently in `godst`, `/dev/null` (`S_IFCHR`) is the only modeled device node,
 `ioctl` is uniformly fenced (`design.md`, "The interception boundary"),
 `O_DIRECT` is accepted without alignment checks, and power-loss tears (`CrashTear`)
 operate at 4 KiB VFS page granularity rather than physical/logical block sectors.
-Because `dataport`'s storage-node extent-store specification has not
-yet settled whether v1 targets conventional `S_IFBLK` block devices, ZNS/FDP zones,
-or `io_uring` vs `pread`/`pwrite`, building speculative kernel block/zone ABI
-machinery prematurely risks modeling the wrong subset. Adding block devices later
-is purely additive (`HostConfig` device declarations + `os`/`syscall` device
-dispatch) and requires zero breaking changes to `testing/simulation` or existing
-consumers.
+Because `dataport` v1 intentionally dropped `O_DIRECT` and `io_uring` in favor of
+buffered I/O + `FADV_DONTNEED`, building kernel block/zone ABI machinery remains
+parked until a raw-device or ZNS workload is actively pursued. Adding block
+devices later is purely additive (`HostConfig` device declarations + `os`/`syscall`
+device dispatch) and requires zero breaking changes to `testing/simulation` or
+existing consumers.
 
 ## Scope when triggered
 

@@ -1,42 +1,58 @@
-# Simulated Unix domain sockets (`unix` / `unixpacket` over per-host VFS `S_IFSOCK` inodes)
+# Simulated local IPC: Unix domain sockets (`unix` / `unixpacket` / `unixgram`), named FIFO (`S_IFIFO`) stream I/O, and pipe virtual FDs
 
-**Lands:** deferred until triggered by user when a workload requires local IPC
-over `AF_UNIX` sockets (user-authorized deferral; zero retrofit — additive
-unfencing in `src/net/` and `src/os/`).
+**Lands:** pending feature — `godst` local-IPC track (follows the POSIX VFS
+expansion introducing per-host VFS `S_IFSOCK` and `S_IFIFO` metadata inodes,
+symlink-resolving `namei` path lookup, and raw virtual-FD dispatch; zero changes
+to `testing/simulation`'s exported API).
 
-## Context and deferral rationale
+## Context
 
-`godst` currently fences `"unix"`, `"unixgram"`, and `"unixpacket"` in `src/net/`
-(`design.md`). Local single-host and co-pod communication in `pando`, `tugboat`,
-and `protodb` uses either loopback TCP (`127.0.0.1`) or shared host files, so
-`AF_UNIX` is not required for those subsystems. Supporting Unix domain sockets
-later requires zero changes to `testing/simulation`'s public API: it is a purely
-internal coordination seam between `src/net/` and `src/os/`'s per-host filesystem
-tree.
+`godst` currently models anonymous `os.Pipe()` streams (`src/os/dst_pipe.go`),
+while fencing `"unix"`, `"unixgram"`, and `"unixpacket"` in `src/net/` and
+fencing `(*os.File).Fd()` on simulated pipes as well as raw `SYS_PIPE` /
+`SYS_PIPE2`; once the POSIX VFS track introduces `S_IFIFO` and `S_IFSOCK`
+metadata nodes, FIFO data-stream opens and `AF_UNIX` socket binds remain to be
+wired onto those inodes. Supporting full host-local IPC over VFS socket and FIFO
+inodes unblocks `AF_UNIX` daemon/systemd-notify workloads (`"unixgram"`
+`NOTIFY_SOCKET` in `spinedns`, `"unix"`/`"unixpacket"` local control planes in
+`mycelium`), unifies pipe descriptors with the `[2^30, 2^30+2^20)` virtual-FD
+table (retiring `pipe-fd-fenced` from `testing/simulation/conformance`), and
+requires zero changes to `api/go1-godst.txt`.
 
-## Scope when triggered
+## Scope
 
-1. **Per-host VFS socket inodes (`src/os/` + `src/net/`):**
-   - Binding a `"unix"` (`SOCK_STREAM`) or `"unixpacket"` (`SOCK_SEQPACKET`)
-     listener creates a `fs.ModeSocket` (`S_IFSOCK`) directory entry in the calling
-     goroutine's host VFS tree (respecting parent-directory existence, `os.Root` /
-     `cwd` relative path resolution, and Linux `sun_path` length limits), failing
-     with `syscall.EADDRINUSE` if the path already exists.
-   - Closing the `net.Listener` stops accepting new dials (`ECONNREFUSED` on the
-     stale socket inode) while leaving the filesystem entry present unless unlinked
-     (or matching Go `net.UnixListener`'s default unlink-on-close behavior when
-     created by `net.Listen`), and `os.Remove` unlinks the path without severing
-     already-established connections.
+1. **Per-host VFS `AF_UNIX` sockets (`"unix"`, `"unixpacket"`, `"unixgram"` in `src/net/` + `src/os/`):**
+   - Binding a `"unix"` (`SOCK_STREAM`), `"unixpacket"` (`SOCK_SEQPACKET`), or
+     `"unixgram"` (`SOCK_DGRAM`) listener/endpoint creates or binds an
+     `fs.ModeSocket` (`S_IFSOCK`) entry in the calling goroutine's host VFS tree
+     (honoring intermediate symlink traversal, DAC, `cwd`, and Linux `sun_path`
+     `108`-byte bounds), failing with `syscall.EADDRINUSE` if the path already
+     exists.
+   - Closing a listener/bound endpoint stops accepting dials/datagrams
+     (`ECONNREFUSED` on stale socket inodes) while matching `net.UnixListener`'s
+     unlink-on-close semantics, and `os.Remove` unlinks the VFS entry without
+     severing already-established connections.
    - On `CrashHost`, unsynced `S_IFSOCK` directory entries revert with parent
-     directory durability, while durable `S_IFSOCK` entries survive as dead socket
-     files (`ECONNREFUSED` until `os.Remove` + re-bind), matching real Linux local
-     daemon recovery hazards.
-2. **Transport and isolation semantics:**
-   - Reuse the in-memory `dstWireEnd` transport for `"unix"` stream sockets (zero
-     link latency, bounded send buffer backpressure, half-close `CloseWrite` /
-     `CloseRead`, unread-data `RST` vs `FIN` on `Close`/exit/crash) and preserve
-     record boundaries for `"unixpacket"`.
-   - Enforce strict host-local isolation (`DST-NODE-ISOLATION`): dialing `/run/app.sock`
-     on host `"h1"` resolves only against `"h1"`'s VFS tree and can never reach a
-     listener bound at `/run/app.sock` on `"h2"`. Inter-host network partitions
-     (`Partition`, `IsolateHost`) never affect host-local Unix domain sockets.
+     directory durability, while durable `S_IFSOCK` entries survive as dead
+     socket files (`ECONNREFUSED` until `os.Remove` + re-bind).
+2. **`AF_UNIX` transport and host-local isolation:**
+   - Reuse `dstWireEnd` for `"unix"` byte streams, preserve message/record
+     boundaries and `EMSGSIZE` / bounded receive queues for `"unixpacket"` and
+     `"unixgram"` (`DialUnix`, `ListenUnix`, `ListenUnixgram`), and enforce
+     strict host-local isolation (`DST-NODE-ISOLATION`, unaffected by inter-host
+     `Partition` or `IsolateHost`).
+3. **Named FIFO (`S_IFIFO`) stream I/O and pipe virtual FDs (`src/os/` + `src/syscall/`):**
+   - Wire non-`O_PATH` opens of `S_IFIFO` VFS nodes onto a per-inode host-local
+     `dstPipe` buffer implementing POSIX reader/writer open rendezvous (blocking
+     `O_RDONLY` until a writer opens and `O_WRONLY` until a reader opens on the
+     bubble virtual clock; `O_RDONLY|O_NONBLOCK` succeeding immediately;
+     `O_WRONLY|O_NONBLOCK` with no reader returning `syscall.ENXIO`; `O_RDWR`
+     succeeding without blocking per Linux), resetting buffered in-flight FIFO
+     bytes on `CrashHost` while synced `S_IFIFO` dirents survive.
+   - Mint virtual FDs in `[2^30, 2^30+2^20)` for `*dstPipeEnd` handles on
+     `(*os.File).Fd()` and intercept `syscall.Pipe`/`syscall.Pipe2` as well as
+     raw `SYS_PIPE`/`SYS_PIPE2` (`O_CLOEXEC`, `O_NONBLOCK` — noting both
+     `syscall.pipe2` and `golang.org/x/sys/unix.Pipe2` are `//sysnb` wrappers
+     entering `RawSyscall` rather than `Syscall`, so interception must respect
+     the `RawSyscall` `//go:nosplit` / named-wrapper boundary), retiring
+     `pipe-fd-fenced` from `conformance`.
