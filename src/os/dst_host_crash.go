@@ -156,11 +156,10 @@ func dstRestoreNodeLocked(node *dstFSNode, restored, ancestors map[*dstFSNode]bo
 	// Advisory locks need no explicit clearing here: every flock is owned by a
 	// virtual descriptor, and dstCloseHostFilesFor released the host's entire
 	// descriptor table before the disk was restored — the locks went with it.
-	if node.isDevice() {
-		// A character device stores nothing (data, synced, and its page cache
-		// are nil for its whole life): the metadata restore above is the whole
-		// of its reboot, and the regular-file branch below would dereference
-		// the page cache it does not have.
+	if !node.isDir && !node.isRegular() {
+		// Non-regular, non-directory VFS nodes (character devices, symbolic
+		// links, and special nodes) own no memfd page cache or block spans: the
+		// metadata and nlink restore above is the whole of their reboot.
 		return
 	}
 	if !node.isDir {

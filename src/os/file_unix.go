@@ -480,7 +480,7 @@ func Link(oldname, newname string) error {
 // If there is an error, it will be of type *LinkError.
 func Symlink(oldname, newname string) error {
 	if dstSimEnabled {
-		if err, fenced := dstFSFencedLink("symlink", oldname, newname); fenced {
+		if handled, err := dstSymlink(oldname, newname); handled {
 			return err
 		}
 	}

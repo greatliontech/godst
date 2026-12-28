@@ -32,7 +32,7 @@ func DSTFSNodeOwner(name string) (uid, gid, syncedUid, syncedGid uint32, ok bool
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
-	res, errno := dstFSNameiHereFlagsLocked(name, dstLookupAssertFinalSlash|dstLookupBypassDAC|dstLookupNoDentry)
+	res, errno := dstFSNameiHereFlagsLocked(name, dstLookupNoFollow|dstLookupAssertFinalSlash|dstLookupBypassDAC|dstLookupNoDentry)
 	if errno != nil || res.node == nil {
 		return 0, 0, 0, 0, false
 	}
@@ -46,7 +46,7 @@ func dstFSNodeStateFull(name string) (cur, synced string, curEntries, syncedEntr
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
-	res, errno := dstFSNameiHereFlagsLocked(name, dstLookupAssertFinalSlash|dstLookupBypassDAC|dstLookupNoDentry)
+	res, errno := dstFSNameiHereFlagsLocked(name, dstLookupNoFollow|dstLookupAssertFinalSlash|dstLookupBypassDAC|dstLookupNoDentry)
 	if errno != nil || res.node == nil {
 		return "", "", nil, nil, 0, 0, 0, 0, false
 	}
@@ -68,7 +68,7 @@ func DSTFSNodeSparseStats(name string) (size, syncedSize, allocatedPages, synced
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	_, _, node, errno := dstFSResolve(name)
-	if errno != nil || node == nil || node.isDir || node.isDevice() {
+	if errno != nil || node == nil || !node.isRegular() {
 		return 0, 0, 0, 0, false
 	}
 	return int64(len(node.data)), node.synced.size, node.allocatedPagesLocked(), int64(len(node.synced.pages)), true
@@ -84,7 +84,7 @@ func DSTFSNodeDurablePagePtr(name string, pg int64) (uintptr, bool) {
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	_, _, node, errno := dstFSResolve(name)
-	if errno != nil || node == nil || node.isDir || node.isDevice() {
+	if errno != nil || node == nil || !node.isRegular() {
 		return 0, false
 	}
 	p := node.synced.pages[pg]
@@ -147,6 +147,6 @@ func DSTNameiEmptyUnconfinedPrecondition() (nameiErr error, procErrno uint) {
 	d := &dstFSDisk{root: &dstFSNode{isDir: true}}
 	d.rootDentry = &dstFSDentry{node: d.root, name: "/"}
 	_, nameiErr = dstNameiLocked("", dstNameiReq{disk: d, startDentry: d.rootDentry})
-	_, _, _, errno := dstProcStatDataAbs(dstProcBootIDPath)
+	_, _, errno := dstProcStatDataAbs(dstProcBootIDPath)
 	return nameiErr, uint(errno)
 }

@@ -29,6 +29,8 @@ func statKind(fi os.FileInfo) string {
 	switch {
 	case m.IsDir():
 		return "d"
+	case m&os.ModeSymlink != 0:
+		return "L"
 	case m&os.ModeCharDevice != 0:
 		return "c"
 	case m&os.ModeNamedPipe != 0:
@@ -65,7 +67,7 @@ func flagName(flag int) string {
 		name string
 	}{
 		{os.O_CREATE, "O_CREATE"}, {os.O_EXCL, "O_EXCL"}, {os.O_TRUNC, "O_TRUNC"},
-		{os.O_APPEND, "O_APPEND"},
+		{os.O_APPEND, "O_APPEND"}, {syscall.O_NOFOLLOW, "O_NOFOLLOW"}, {syscall.O_DIRECTORY, "O_DIRECTORY"},
 	} {
 		if flag&f.bit != 0 {
 			parts = append(parts, f.name)
@@ -353,6 +355,71 @@ func fsStat(rel string, fromCreate bool) op {
 	}
 }
 
+func fsLstat(rel string, fromCreate bool) op {
+	return op{
+		name:           fmt.Sprintf("lstat(%q) fromCreate=%v", rel, fromCreate),
+		permFromCreate: fromCreate,
+		run: func(w *world) outcome {
+			fi, err := os.Lstat(w.path(rel))
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			return outcome{N: -1, State: "name=" + fi.Name() + " " + statState(fi)}
+		},
+	}
+}
+
+func fsLstatSys(rel string) op {
+	return op{
+		name: fmt.Sprintf("lstat-sys(%q)", rel),
+		run: func(w *world) outcome {
+			fi, err := os.Lstat(w.path(rel))
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			st, ok := fi.Sys().(*syscall.Stat_t)
+			if !ok || st == nil {
+				return outcome{N: -1, State: "sys=nil"}
+			}
+			uidMatch := st.Uid == uint32(os.Getuid())
+			gidMatch := st.Gid == uint32(os.Getgid())
+			if fi.IsDir() {
+				return outcome{
+					N:     -1,
+					State: fmt.Sprintf("sys=stat ifmt=%#o uid=%v gid=%v blk=%v", st.Mode&syscall.S_IFMT, uidMatch, gidMatch, st.Blksize > 0),
+				}
+			}
+			return outcome{
+				N: -1,
+				State: fmt.Sprintf("sys=stat ifmt=%#o size=%d nlink=%d uid=%v gid=%v blk=%v",
+					st.Mode&syscall.S_IFMT, st.Size, st.Nlink, uidMatch, gidMatch, st.Blksize > 0),
+			}
+		},
+	}
+}
+
+func fsSymlink(target, newRel string) op {
+	return op{
+		name: fmt.Sprintf("symlink(%q, %q)", target, newRel),
+		run: func(w *world) outcome {
+			return outcome{Err: errClass(os.Symlink(target, w.path(newRel))), N: -1}
+		},
+	}
+}
+
+func fsReadlink(rel string) op {
+	return op{
+		name: fmt.Sprintf("readlink(%q)", rel),
+		run: func(w *world) outcome {
+			target, err := os.Readlink(w.path(rel))
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			return outcome{N: len(target), State: "target=" + target}
+		},
+	}
+}
+
 func fsFstat(slot int, fromCreate bool) op {
 	return op{
 		name:           fmt.Sprintf("fstat(slot %d) fromCreate=%v", slot, fromCreate),
@@ -619,6 +686,8 @@ func fsReadDir(rel string) op {
 				kind := "f"
 				if e.IsDir() {
 					kind = "d"
+				} else if e.Type()&os.ModeSymlink != 0 {
+					kind = "L"
 				}
 				parts[i] = e.Name() + ":" + kind
 			}
@@ -1324,6 +1393,68 @@ func fsCoverageOps() []op {
 	add(fsReadDir("f1"))     // ENOTDIR
 	add(fsReadDir("absent")) // ENOENT
 
+	// Symbolic-link ladder: target bounds, 40/41 ELOOP boundary, follow vs
+	// no-follow, trailing-slash traversal, O_NOFOLLOW/O_DIRECTORY/O_EXCL,
+	// Lchown vs Chown, hard-linked symlinks, Rename, Remove, and RemoveAll.
+	add(fsSymlink("", "sym_empty"))
+	add(fsSymlink(strings.Repeat("x", 4095), "sym_4095"))
+	add(fsReadlink("sym_4095"))
+	add(fsLstat("sym_4095", false))
+	add(fsLstatSys("sym_4095"))
+	add(fsRemove("sym_4095"))
+	add(fsSymlink(strings.Repeat("x", 4096), "sym_4096"))
+	add(fsSymlink("f1", "s_f1"))
+	add(fsSymlink("d1", "s_d1"))
+	add(fsSymlink("no_such_target", "s_dang"))
+	add(fsReadlink("f1"))     // EINVAL on regular file
+	add(fsReadlink("d1"))     // EINVAL on directory
+	add(fsReadlink("absent")) // ENOENT
+	add(fsReadlink("s_f1"))
+	add(fsReadlink("s_f1/"))   // ENOTDIR
+	add(fsReadlink("s_d1/"))   // follows s_d1 -> dir -> EINVAL
+	add(fsReadlink("s_dang/")) // follows s_dang -> missing -> ENOENT
+	add(fsLstat("s_f1", false))
+	add(fsLstat("s_f1/", false))
+	add(fsLstat("s_d1/", true))
+	add(fsLstat("s_dang", false))
+	add(fsLstat("s_dang/", false))
+	add(fsStat("s_f1", false))
+	add(fsStat("s_d1", true))
+	add(fsStat("s_dang", false))
+	add(fsReadDir("s_d1"))
+	add(fsOpenProbe("open-nofollow", "s_f1", os.O_RDONLY|syscall.O_NOFOLLOW))
+	add(fsOpenProbe("open-nofollow-dir", "s_d1", os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY))
+	add(fsOpenProbe("open-nofollow-slash", "s_d1/", os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY))
+	add(fsOpen("s_dang", os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644, false))
+	add(fsOpen("s_dang/", os.O_RDWR|os.O_CREATE, 0o644, false))
+	add(fsMkdir("s_d1/", 0o755))
+	add(fsMkdir("s_dang/", 0o755))
+	add(fsMkdirAll("s_d1", 0o755))
+	add(fsMkdirAll("s_f1", 0o755))
+	add(fsMkdirAll("s_dang", 0o755))
+	add(fsChownSelf("s_dang", true))  // Lchown on dangling succeeds
+	add(fsChownSelf("s_dang", false)) // Chown on dangling fails ENOENT
+	add(fsLink("s_f1", "s_f1_hard"))
+	add(fsLstatSys("s_f1"))
+	add(fsRemove("s_f1_hard"))
+	add(fsRemove("s_d1/"))   // ENOTDIR: Remove does not follow slashed symlink
+	add(fsRemoveAll("s_d1/")) // unlinks symlink s_d1 only; d1 survives!
+	add(fsStat("d1", true))
+	for i := 1; i <= 41; i++ {
+		target := "f1"
+		if i > 1 {
+			target = fmt.Sprintf("hop_%02d", i-1)
+		}
+		add(fsSymlink(target, fmt.Sprintf("hop_%02d", i)))
+	}
+	add(fsStat("hop_40", false)) // 40 symlinks succeeds
+	add(fsStat("hop_41", false)) // 41 symlinks -> ELOOP
+	for i := 1; i <= 41; i++ {
+		add(fsRemove(fmt.Sprintf("hop_%02d", i)))
+	}
+	add(fsRemove("s_f1"))
+	add(fsRemove("s_dang"))
+
 	// The /dev/null device ladder (non-mutating ops only — see doc.go).
 	add(fsDevNullOpen(os.O_RDONLY, false))
 	add(fsDevNullOpen(os.O_WRONLY|os.O_TRUNC, false))
@@ -1745,6 +1876,23 @@ func (g *fsGen) step() {
 		} else {
 			g.add(fsFdatasync("fdatasync-file", s))
 		}
+	case r < 98: // random symlink burst against live pool target
+		idx := g.pick()
+		target := fsPathPool[idx]
+		if g.rng.IntN(4) == 0 {
+			target = "dangling_target"
+		}
+		g.add(fsSymlink(target, "_sym1"))
+		g.add(fsSymlink("_sym1", "_sym2"))
+		g.add(fsReadlink("_sym1"))
+		g.add(fsLstat("_sym2", false))
+		fromCreate := target == fsPathPool[idx] && g.kind[idx] != 0 && g.permCreate[idx]
+		g.add(fsStat("_sym2", fromCreate))
+		g.add(fsOpenProbe("open-sym-nofollow", "_sym1", os.O_RDONLY|syscall.O_NOFOLLOW))
+		g.add(fsOpen("_sym1", os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600, false))
+		g.add(fsChownSelf("_sym1", true))
+		g.add(fsRemove("_sym2"))
+		g.add(fsRemove("_sym1"))
 	default: // chtimes + mtime read-back
 		idx := g.pick()
 		g.add(fsChtimes(fsPathPool[idx]))

@@ -909,6 +909,73 @@ func BenchmarkDSTNamei(b *testing.B) {
 			})
 		})
 	}
+
+	b.Run("SymlinkChain4/Unrooted", func(b *testing.B) {
+		b.ReportAllocs()
+		simulation.Run(1, func() {
+			simulation.Host("h", func() {
+				if err := os.MkdirAll("/a/b", 0o755); err != nil {
+					panic(err)
+				}
+				if err := os.WriteFile("/a/b/leaf", []byte("x"), 0o644); err != nil {
+					panic(err)
+				}
+				if err := os.Symlink("b/leaf", "/a/s4"); err != nil {
+					panic(err)
+				}
+				if err := os.Symlink("a/s4", "/s3"); err != nil {
+					panic(err)
+				}
+				if err := os.Symlink("s3", "/s2"); err != nil {
+					panic(err)
+				}
+				if err := os.Symlink("s2", "/s1"); err != nil {
+					panic(err)
+				}
+				for i := 0; i < b.N; i++ {
+					if _, err := os.Stat("/s1"); err != nil {
+						panic(err)
+					}
+				}
+			})
+		})
+	})
+
+	b.Run("SymlinkChain4/Rooted", func(b *testing.B) {
+		b.ReportAllocs()
+		simulation.Run(1, func() {
+			simulation.Host("h", func() {
+				if err := os.MkdirAll("/jail/a/b", 0o755); err != nil {
+					panic(err)
+				}
+				if err := os.WriteFile("/jail/a/b/leaf", []byte("x"), 0o644); err != nil {
+					panic(err)
+				}
+				r, err := os.OpenRoot("/jail")
+				if err != nil {
+					panic(err)
+				}
+				defer r.Close()
+				if err := r.Symlink("b/leaf", "a/s4"); err != nil {
+					panic(err)
+				}
+				if err := r.Symlink("a/s4", "s3"); err != nil {
+					panic(err)
+				}
+				if err := r.Symlink("s3", "s2"); err != nil {
+					panic(err)
+				}
+				if err := r.Symlink("s2", "s1"); err != nil {
+					panic(err)
+				}
+				for i := 0; i < b.N; i++ {
+					if _, err := r.Stat("s1"); err != nil {
+						panic(err)
+					}
+				}
+			})
+		})
+	})
 }
 
 func itoaBench(n int) string {

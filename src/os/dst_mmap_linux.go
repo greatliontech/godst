@@ -211,9 +211,9 @@ func dstFDMmap(fd int, offset int64, length int, prot int, flags int) ([]byte, s
 		return nil, dstFDErr(err), true
 	}
 	defer file.leave()
-	if file.node == nil || file.node.isDir || file.node.isDevice() {
-		// A device node is ENODEV like a directory: the real /dev/null has no
-		// mmap op (host-verified for MAP_SHARED and MAP_PRIVATE alike).
+	if file.node == nil || !file.node.isRegular() {
+		// Non-regular VFS nodes (directories, character devices, special nodes)
+		// have no page-cache memfd to map and return ENODEV.
 		return nil, syscall.ENODEV, true
 	}
 	if !file.rd || writable && !file.wr {

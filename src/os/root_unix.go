@@ -169,11 +169,7 @@ func rootStat(r *Root, name string, lstat bool) (FileInfo, error) {
 func rootSymlink(r *Root, oldname, newname string) error {
 	if dstSimEnabled {
 		if dstRootActive(r) {
-			if err := r.root.incref(); err != nil {
-				return &LinkError{"symlinkat", oldname, newname, err}
-			}
-			r.root.decref()
-			return &LinkError{"symlinkat", oldname, newname, dstErrUnsupportedFS}
+			return dstRootSymlink(r, oldname, newname)
 		}
 	}
 	_, err := doInRoot(r, newname, 0, nil, func(parent sysfdType, name string, endsInSlash bool) (struct{}, error) {

@@ -553,12 +553,14 @@ func TestDiagnosticsCausalTimelineTCPAndFilesystemTransitions(t *testing.T) {
 					fill.Close()
 					_, _ = os.OpenFile("/denied.bin", os.O_CREATE|os.O_RDWR, 0o644)
 					_ = os.Mkdir("/denied-dir", 0o755)
+					_ = os.Symlink("/wal.log", "/denied-sym")
 					rootH, err := os.OpenRoot("/")
 					if err != nil {
 						t.Fatalf("OpenRoot: %v", err)
 					}
 					_, _ = rootH.OpenFile("root-denied.bin", os.O_CREATE|os.O_RDWR, 0o644)
 					_ = rootH.Mkdir("root-denied-dir", 0o755)
+					_ = rootH.Symlink("wal.log", "root-denied-sym")
 					_ = rootH.MkdirAll("root-existing/mid/leaf", 0o755)
 					rootH.Close()
 
@@ -641,8 +643,10 @@ func TestDiagnosticsCausalTimelineTCPAndFilesystemTransitions(t *testing.T) {
 		`op=fallocate path="/fill.bin" (written=0 requested=8192)`,
 		`op=create path="/denied.bin"`,
 		`op=mkdir path="/denied-dir"`,
+		`op=symlink path="/denied-sym"`,
 		`op=create path="root-denied.bin"`,
 		`op=mkdir path="root-denied-dir"`,
+		`op=symlink path="root-denied-sym"`,
 		`op=mkdir path="root-existing/mid"`,
 		`op=pwrite path="/fill-at.bin" (written=0 requested=4096)`,
 	}

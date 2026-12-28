@@ -82,6 +82,8 @@ func dstFillStatFromInfo(stat *syscall.Stat_t, dfi *dstFileInfo) {
 		// the next twelve bits for small numbers).
 		stat.Mode |= syscall.S_IFCHR
 		stat.Rdev = 1<<8 | 3
+	case dfi.mode&ModeSymlink != 0:
+		stat.Mode |= syscall.S_IFLNK
 	case dfi.mode&ModeNamedPipe != 0:
 		stat.Mode |= syscall.S_IFIFO
 	default:
@@ -158,7 +160,7 @@ func dstStatfs(path string, buf *syscall.Statfs_t) (syscall.Errno, bool) {
 		return errno.(syscall.Errno), true
 	}
 	if res.procAbs != "" {
-		if _, _, _, procErrno := dstProcStatDataAbs(res.procAbs); procErrno != 0 {
+		if _, _, procErrno := dstProcStatDataAbs(res.procAbs); procErrno != 0 {
 			return procErrno, true
 		}
 		if buf == nil {

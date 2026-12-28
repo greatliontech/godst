@@ -590,6 +590,12 @@ func TestDSTHostFSSparseAndEpochFencing(t *testing.T) {
 	if _, err := fs.Stat(leakedFS, "wal"); !errors.Is(err, fs.ErrClosed) {
 		t.Fatalf("post-run fs.Stat(HostFS) = %v, want fs.ErrClosed", err)
 	}
+	if _, err := fs.Lstat(leakedFS, "wal"); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("post-run fs.Lstat(HostFS) = %v, want fs.ErrClosed", err)
+	}
+	if _, err := fs.ReadLink(leakedFS, "wal"); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("post-run fs.ReadLink(HostFS) = %v, want fs.ErrClosed", err)
+	}
 	if _, err := fs.ReadDir(leakedFS, "."); !errors.Is(err, fs.ErrClosed) {
 		t.Fatalf("post-run fs.ReadDir(HostFS) = %v, want fs.ErrClosed", err)
 	}
@@ -606,6 +612,12 @@ func TestDSTHostFSSparseAndEpochFencing(t *testing.T) {
 		}
 		if _, err := fs.Stat(leakedFS, "wal"); !errors.Is(err, fs.ErrClosed) {
 			t.Fatalf("cross-run fs.Stat(HostFS) = %v, want fs.ErrClosed", err)
+		}
+		if _, err := fs.Lstat(leakedFS, "wal"); !errors.Is(err, fs.ErrClosed) {
+			t.Fatalf("cross-run fs.Lstat(HostFS) = %v, want fs.ErrClosed", err)
+		}
+		if _, err := fs.ReadLink(leakedFS, "wal"); !errors.Is(err, fs.ErrClosed) {
+			t.Fatalf("cross-run fs.ReadLink(HostFS) = %v, want fs.ErrClosed", err)
 		}
 		if _, err := fs.ReadDir(leakedFS, "."); !errors.Is(err, fs.ErrClosed) {
 			t.Fatalf("cross-run fs.ReadDir(HostFS) = %v, want fs.ErrClosed", err)

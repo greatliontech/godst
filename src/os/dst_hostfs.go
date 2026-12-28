@@ -9,6 +9,7 @@ package os
 import (
 	"io"
 	"io/fs"
+	"path"
 	"syscall"
 	_ "unsafe" // for go:linkname
 )
@@ -31,9 +32,10 @@ type dstHostFS struct {
 }
 
 var (
-	_ fs.FS        = dstHostFS{}
-	_ fs.StatFS    = dstHostFS{}
-	_ fs.ReadDirFS = dstHostFS{}
+	_ fs.FS         = dstHostFS{}
+	_ fs.StatFS     = dstHostFS{}
+	_ fs.ReadDirFS  = dstHostFS{}
+	_ fs.ReadLinkFS = dstHostFS{}
 )
 
 //go:linkname dstHostFSFor
@@ -44,7 +46,7 @@ func dstHostFSFor(host uint32) fs.FS {
 	return dstHostFS{host: host, epoch: dstFSEpoch()}
 }
 
-func (h dstHostFS) resolveLocked(op, name string) (*dstFSNode, string, error) {
+func (h dstHostFS) resolveLocked(op, name string, noFollow bool) (*dstFSNode, string, error) {
 	if !fs.ValidPath(name) {
 		return nil, "", &PathError{Op: op, Path: name, Err: fs.ErrInvalid}
 	}
@@ -69,9 +71,14 @@ func (h dstHostFS) resolveLocked(op, name string) (*dstFSNode, string, error) {
 		d = newDstFSDisk(h.host)
 		dstFS.nextIno = savedIno
 	}
+	flags := dstLookupAssertFinalSlash | dstLookupBypassDAC | dstLookupNoDentry | dstLookupNoProc
+	if noFollow {
+		flags |= dstLookupNoFollow
+	}
 	res, errno := dstNameiLocked(name, dstNameiReq{
-		disk:  d,
-		flags: dstLookupAssertFinalSlash | dstLookupBypassDAC | dstLookupNoDentry | dstLookupNoProc,
+		disk:        d,
+		maxSymlinks: dstMaxSymlinks,
+		flags:       flags,
 	})
 	if errno != nil {
 		dstFS.mu.Unlock()
@@ -81,11 +88,7 @@ func (h dstHostFS) resolveLocked(op, name string) (*dstFSNode, string, error) {
 		dstFS.mu.Unlock()
 		return nil, "", &PathError{Op: op, Path: name, Err: syscall.ENOENT}
 	}
-	base := res.base
-	if res.parentNode == nil {
-		base = "."
-	}
-	return res.node, base, nil
+	return res.node, path.Base(name), nil
 }
 
 func dstHostSortedDirEntriesLocked(node *dstFSNode) []fs.DirEntry {
@@ -98,7 +101,7 @@ func dstHostSortedDirEntriesLocked(node *dstFSNode) []fs.DirEntry {
 }
 
 func (h dstHostFS) Stat(name string) (fs.FileInfo, error) {
-	node, base, err := h.resolveLocked("stat", name)
+	node, base, err := h.resolveLocked("stat", name, false)
 	if err != nil {
 		return nil, err
 	}
@@ -106,8 +109,29 @@ func (h dstHostFS) Stat(name string) (fs.FileInfo, error) {
 	return dstFileInfoForNode(base, node), nil
 }
 
+func (h dstHostFS) Lstat(name string) (fs.FileInfo, error) {
+	node, base, err := h.resolveLocked("lstat", name, true)
+	if err != nil {
+		return nil, err
+	}
+	defer dstFS.mu.Unlock()
+	return dstFileInfoForNode(base, node), nil
+}
+
+func (h dstHostFS) ReadLink(name string) (string, error) {
+	node, _, err := h.resolveLocked("readlink", name, true)
+	if err != nil {
+		return "", err
+	}
+	defer dstFS.mu.Unlock()
+	if !node.isSymlink() {
+		return "", &PathError{Op: "readlink", Path: name, Err: syscall.EINVAL}
+	}
+	return node.symlinkTarget, nil
+}
+
 func (h dstHostFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	node, _, err := h.resolveLocked("open", name)
+	node, _, err := h.resolveLocked("open", name, false)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +143,7 @@ func (h dstHostFS) ReadDir(name string) ([]fs.DirEntry, error) {
 }
 
 func (h dstHostFS) Open(name string) (fs.File, error) {
-	node, base, err := h.resolveLocked("open", name)
+	node, base, err := h.resolveLocked("open", name, false)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +151,7 @@ func (h dstHostFS) Open(name string) (fs.File, error) {
 	f := &dstHostFile{info: dstFileInfoForNode(base, node)}
 	if node.isDir {
 		f.entries = dstHostSortedDirEntriesLocked(node)
-	} else if !node.isDevice() {
+	} else if node.isRegular() {
 		f.img = node.snapshotDataLocked()
 	}
 	return f, nil

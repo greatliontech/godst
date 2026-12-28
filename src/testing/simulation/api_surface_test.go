@@ -53,11 +53,20 @@ func TestAPISurfaceUniformOutsideRun(t *testing.T) {
 	if _, ok := hfs.(fs.ReadDirFS); !ok {
 		t.Fatalf("HostFS does not implement fs.ReadDirFS")
 	}
+	if _, ok := hfs.(fs.ReadLinkFS); !ok {
+		t.Fatalf("HostFS does not implement fs.ReadLinkFS")
+	}
 	if _, err := hfs.Open("../escape"); !errors.Is(err, fs.ErrInvalid) {
 		t.Errorf("HostFS.Open(\"../escape\") = %v, want fs.ErrInvalid", err)
 	}
 	if _, err := fs.Stat(hfs, "../escape"); !errors.Is(err, fs.ErrInvalid) {
 		t.Errorf("fs.Stat(HostFS, \"../escape\") = %v, want fs.ErrInvalid", err)
+	}
+	if _, err := fs.Lstat(hfs, "../escape"); !errors.Is(err, fs.ErrInvalid) {
+		t.Errorf("fs.Lstat(HostFS, \"../escape\") = %v, want fs.ErrInvalid", err)
+	}
+	if _, err := fs.ReadLink(hfs, "../escape"); !errors.Is(err, fs.ErrInvalid) {
+		t.Errorf("fs.ReadLink(HostFS, \"../escape\") = %v, want fs.ErrInvalid", err)
 	}
 	if _, err := fs.ReadDir(hfs, "../escape"); !errors.Is(err, fs.ErrInvalid) {
 		t.Errorf("fs.ReadDir(HostFS, \"../escape\") = %v, want fs.ErrInvalid", err)
@@ -67,6 +76,12 @@ func TestAPISurfaceUniformOutsideRun(t *testing.T) {
 	}
 	if _, err := fs.Stat(hfs, "."); !errors.Is(err, fs.ErrClosed) {
 		t.Errorf("fs.Stat(HostFS, \".\") outside run = %v, want fs.ErrClosed", err)
+	}
+	if _, err := fs.Lstat(hfs, "."); !errors.Is(err, fs.ErrClosed) {
+		t.Errorf("fs.Lstat(HostFS, \".\") outside run = %v, want fs.ErrClosed", err)
+	}
+	if _, err := fs.ReadLink(hfs, "wal"); !errors.Is(err, fs.ErrClosed) {
+		t.Errorf("fs.ReadLink(HostFS, \"wal\") outside run = %v, want fs.ErrClosed", err)
 	}
 	if _, err := fs.ReadDir(hfs, "."); !errors.Is(err, fs.ErrClosed) {
 		t.Errorf("fs.ReadDir(HostFS, \".\") outside run = %v, want fs.ErrClosed", err)

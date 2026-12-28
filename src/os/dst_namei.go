@@ -8,6 +8,7 @@ package os
 
 import (
 	"errors"
+	"internal/stringslite"
 	"slices"
 	"syscall"
 )
@@ -59,9 +60,27 @@ const (
 	// disk.root altogether (HostFS and disk-fault lookups inspect only on-disk
 	// VFS nodes).
 	dstLookupNoProc
+
+	// dstLookupNoFollow stops on a terminal symbolic link instead of expanding
+	// it, unless the path ends in '/' and dstLookupNoFollowFinalSlash is unset.
+	dstLookupNoFollow
+
+	// dstLookupNoFollowFinalSlash suppresses trailing-'/' expansion of a
+	// terminal symbolic link when combined with dstLookupNoFollow.
+	dstLookupNoFollowFinalSlash
+
+	// dstLookupDoInRootPreflight executes doInRoot's pre-callback walk when the
+	// terminal syscall will fail upfront on flag validation (such as openat with
+	// O_CREAT|O_DIRECTORY): intermediate components, ".." rewrites, and
+	// per-component NUL checks run normally; an unslashed final component stops
+	// before parent MAY_EXEC and child lookup; a slashed final component runs
+	// doInRoot's terminal-slash symlink expansion and directory assertion.
+	dstLookupDoInRootPreflight
 )
 
 const (
+	dstMaxSymlinks     = 40
+	dstPathMax         = 4096
 	dstRootMaxSteps    = 255
 	dstRootMaxRestarts = 8
 )
@@ -91,6 +110,7 @@ type dstNameiRes struct {
 	procAbs       string // non-empty ("/proc" or "/proc/...") when dstLookupAllowProc resolved inside procfs
 	trailingSlash bool
 	finalDot      bool // true iff resolution terminated at a "." component (including confined ".." collapsing to root)
+	lastNorm      bool // true iff resolution terminated at a normal directory entry component (Linux LAST_NORM)
 }
 
 // dstNameiLocked resolves name component-by-component under dstFS.mu.
@@ -118,6 +138,9 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 	noDentry := req.flags&dstLookupNoDentry != 0
 	interceptProc := req.flags&dstLookupNoProc == 0
 	allowProc := req.flags&dstLookupAllowProc != 0
+	noFollow := req.flags&dstLookupNoFollow != 0
+	noFollowFinalSlash := req.flags&dstLookupNoFollowFinalSlash != 0
+	preflight := req.flags&dstLookupDoInRootPreflight != 0
 	wrapCreateWhole := func(e error) error {
 		if createDirs {
 			return &PathError{Op: "mkdirat", Path: name, Err: e}
@@ -141,12 +164,15 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 	)
 	if req.rootCeiling != nil {
 		var err error
-		parts, endsInSlash, err = dstSplitPathInRootInto(name, partsBuf[:0])
+		parts, endsInSlash, err = dstSplitPathInRootJoinInto(name, nil, nil, partsBuf[:0])
 		if err != nil {
 			return dstNameiRes{}, wrapCreateWhole(err)
 		}
 		stack = append(stackBuf[:0], rootFrame(req.rootCeiling))
 	} else {
+		if stringslite.IndexByte(name, 0) >= 0 {
+			return dstNameiRes{}, syscall.EINVAL
+		}
 		if name == "" {
 			return dstNameiRes{}, syscall.ENOENT
 		}
@@ -188,6 +214,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 
 	steps := 0
 	restarts := 0
+	symlinks := 0
 	procInvalid := false
 	for i := 0; i < len(parts); {
 		if req.rootCeiling != nil {
@@ -199,6 +226,19 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 		part := parts[i]
 		last := i == len(parts)-1
 		cur := stack[len(stack)-1]
+		if req.rootCeiling != nil && stringslite.IndexByte(part, 0) >= 0 {
+			if createDirs {
+				op := "openat"
+				if last {
+					op = "mkdirat"
+				}
+				return dstNameiRes{}, &PathError{Op: op, Path: dstJoinPartsSlash(parts[:i+1]), Err: syscall.EINVAL}
+			}
+			return dstNameiRes{}, syscall.EINVAL
+		}
+		if preflight && last && !endsInSlash && part != ".." {
+			return dstNameiRes{}, nil
+		}
 
 		if cur.isProc {
 			if procInvalid {
@@ -291,6 +331,99 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 				continue
 			}
 			child := cur.node.entries[part]
+			if child != nil && child.isSymlink() {
+				if createDirs && last {
+					// In Root.MkdirAll, a terminal symlink is never expanded to
+					// create a missing target; instead doInRoot stats fullname
+					// to accept an existing directory, reject a non-directory
+					// with ENOTDIR, report a missing target as EEXIST, and
+					// surface any other lookup error (ELOOP, escape, EACCES).
+					relPath := dstJoinPartsSlash(parts[:i+1])
+					statRes, statErr := dstNameiLocked(name, dstNameiReq{
+						disk:        req.disk,
+						startDentry: req.rootCeiling,
+						rootCeiling: req.rootCeiling,
+						maxSymlinks: req.maxSymlinks,
+						flags:       dstLookupAssertFinalSlash | dstLookupAllowProc | (req.flags & (dstLookupBypassDAC | dstLookupNoDentry | dstLookupNoProc)),
+					})
+					if statErr == nil && statRes.procAbs != "" {
+						_, _, procErrno := dstProcStatDataAbs(statRes.procAbs)
+						if procErrno != 0 {
+							statErr = procErrno
+						}
+					} else if statErr == nil && statRes.node == nil {
+						statErr = syscall.ENOENT
+					}
+					switch {
+					case statErr == nil && statRes.node != nil && statRes.node.isDir:
+						return dstNameiRes{
+							parentDentry:  cur.dentry,
+							parentNode:    cur.node,
+							base:          part,
+							node:          statRes.node,
+							nodeDentry:    statRes.nodeDentry,
+							trailingSlash: endsInSlash,
+							lastNorm:      true,
+						}, nil
+					case statErr == nil:
+						return dstNameiRes{}, &PathError{Op: "mkdirat", Path: relPath, Err: syscall.ENOTDIR}
+					case statErr == syscall.ENOENT:
+						return dstNameiRes{}, &PathError{Op: "mkdirat", Path: relPath, Err: syscall.EEXIST}
+					default:
+						return dstNameiRes{}, &PathError{
+							Op:   "mkdirat",
+							Path: relPath,
+							Err:  &PathError{Op: "statat", Path: name, Err: statErr},
+						}
+					}
+				}
+				if createDirs || !last || (!endsInSlash && !noFollow) || (endsInSlash && !noFollowFinalSlash) {
+					if enforceDAC {
+						dstCoarseNodeRecord(child, false)
+					}
+					symlinks++
+					if symlinks > req.maxSymlinks {
+						return dstNameiRes{}, wrapCreateWhole(syscall.ELOOP)
+					}
+					target := child.symlinkTarget
+					if req.rootCeiling != nil {
+						newParts, newEndsInSlash, err := dstSplitPathInRootJoinInto(target, parts[:i], parts[i+1:], parts[:0])
+						if err != nil {
+							return dstNameiRes{}, wrapCreateWhole(err)
+						}
+						if last && newEndsInSlash {
+							endsInSlash = true
+						}
+						parts = newParts
+						continue
+					}
+					var subBuf [16]string
+					subParts, subSlash := dstFSComponentsInto(target, subBuf[:0])
+					if last && subSlash {
+						endsInSlash = true
+					}
+					if target[0] == '/' {
+						stack = append(stack[:0], rootFrame(req.disk.rootDentry))
+						procInvalid = false
+					}
+					rem := parts[i+1:]
+					var remBuf [16]string
+					if len(rem) == 0 {
+						parts = append(parts[:0], subParts...)
+					} else if len(rem) <= len(remBuf) && len(subParts)+len(rem) <= cap(parts) {
+						saved := append(remBuf[:0], rem...)
+						parts = append(parts[:0], subParts...)
+						parts = append(parts, saved...)
+					} else {
+						next := make([]string, 0, len(subParts)+len(rem))
+						next = append(next, subParts...)
+						next = append(next, rem...)
+						parts = next
+					}
+					i = 0
+					continue
+				}
+			}
 			if !createDirs && last {
 				if assertFinalSlash && endsInSlash && child != nil && !child.isDir {
 					return dstNameiRes{}, syscall.ENOTDIR
@@ -306,6 +439,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 					node:          child,
 					nodeDentry:    childDentry,
 					trailingSlash: endsInSlash,
+					lastNorm:      true,
 				}, nil
 			}
 			if child == nil {
@@ -358,26 +492,37 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 		if !allowProc {
 			return dstNameiRes{}, dstErrUnsupportedFS
 		}
+		lastName := stack[len(stack)-1].name
 		return dstNameiRes{
 			procAbs:       dstFormatProcFrames(stack[1:], endsInSlash),
 			trailingSlash: endsInSlash,
+			lastNorm:      lastName != "." && lastName != "..",
 		}, nil
 	}
 	return terminalDir(false)
 }
 
-// dstSplitPathInRootInto splits a Linux os.Root-relative path into dst without
-// heap-allocating when the component count fits dst's capacity, matching
-// splitPathInRoot(s, nil, nil) on Linux ("" -> dstErrEmptyPath, leading '/' ->
-// errPathEscapes, intermediate "." components dropped except at the end).
-func dstSplitPathInRootInto(s string, dst []string) (parts []string, endsInSlash bool, err error) {
+// dstSplitPathInRootJoinInto splits a Linux os.Root-relative path and joins it
+// between prefix and suffix into dst without heap-allocating when the combined
+// component count fits dst's capacity, matching splitPathInRoot on Linux
+// ("" -> dstErrEmptyPath, leading '/' -> errPathEscapes, intermediate "."
+// components dropped except a final "." when suffix is empty).
+func dstSplitPathInRootJoinInto(s string, prefix, suffix, dst []string) (parts []string, endsInSlash bool, err error) {
 	if len(s) == 0 {
 		return nil, false, dstErrEmptyPath
 	}
 	if IsPathSeparator(s[0]) {
 		return nil, false, errPathEscapes
 	}
-	parts = dst
+	var suffixBuf [16]string
+	if len(suffix) > 0 {
+		if len(suffix) <= len(suffixBuf) {
+			suffix = append(suffixBuf[:0], suffix...)
+		} else {
+			suffix = slices.Clone(suffix)
+		}
+	}
+	parts = append(dst[:0], prefix...)
 	i, j := 0, 1
 	for {
 		if j < len(s) && !IsPathSeparator(s[j]) {
@@ -400,6 +545,10 @@ func dstSplitPathInRootInto(s string, dst []string) (parts []string, endsInSlash
 		}
 		i = j
 	}
+	if len(suffix) > 0 && len(parts) > 0 && parts[len(parts)-1] == "." {
+		parts = parts[:len(parts)-1]
+	}
+	parts = append(parts, suffix...)
 	return parts, endsInSlash, nil
 }
 

@@ -401,6 +401,8 @@ func rootFSReadDir(rslot int, name string) op {
 				kind := "f"
 				if e.IsDir() {
 					kind = "d"
+				} else if e.Type()&os.ModeSymlink != 0 {
+					kind = "L"
 				}
 				parts[i] = e.Name() + ":" + kind
 			}
@@ -565,13 +567,7 @@ func rootSymlink(rslot int, oldname, newname string) op {
 			if r == nil {
 				return outcome{Err: nilSlot, N: -1}
 			}
-			err := r.Symlink(oldname, newname)
-			if err == nil {
-				// Clean up the host-created symlink immediately so both legs'
-				// trees remain identical after this self-contained probe.
-				_ = r.Remove(newname)
-			}
-			return rootOutcome(w, err)
+			return rootOutcome(w, r.Symlink(oldname, newname))
 		},
 	}
 }
@@ -584,8 +580,46 @@ func rootReadlink(rslot int, name string) op {
 			if r == nil {
 				return outcome{Err: nilSlot, N: -1}
 			}
-			_, err := r.Readlink(name)
-			return rootOutcome(w, err)
+			target, err := r.Readlink(name)
+			if err != nil {
+				return rootOutcome(w, err)
+			}
+			return outcome{N: len(target), State: "target=" + target}
+		},
+	}
+}
+
+func rootFSReadLink(rslot int, name string) op {
+	return op{
+		name: fmt.Sprintf("root-fs-readlink(root %d, %q)", rslot, name),
+		run: func(w *world) outcome {
+			r := slotRoot(w, rslot)
+			if r == nil {
+				return outcome{Err: nilSlot, N: -1}
+			}
+			target, err := fs.ReadLink(r.FS(), name)
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			return outcome{N: len(target), State: "target=" + target}
+		},
+	}
+}
+
+func rootFSLstat(rslot int, name string, fromCreate bool) op {
+	return op{
+		name:           fmt.Sprintf("root-fs-lstat(root %d, %q) fromCreate=%v", rslot, name, fromCreate),
+		permFromCreate: fromCreate,
+		run: func(w *world) outcome {
+			r := slotRoot(w, rslot)
+			if r == nil {
+				return outcome{Err: nilSlot, N: -1}
+			}
+			fi, err := fs.Lstat(r.FS(), name)
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			return outcome{N: -1, State: "name=" + fi.Name() + " " + statState(fi)}
 		},
 	}
 }
@@ -607,22 +641,6 @@ func rootAllowlist() []allowEntry {
 				sp, sRest, sok := parseStatePerm(sim.State)
 				return hok && sok && hRest == sRest && host.N == sim.N &&
 					hp == sp&^hostUmask && hp != sp
-			},
-		},
-		{
-			key:  "root-symlink-fenced",
-			cite: `design.md §In-memory deterministic filesystem: "Symbolic links ... are unmodeled and fenced"`,
-			match: func(o op, host, sim outcome) bool {
-				if strings.HasPrefix(o.name, "root-symlink(") {
-					return host.Err == "" && sim.Err == "LinkError(symlinkat)/dst-unsupported" &&
-						host.State == "" && strings.HasPrefix(sim.State, "old=")
-				}
-				if strings.HasPrefix(o.name, "root-readlink(") {
-					return host.Err == "PathError(readlinkat)/errno:EINVAL" &&
-						sim.Err == "PathError(readlinkat)/dst-unsupported" &&
-						host.State == sim.State && strings.HasPrefix(sim.State, "path=")
-				}
-				return false
 			},
 		},
 		{
@@ -814,9 +832,100 @@ func rootCoverageOps() []op {
 		rootChmod(0, "perm0", 0o644),
 		rootRemove(0, "perm0"),
 
-		// Deliberate firings of remaining allowlist entries.
-		rootSymlink(0, "f1", "sym_probe"),            // fires root-symlink-fenced (Symlink)
-		rootReadlink(0, "f1"),                        // fires root-symlink-fenced (Readlink)
+		// Symbolic-link and os.Root escape-confinement ladder (rootMaxSymlinks = 8).
+		rootSymlink(1, "f1", "closed_sym"),
+		rootReadlink(1, "f1"),
+		rootSymlink(0, "", "empty_sym"),
+		rootSymlink(0, strings.Repeat("z", 4096), "long_sym"),
+		rootSymlink(0, "", "../esc_sym"),
+		rootSymlink(0, "f1", "s_f1"),
+		rootSymlink(0, "d1", "s_d1"),
+		rootSymlink(0, "no_such", "s_dang"),
+		rootSymlink(0, "/outside", "s_abs"),
+		rootSymlink(0, "../outside", "s_up"),
+		rootSymlink(0, "../../outside", "d1/s_deep_up"),
+		rootSymlink(0, "../f1", "d1/s_in_bounds"),
+		rootReadlink(0, "f1"),
+		rootReadlink(0, "s_f1"),
+		rootReadlink(0, "s_f1/"),
+		rootReadlink(0, "s_d1/"),
+		rootReadlink(0, "s_dang"),
+		rootReadlink(0, "s_dang/"),
+		rootReadlink(0, "s_abs"),
+		rootReadlink(0, "s_abs/"),
+		rootFSReadLink(0, "s_f1"),
+		rootFSReadLink(0, "../bad"),
+		rootFSLstat(0, "s_abs", false),
+		rootFSLstat(0, "../bad", false),
+		rootStat(0, "s_f1", true, false),
+		rootStat(0, "s_f1", false, false),
+		rootStat(0, "s_d1/", true, true),
+		rootStat(0, "s_abs", true, false),
+		rootStat(0, "s_abs", false, false),
+		rootStat(0, "s_abs/", true, false),
+		rootStat(0, "s_up", false, false),
+		rootStat(0, "d1/s_deep_up", false, false),
+		rootStat(0, "d1/s_in_bounds", false, false),
+		rootReadFile(0, "s_f1"),
+		rootReadFile(0, "d1/s_in_bounds"),
+		rootReadFile(0, "s_abs"),
+		rootReadFile(0, "s_up"),
+		rootReadFile(0, "d1/s_deep_up"),
+		rootOpenProbe("root-open-nofollow", 0, "s_f1", os.O_RDONLY|syscall.O_NOFOLLOW),
+		rootOpenProbe("root-open-excl-dang", 0, "s_dang", os.O_RDWR|os.O_CREATE|os.O_EXCL),
+		rootOpenProbe("root-open-excl-abs", 0, "s_abs", os.O_RDWR|os.O_CREATE|os.O_EXCL),
+		rootOpenProbe("root-open-excl-abs-slash", 0, "s_abs/", os.O_RDWR|os.O_CREATE|os.O_EXCL),
+		rootOpenSub(0, "s_d1", false),
+		rootOpenSub(0, "s_f1", false),
+		rootOpenSub(0, "s_up", false),
+		rootMkdir(0, "s_d1/", 0o755),
+		rootMkdir(0, "s_dang/", 0o755),
+		rootMkdir(0, "s_abs/", 0o755),
+		rootMkdirAll(0, "s_d1", 0o755),
+		rootMkdirAll(0, "s_f1", 0o755),
+		rootMkdirAll(0, "s_f1/", 0o755),
+		rootMkdirAll(0, "s_dang", 0o755),
+		rootMkdirAll(0, "s_abs", 0o755),
+		rootChownSelf(0, "s_dang", true),
+		rootChownSelf(0, "s_dang", false),
+		rootChownSelf(0, "s_abs", true),
+		rootChownSelf(0, "s_abs", false),
+		rootLink(0, "s_abs", "s_abs_link"),
+		rootRemove(0, "s_abs_link"),
+		rootRemoveAll(0, "s_d1/"),
+		rootStat(0, "d1", false, true),
+		func() op {
+			// Build 9-hop symlink chain inside root 0: hop_8 succeeds, hop_9 fails ELOOP.
+			return rootSymlink(0, "f1", "rhop_1")
+		}(),
+		rootSymlink(0, "rhop_1", "rhop_2"),
+		rootSymlink(0, "rhop_2", "rhop_3"),
+		rootSymlink(0, "rhop_3", "rhop_4"),
+		rootSymlink(0, "rhop_4", "rhop_5"),
+		rootSymlink(0, "rhop_5", "rhop_6"),
+		rootSymlink(0, "rhop_6", "rhop_7"),
+		rootSymlink(0, "rhop_7", "rhop_8"),
+		rootSymlink(0, "rhop_8", "rhop_9"),
+		rootStat(0, "rhop_8", false, false),
+		rootStat(0, "rhop_9", false, false),
+		rootMkdirAll(0, "rhop_9", 0o755),
+		rootRemove(0, "rhop_9"),
+		rootRemove(0, "rhop_8"),
+		rootRemove(0, "rhop_7"),
+		rootRemove(0, "rhop_6"),
+		rootRemove(0, "rhop_5"),
+		rootRemove(0, "rhop_4"),
+		rootRemove(0, "rhop_3"),
+		rootRemove(0, "rhop_2"),
+		rootRemove(0, "rhop_1"),
+		rootRemove(0, "d1/s_deep_up"),
+		rootRemove(0, "d1/s_in_bounds"),
+		rootRemove(0, "s_f1"),
+		rootRemove(0, "s_dang"),
+		rootRemove(0, "s_abs"),
+		rootRemove(0, "s_up"),
+
+		// Deliberate firing of remaining allowlist entry.
 		rootChtimesOmitMissing(0, "no-such-chtimes"), // fires root-chtimes-omit-missing
 
 		// File-handle slot I/O through Root.OpenFile (file slot 1).
@@ -958,7 +1067,7 @@ func (g *rootGen) parentIsDir(idx int) bool {
 }
 
 // decoratePath occasionally wraps a pool path in "./", repeated "//", or an
-// in-bounds "<existingDir>/../" hop to exercise dstRootWalkLocked's component
+// in-bounds "<existingDir>/../" hop to exercise dstNameiLocked's component
 // normalizer under random combinations.
 func (g *rootGen) decoratePath(rel string) string {
 	switch g.rng.IntN(5) {
@@ -1310,6 +1419,29 @@ func (g *rootGen) step() {
 				}
 			}
 		}
+
+	case r < 97: // random symlink + escape burst in root 0
+		idx := g.pick()
+		target := rootPathPool[idx]
+		switch g.rng.IntN(5) {
+		case 0:
+			target = "../outside"
+		case 1:
+			target = "/outside"
+		case 2:
+			target = "no_such_target"
+		}
+		g.add(rootSymlink(0, target, "_rsym1"))
+		g.add(rootSymlink(0, "_rsym1", "_rsym2"))
+		g.add(rootReadlink(0, "_rsym1"))
+		g.add(rootFSLstat(0, "_rsym1", false))
+		fromCreate := target == rootPathPool[idx] && g.kind[idx] != 0 && g.permCreate[idx]
+		g.add(rootStat(0, "_rsym2", false, fromCreate))
+		g.add(rootStat(0, "_rsym2", true, false))
+		g.add(rootOpenProbe("root-sym-excl", 0, "_rsym1", os.O_RDWR|os.O_CREATE|os.O_EXCL))
+		g.add(rootChownSelf(0, "_rsym1", true))
+		g.add(rootRemove(0, "_rsym2"))
+		g.add(rootRemove(0, "_rsym1"))
 
 	default: // Chtimes + Stat mtime or transient OpenRoot probe
 		idx := g.pick()

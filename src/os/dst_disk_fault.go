@@ -66,7 +66,7 @@ func dstApplyDiskFaultOp(op, host uint32, arg int64, name string) {
 	case diskOpFailFile:
 		dstCoarseRecord(dstCoarseNamespaceForHost(host), false)
 		node := dstFSNodeAt(d, name)
-		if node == nil || node.isDir || node.isDevice() {
+		if node == nil || !node.isRegular() {
 			// Per-file EIO is scoped to a regular file's blocks; a directory (and
 			// the root, which an empty path resolves to) is a no-op. This is a
 			// real scoping choice, not a vacuous one: a directory handle's Sync
@@ -111,7 +111,7 @@ func dstApplyDiskFaultOp(op, host uint32, arg int64, name string) {
 	case diskOpCorruptFile:
 		dstCoarseRecord(dstCoarseNamespaceForHost(host), false)
 		node := dstFSNodeAt(d, name)
-		if node == nil || node.isDir || node.isDevice() || node.synced.size == 0 {
+		if node == nil || !node.isRegular() || node.synced.size == 0 {
 			// Bit rot corrupts durable media. A missing target or a directory is
 			// a no-op as for FailFile; a file whose durable image has no
 			// allocated platter blocks (empty or all-hole sparse) has nothing
@@ -181,8 +181,9 @@ func dstFSDiskForHost(host uint32) *dstFSDisk {
 // process cwd, and bypasses user-process DAC. Caller holds dstFS.mu.
 func dstFSNodeAt(d *dstFSDisk, name string) *dstFSNode {
 	res, err := dstNameiLocked("/"+name, dstNameiReq{
-		disk:  d,
-		flags: dstLookupAssertFinalSlash | dstLookupBypassDAC | dstLookupNoDentry | dstLookupNoProc,
+		disk:        d,
+		maxSymlinks: dstMaxSymlinks,
+		flags:       dstLookupAssertFinalSlash | dstLookupBypassDAC | dstLookupNoDentry | dstLookupNoProc,
 	})
 	if err != nil {
 		return nil

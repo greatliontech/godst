@@ -124,15 +124,6 @@ func TestDSTConformanceAllowlistMatchesOnlyRecordedShapes(t *testing.T) {
 			simMiss:  outcome{Err: "PathError(write)/ErrDeadlineExceeded", N: 1024},
 		},
 		{
-			name:     "root-symlink",
-			key:      "root-symlink-fenced",
-			op:       op{name: `root-symlink(root 0, "f1", "lnk")`},
-			hostOK:   outcome{N: -1},
-			simOK:    outcome{Err: "LinkError(symlinkat)/dst-unsupported", N: -1, State: "old=f1 new=lnk"},
-			hostMiss: outcome{N: -1},
-			simMiss:  outcome{Err: "LinkError(linkat)/dst-unsupported", N: -1, State: "old=f1 new=lnk"},
-		},
-		{
 			name:     "udp-file",
 			key:      "udp-file-fenced",
 			op:       op{name: "udp-file(slot 0)"},

@@ -166,16 +166,23 @@ func TestDSTFSErrorIdentity(t *testing.T) {
 	})
 }
 
-// TestDSTFSFences asserts every not-yet-modeled named operation fails with
-// the deterministic unsupported error under a run instead of reaching the
-// host filesystem (the host-isolation invariant's fence half).
+// TestDSTFSFences asserts unmodeled synthetic /proc paths fail with the
+// deterministic unsupported error under a run instead of reaching the host
+// filesystem, while VFS symbolic links and readlink operate on the tree.
 func TestDSTFSFences(t *testing.T) {
 	simulation.Run(1, func() {
+		if err := os.Symlink("/target", "/sym"); err != nil {
+			t.Fatalf("Symlink(/target, /sym): %v", err)
+		}
+		if got, err := os.Readlink("/sym"); err != nil || got != "/target" {
+			t.Fatalf("Readlink(/sym) = %q, %v; want /target, nil", got, err)
+		}
+
 		pathOps := []struct {
 			name string
 			call func() error
 		}{
-			{"readlink", func() error { _, err := os.Readlink("/x"); return err }},
+			{"readlink-unmodeled-proc", func() error { _, err := os.Readlink("/proc/self/exe"); return err }},
 		}
 		for _, op := range pathOps {
 			err := op.call()
@@ -192,8 +199,7 @@ func TestDSTFSFences(t *testing.T) {
 			name string
 			call func() error
 		}{
-			// link(2) is modeled (TestDSTFSHardLinks); symlinks stay fenced.
-			{"symlink", func() error { return os.Symlink("/a", "/b") }},
+			{"symlink-into-proc", func() error { return os.Symlink("/a", "/proc/x") }},
 		}
 		for _, op := range linkOps {
 			err := op.call()
@@ -956,8 +962,8 @@ func TestDSTFSOpenRoot(t *testing.T) {
 		if err := r.Lchown("sub/dir/file", 1, 1); !errors.Is(err, syscall.EPERM) {
 			t.Fatalf("Root.Lchown(1, 1) = %v, want EPERM", err)
 		}
-		if _, err := r.Readlink("sub/dir/file"); !isDSTUnsupportedFS(err) {
-			t.Fatalf("Root.Readlink = %v, want unsupported-under-simulation", err)
+		if _, err := r.Readlink("sub/dir/file"); !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("Root.Readlink(non-symlink) = %v, want EINVAL", err)
 		}
 		if err := r.Link("sub/dir/file", "sub/dir/link"); err != nil {
 			t.Fatalf("Root.Link (modeled): %v", err)
@@ -976,8 +982,14 @@ func TestDSTFSOpenRoot(t *testing.T) {
 		if err := r.Remove("sub/dir/link"); err != nil {
 			t.Fatal(err)
 		}
-		if err := r.Symlink("sub/dir/file", "sub/dir/symlink"); !isDSTUnsupportedFS(err) {
-			t.Fatalf("Root.Symlink = %v, want unsupported-under-simulation", err)
+		if err := r.Symlink("file", "sub/dir/symlink"); err != nil {
+			t.Fatalf("Root.Symlink = %v", err)
+		}
+		if target, err := r.Readlink("sub/dir/symlink"); err != nil || target != "file" {
+			t.Fatalf("Root.Readlink(symlink) = %q, %v; want file, nil", target, err)
+		}
+		if err := r.Remove("sub/dir/symlink"); err != nil {
+			t.Fatal(err)
 		}
 		if err := r.MkdirAll("dot/child", 0o755); err != nil {
 			t.Fatalf("Root.MkdirAll dot: %v", err)

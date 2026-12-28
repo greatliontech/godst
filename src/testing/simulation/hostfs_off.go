@@ -11,9 +11,10 @@ import "io/fs"
 type closedHostFS struct{}
 
 var (
-	_ fs.FS        = closedHostFS{}
-	_ fs.StatFS    = closedHostFS{}
-	_ fs.ReadDirFS = closedHostFS{}
+	_ fs.FS         = closedHostFS{}
+	_ fs.StatFS     = closedHostFS{}
+	_ fs.ReadDirFS  = closedHostFS{}
+	_ fs.ReadLinkFS = closedHostFS{}
 )
 
 func (closedHostFS) err(op, name string) error {
@@ -25,6 +26,8 @@ func (closedHostFS) err(op, name string) error {
 
 func (h closedHostFS) Open(name string) (fs.File, error)          { return nil, h.err("open", name) }
 func (h closedHostFS) Stat(name string) (fs.FileInfo, error)      { return nil, h.err("stat", name) }
+func (h closedHostFS) Lstat(name string) (fs.FileInfo, error)     { return nil, h.err("lstat", name) }
+func (h closedHostFS) ReadLink(name string) (string, error)       { return "", h.err("readlink", name) }
 func (h closedHostFS) ReadDir(name string) ([]fs.DirEntry, error) { return nil, h.err("open", name) }
 
 // HostFS requires building with -tags dst (the simulated filesystem), and is

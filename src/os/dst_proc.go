@@ -7,11 +7,13 @@
 package os
 
 import (
+	"internal/filepathlite"
 	"internal/poll"
 	"internal/strconv"
 	"internal/stringslite"
 	isync "internal/sync"
 	"io"
+	"path"
 	"syscall"
 	"time"
 	"unsafe" // go:linkname + coarse handle identities
@@ -40,21 +42,55 @@ func dstProcLeafOwner(procAbs string) (uid, gid uint32) {
 	return dstSimUID, dstSimGID
 }
 
+func dstProcDirExists(dir string) bool {
+	switch dir {
+	case "/", "/proc", "/proc/sys", "/proc/sys/kernel", "/proc/sys/kernel/random", "/proc/self/ns":
+		return true
+	}
+	const prefix = "/proc/"
+	if stringslite.HasPrefix(dir, prefix) {
+		rest := dir[len(prefix):]
+		if rest != "" && stringslite.IndexByte(rest, '/') < 0 {
+			if pid, ok := dstProcResolvePID(rest); ok {
+				_, _, ok = dstPidStarttime(int32(pid))
+				return ok
+			}
+		}
+	}
+	return false
+}
+
 // dstProcOpenAbsFileLocked returns a generated procfs *File for the synthetic
 // /proc surface DST models. Caller holds dstFS.mu.
-func dstProcOpenAbsFileLocked(displayPath, procAbs string, flag int) (*File, error) {
-	data, ident, base, errno := dstProcStatDataAbs(procAbs)
+func dstProcOpenAbsFileLocked(displayPath, procAbs string, flag int, inRoot, lastNorm bool) (*File, error) {
+	if !inRoot && flag&O_CREATE != 0 && lastNorm && stringslite.HasSuffix(procAbs, "/") {
+		trimmed := procAbs
+		for len(trimmed) > 0 && trimmed[len(trimmed)-1] == '/' {
+			trimmed = trimmed[:len(trimmed)-1]
+		}
+		if dstProcDirExists(path.Dir(trimmed)) {
+			return nil, syscall.EISDIR
+		}
+		_, _, errno := dstProcStatDataAbs(procAbs)
+		return nil, errno
+	}
+	data, ident, errno := dstProcStatDataAbs(procAbs)
 	if errno != 0 {
 		return nil, errno
 	}
-	if flag&(O_WRONLY|O_RDWR|O_CREATE|O_TRUNC) != 0 {
+	if flag&(O_CREATE|O_EXCL) == O_CREATE|O_EXCL {
+		return nil, syscall.EEXIST
+	}
+	if flag&syscall.O_DIRECTORY != 0 {
+		return nil, syscall.ENOTDIR
+	}
+	if flag&(O_WRONLY|O_RDWR|O_TRUNC) != 0 {
 		return nil, syscall.EACCES
 	}
 	ownerUID, ownerGID := dstProcLeafOwner(procAbs)
 	return dstNewFile(&dstProcFile{
 		data:     data,
 		name:     displayPath,
-		base:     base,
 		ident:    ident,
 		ownerUID: ownerUID,
 		ownerGID: ownerGID,
@@ -62,7 +98,7 @@ func dstProcOpenAbsFileLocked(displayPath, procAbs string, flag int) (*File, err
 }
 
 func dstProcStatInfoAbsLocked(displayBase, procAbs string) (FileInfo, error) {
-	_, ident, _, errno := dstProcStatDataAbs(procAbs)
+	_, ident, errno := dstProcStatDataAbs(procAbs)
 	if errno != 0 {
 		return nil, errno
 	}
@@ -111,7 +147,7 @@ func dstProcChownAbs(procAbs string, uid, gid int, nofollow, inRoot bool) error 
 		}
 		return nil
 	}
-	if _, _, _, errno := dstProcStatDataAbs(procAbs); errno != 0 {
+	if _, _, errno := dstProcStatDataAbs(procAbs); errno != 0 {
 		return errno
 	}
 	ownerUID, _ := dstProcLeafOwner(procAbs)
@@ -119,28 +155,6 @@ func dstProcChownAbs(procAbs string, uid, gid int, nofollow, inRoot bool) error 
 		return errno
 	}
 	return nil
-}
-
-func dstProcReadlink(name string) (string, bool, error) {
-	if !dstFSActive() {
-		return "", false, nil
-	}
-	dstCoarsePathDep(name, false)
-	if name == "" {
-		return "", false, nil
-	}
-	dstFS.mu.Lock()
-	dstFSRoll()
-	res, errno := dstFSNameiHereFlagsLocked(name, dstLookupNoDentry|dstLookupAllowProc)
-	dstFS.mu.Unlock()
-	if errno != nil || res.procAbs == "" {
-		return "", false, nil
-	}
-	target, errno := dstProcReadlinkAbs(res.procAbs)
-	if errno != nil {
-		return "", true, &PathError{Op: "readlink", Path: name, Err: errno}
-	}
-	return target, true, nil
 }
 
 // dstProcReadlinkAbs answers readlink for a canonical /proc path, shared by
@@ -171,7 +185,7 @@ func dstProcReadlinkAbs(abs string) (string, error) {
 	}
 	_, isStat := dstProcStatPID(trimmed)
 	if isStat || trimmed == dstProcBootIDPath || trimmed == "/proc/self/ns/pid" {
-		_, _, _, errno := dstProcStatDataAbs(abs)
+		_, _, errno := dstProcStatDataAbs(abs)
 		if errno == 0 {
 			errno = syscall.EINVAL
 		}
@@ -203,7 +217,7 @@ func dstProcLeafExists(trimmed string) bool {
 	return false
 }
 
-func dstProcStatDataAbs(abs string) (data []byte, ident, base string, errno syscall.Errno) {
+func dstProcStatDataAbs(abs string) (data []byte, ident string, errno syscall.Errno) {
 	if stringslite.HasSuffix(abs, "/") {
 		// A trailing slash asserts directory-ness; on a proc LEAF that EXISTS
 		// the host answers ENOTDIR (the filesystem section's trailing-slash
@@ -215,29 +229,29 @@ func dstProcStatDataAbs(abs string) (data []byte, ident, base string, errno sysc
 			trimmed = trimmed[:len(trimmed)-1]
 		}
 		if dstProcLeafExists(trimmed) {
-			return nil, abs, "", syscall.ENOTDIR
+			return nil, abs, syscall.ENOTDIR
 		}
-		return nil, abs, "", syscall.ENOENT
+		return nil, abs, syscall.ENOENT
 	}
 	if abs == dstProcBootIDPath {
 		hi, lo, host, boot, ok := dstHostBootIdent()
 		if !ok {
-			return nil, abs, "", syscall.ENOENT
+			return nil, abs, syscall.ENOENT
 		}
 		data, ident := dstProcBootIDContents(hi, lo, host, boot)
-		return data, ident, "boot_id", 0
+		return data, ident, 0
 	}
 	pidText, ok := dstProcStatPID(abs)
 	if !ok {
-		return nil, abs, "", syscall.ENOENT
+		return nil, abs, syscall.ENOENT
 	}
 	pid, ok := dstProcResolvePID(pidText)
 	if !ok {
-		return nil, abs, "", syscall.ENOENT
+		return nil, abs, syscall.ENOENT
 	}
 	start, slot, ok := dstPidStarttime(int32(pid))
 	if !ok {
-		return nil, abs, "", syscall.ENOENT
+		return nil, abs, syscall.ENOENT
 	}
 	_, _, host, boot, _ := dstHostBootIdent()
 	// The identity uses the canonical pid form scoped to (epoch, host, boot,
@@ -246,7 +260,7 @@ func dstProcStatDataAbs(abs string) (data []byte, ident, base string, errno sysc
 	// reboots, and reused pids (Options.PIDMax, even within one 10ms USER_HZ
 	// tick) never share a procfs inode.
 	ident = "/proc/" + strconv.Itoa(pid) + "/stat#e" + strconv.FormatUint(dstFSEpoch(), 10) + "#h" + strconv.Itoa(int(host)) + "#b" + strconv.FormatUint(boot, 10) + "#s" + strconv.Itoa(int(slot)) + "#t" + strconv.FormatUint(start, 10)
-	return []byte(dstProcStatContents(pid, start)), ident, "stat", 0
+	return []byte(dstProcStatContents(pid, start)), ident, 0
 }
 
 // dstProcBootIDContents renders the boot_id leaf: the canonical lowercase
@@ -329,7 +343,6 @@ type dstProcFile struct {
 	mu        isync.KernelMutex
 	data      []byte
 	name      string
-	base      string // leaf base name ("stat", "boot_id") — the FileInfo.Name
 	ident     string
 	ownerUID  uint32
 	ownerGID  uint32
@@ -514,7 +527,7 @@ func (f *dstProcFile) stat() (FileInfo, error) {
 		return nil, poll.ErrFileClosing
 	}
 	return &dstFileInfo{
-		name:  f.base,
+		name:  filepathlite.Base(f.name),
 		mode:  0o444,
 		ident: f.ident,
 		nlink: 1,
