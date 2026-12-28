@@ -256,11 +256,32 @@ func runOps(w *world, ops []op) []outcome {
 	return outs
 }
 
+// hostIsRoot records whether the host runner executes with euid 0
+// (CAP_DAC_OVERRIDE / CAP_CHOWN), where unprivileged DAC/EPERM probes do not
+// fail on the host leg.
+var hostIsRoot = os.Geteuid() == 0
+
+func restoreTreePerms(root string) {
+	_ = os.Chmod(root, 0o700)
+	ents, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		p := root + "/" + e.Name()
+		if e.IsDir() {
+			restoreTreePerms(p)
+		}
+	}
+}
+
 // runOpsHost executes the sequence against the real host (outside any
 // run: build-mode inertness makes every primitive the real Linux one).
 func runOpsHost(t *testing.T, ops []op) []outcome {
 	t.Helper()
-	w := &world{root: t.TempDir()}
+	dir := t.TempDir()
+	t.Cleanup(func() { restoreTreePerms(dir) })
+	w := &world{root: dir}
 	defer w.close()
 	return runOps(w, ops)
 }

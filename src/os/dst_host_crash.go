@@ -149,6 +149,8 @@ func dstRestoreNodeLocked(node *dstFSNode, restored, ancestors map[*dstFSNode]bo
 		node.nlink = 1
 	}
 	node.mode = node.syncedMode
+	node.uid = node.syncedUid
+	node.gid = node.syncedGid
 	node.modTime = node.syncedModTime
 	node.unlinked = false
 	// Advisory locks need no explicit clearing here: every flock is owned by a
@@ -221,11 +223,7 @@ func dstRestoreNodeLocked(node *dstFSNode, restored, ancestors map[*dstFSNode]bo
 	}
 	// Recurse in sorted name order: the children's own draws must come off the
 	// fault RNG in a fixed order, never the map's (DST-FAULT-REPLAY).
-	names := make([]string, 0, len(node.entries))
-	for name := range node.entries {
-		names = append(names, name)
-	}
-	slices.Sort(names)
+	names := dstSortedEntryNamesMapLocked(node.entries)
 	ancestors[node] = true
 	defer delete(ancestors, node)
 	for _, name := range names {

@@ -425,16 +425,16 @@ func (e *dstPipeEnd) simpleErr(errno error) error {
 	return errno
 }
 
-func (e *dstPipeEnd) readdir(n int) ([]string, []FileInfo, error) {
+func (e *dstPipeEnd) readdir(n int, _ readdirMode, _ bool) ([]string, []DirEntry, []FileInfo, error) {
 	e.coarseCloseRead()
 	if err := e.enter(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer e.p.mu.Unlock()
 	if e.ownClosed() {
-		return nil, nil, poll.ErrFileClosing
+		return nil, nil, nil, poll.ErrFileClosing
 	}
-	return nil, nil, syscall.ENOTDIR
+	return nil, nil, nil, syscall.ENOTDIR
 }
 
 func (e *dstPipeEnd) chmodHandle(mode FileMode) error {
@@ -450,6 +450,25 @@ func (e *dstPipeEnd) chmodHandle(mode FileMode) error {
 		return poll.ErrFileClosing
 	}
 	e.p.mode = e.p.mode&^dstFSModeMask | mode&dstFSModeMask
+	return nil
+}
+
+func (e *dstPipeEnd) chownHandle(uid, gid int) error {
+	if dstFSActive() && dstInSimBubble() {
+		dstCoarseDep(uintptr(unsafe.Pointer(e.p)), true)
+		dstCoarseRecord(uintptr(unsafe.Pointer(&e.closeSync)), false)
+	}
+	if err := e.enter(); err != nil {
+		return err
+	}
+	defer e.p.mu.Unlock()
+	if e.ownClosed() {
+		return poll.ErrFileClosing
+	}
+	if errno := dstCheckChownCred(dstSimUID, uid, gid); errno != 0 {
+		return errno
+	}
+	e.p.mode = dstDropChownPrivBits(e.p.mode)
 	return nil
 }
 
@@ -475,6 +494,9 @@ func (e *dstPipeEnd) stat() (FileInfo, error) {
 		mode:    ModeNamedPipe | e.p.mode,
 		modTime: e.p.ctime,
 		ident:   e.p,
+		nlink:   1,
+		uid:     dstSimUID,
+		gid:     dstSimGID,
 	}, nil
 }
 

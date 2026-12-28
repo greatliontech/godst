@@ -33,6 +33,13 @@ func dstSelfPidNS() (ns uint32, ok bool)
 // deterministically from (run seed, host, boot count) in the runtime.
 const dstProcBootIDPath = "/proc/sys/kernel/random/boot_id"
 
+func dstProcLeafOwner(procAbs string) (uid, gid uint32) {
+	if procAbs == dstProcBootIDPath {
+		return 0, 0
+	}
+	return dstSimUID, dstSimGID
+}
+
 // dstProcOpenAbsFileLocked returns a generated procfs *File for the synthetic
 // /proc surface DST models. Caller holds dstFS.mu.
 func dstProcOpenAbsFileLocked(displayPath, procAbs string, flag int) (*File, error) {
@@ -43,7 +50,15 @@ func dstProcOpenAbsFileLocked(displayPath, procAbs string, flag int) (*File, err
 	if flag&(O_WRONLY|O_RDWR|O_CREATE|O_TRUNC) != 0 {
 		return nil, syscall.EACCES
 	}
-	return dstNewFile(&dstProcFile{data: data, name: displayPath, base: base, ident: ident}, displayPath), nil
+	ownerUID, ownerGID := dstProcLeafOwner(procAbs)
+	return dstNewFile(&dstProcFile{
+		data:     data,
+		name:     displayPath,
+		base:     base,
+		ident:    ident,
+		ownerUID: ownerUID,
+		ownerGID: ownerGID,
+	}, displayPath), nil
 }
 
 func dstProcStatInfoAbsLocked(displayBase, procAbs string) (FileInfo, error) {
@@ -51,7 +66,59 @@ func dstProcStatInfoAbsLocked(displayBase, procAbs string) (FileInfo, error) {
 	if errno != 0 {
 		return nil, errno
 	}
-	return &dstFileInfo{name: displayBase, mode: 0o444, ident: ident}, nil
+	ownerUID, ownerGID := dstProcLeafOwner(procAbs)
+	return &dstFileInfo{
+		name:  displayBase,
+		mode:  0o444,
+		ident: ident,
+		nlink: 1,
+		uid:   ownerUID,
+		gid:   ownerGID,
+	}, nil
+}
+
+func dstProcChownAbs(procAbs string, uid, gid int, nofollow, inRoot bool) error {
+	trimmed := procAbs
+	for len(trimmed) > 0 && trimmed[len(trimmed)-1] == '/' {
+		trimmed = trimmed[:len(trimmed)-1]
+	}
+	if trimmed == "/proc/self/ns/pid" {
+		if !dstProcLeafExists(trimmed) {
+			return syscall.ENOENT
+		}
+		trailingSlash := len(procAbs) > len(trimmed)
+		if inRoot && (!nofollow || trailingSlash) {
+			// Inside os.Root, following "/proc/self/ns/pid" (or asserting a
+			// trailing slash via doInRoot checkSymlink) expands readlinkat's
+			// magic "pid:[<ns>]" target relative to "/proc/self/ns", failing
+			// ENOENT.
+			return syscall.ENOENT
+		}
+		if trailingSlash {
+			// Unrooted chown/lchown with a trailing slash traverses the magic
+			// link to the non-directory nsfs inode and fails ENOTDIR.
+			return syscall.ENOTDIR
+		}
+		// Lchown acts on the procfs magic symlink (owned by 7777:7777),
+		// whereas Chown follows the magic link to the root-owned (0:0) nsfs
+		// PID-namespace inode.
+		ownerUID := uint32(0)
+		if nofollow {
+			ownerUID = dstSimUID
+		}
+		if errno := dstCheckChownCred(ownerUID, uid, gid); errno != 0 {
+			return errno
+		}
+		return nil
+	}
+	if _, _, _, errno := dstProcStatDataAbs(procAbs); errno != 0 {
+		return errno
+	}
+	ownerUID, _ := dstProcLeafOwner(procAbs)
+	if errno := dstCheckChownCred(ownerUID, uid, gid); errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 func dstProcReadlink(name string) (string, bool, error) {
@@ -264,6 +331,8 @@ type dstProcFile struct {
 	name      string
 	base      string // leaf base name ("stat", "boot_id") — the FileInfo.Name
 	ident     string
+	ownerUID  uint32
+	ownerGID  uint32
 	off       int64
 	epoch     uint64
 	closed    bool
@@ -368,11 +437,11 @@ func (f *dstProcFile) sync() error {
 	return syscall.EINVAL
 }
 
-func (f *dstProcFile) readdir(int) ([]string, []FileInfo, error) {
+func (f *dstProcFile) readdir(int, readdirMode, bool) ([]string, []DirEntry, []FileInfo, error) {
 	if err := f.closedError(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return nil, nil, syscall.ENOTDIR
+	return nil, nil, nil, syscall.ENOTDIR
 }
 
 func (f *dstProcFile) chdirHandle() error {
@@ -387,6 +456,16 @@ func (f *dstProcFile) chmodHandle(FileMode) error {
 		return err
 	}
 	return syscall.EPERM
+}
+
+func (f *dstProcFile) chownHandle(uid, gid int) error {
+	if err := f.closedError(); err != nil {
+		return err
+	}
+	if errno := dstCheckChownCred(f.ownerUID, uid, gid); errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 func (f *dstProcFile) closedError() error {
@@ -434,7 +513,14 @@ func (f *dstProcFile) stat() (FileInfo, error) {
 		f.acquireCloseSyncLocked()
 		return nil, poll.ErrFileClosing
 	}
-	return &dstFileInfo{name: f.base, mode: 0o444, ident: f.ident}, nil
+	return &dstFileInfo{
+		name:  f.base,
+		mode:  0o444,
+		ident: f.ident,
+		nlink: 1,
+		uid:   f.ownerUID,
+		gid:   f.ownerGID,
+	}, nil
 }
 
 func (f *dstProcFile) closeFile() error {

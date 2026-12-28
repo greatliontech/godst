@@ -5,10 +5,10 @@
    - [x] Verify `os` and `testing/simulation/conformance` suites under `-tags dst` and `-tags dst -race`
 
 2. Ownership (`uid=7777, gid=7777`), Linux owner `rwx` DAC (`EACCES`), `Chown*`, and `FileInfo.Sys()` (`*syscall.Stat_t`)
-   - [ ] Track live and durable `(uid, gid)` (`7777:7777`) on `dstFSNode` (including mkfs `/`, `/tmp`, `/dev`, `/dev/null`) and enforce Linux owner `rwx` DAC (`MAY_EXEC` traversal, `MAY_WRITE|MAY_EXEC` directory mutation, `MAY_READ`/`MAY_WRITE` open/truncate, open-description handle permissions)
-   - [ ] Unfence `os.Chown`, `os.Lchown`, `(*os.File).Chown`, `(*os.Root).Chown`, and `(*os.Root).Lchown` (`uid/gid` `-1` or `7777` succeeding, clearing `S_ISUID` and — when `S_IXGRP` `0o010` is also set per Linux `setattr_should_drop_sgid` — `S_ISGID` on regular files when `uid != -1 || gid != -1`; foreign `uid`/`gid` returning `EPERM`)
-   - [ ] Return a freshly populated `*syscall.Stat_t` from simulated `os.FileInfo.Sys()` matching `Fstat`/`Lstat`
-   - [ ] Retire `fs-sys-nil`, `root-sys-nil`, `fs-perm-not-enforced`, `root-perm-not-enforced`, `fs-chown-fenced`, and `root-chown-fenced` in `src/testing/simulation/conformance` and add differential DAC/`Chown`/`Stat_t` + `CrashHost` durability tests
+   - [x] Track live and durable `(uid, gid)` (`7777:7777`) on `dstFSNode` (including mkfs `/`, `/tmp`, `/dev`, `/dev/null`) and enforce Linux owner `rwx` DAC (`MAY_EXEC` traversal, `MAY_WRITE|MAY_EXEC` directory mutation, `MAY_READ`/`MAY_WRITE` open/truncate, open-description handle permissions)
+   - [x] Unfence `os.Chown`, `os.Lchown`, `(*os.File).Chown`, `(*os.Root).Chown`, and `(*os.Root).Lchown` (`uid/gid` `-1` or `7777` succeeding, clearing `S_ISUID` and — when `S_IXGRP` `0o010` is also set per Linux `fs/open.c` `chown_common` `ATTR_KILL_SUID | setattr_should_drop_sgid` — `S_ISGID` on regular files including `(-1, -1)`; foreign `uid`/`gid` returning `EPERM`)
+   - [x] Return a freshly populated `*syscall.Stat_t` from simulated `os.FileInfo.Sys()` matching `Fstat`/`Lstat`
+   - [x] Retire `fs-sys-nil`, `root-sys-nil`, `fs-perm-not-enforced`, `root-perm-not-enforced`, `fs-chown-fenced`, and `root-chown-fenced` in `src/testing/simulation/conformance` and add differential DAC/`Chown`/`Stat_t` + `CrashHost` durability tests
 
 3. Symbolic links (`S_IFLNK`) across `os`, `os.Root`, `HostFS`, `CrashHost`/`CrashTear`, and conformance
    - [ ] Model `ModeSymlink|0o777` VFS nodes storing verbatim non-empty target bytes (`1..4095`B, `""` -> `ENOENT`, `>= 4096`B -> `ENAMETOOLONG`, parent-`Sync` dirent durability across `CrashHost` and `Options.CrashTear`)

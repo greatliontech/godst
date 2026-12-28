@@ -66,7 +66,7 @@ func (h dstHostFS) resolveLocked(op, name string) (*dstFSNode, string, error) {
 		// caches, and durable images are discarded with it). The host's real
 		// baseline, materialized later, draws these same inodes fresh.
 		savedIno := dstFS.nextIno
-		d = newDstFSDisk()
+		d = newDstFSDisk(h.host)
 		dstFS.nextIno = savedIno
 	}
 	res, errno := dstNameiLocked(name, dstNameiReq{
@@ -89,16 +89,7 @@ func (h dstHostFS) resolveLocked(op, name string) (*dstFSNode, string, error) {
 }
 
 func dstHostSortedDirEntriesLocked(node *dstFSNode) []fs.DirEntry {
-	names := make([]string, 0, len(node.entries))
-	for n := range node.entries {
-		names = append(names, n)
-	}
-	// Insertion sort (sorted listing, matching os.ReadDir; no new os imports).
-	for i := 1; i < len(names); i++ {
-		for j := i; j > 0 && names[j] < names[j-1]; j-- {
-			names[j], names[j-1] = names[j-1], names[j]
-		}
-	}
+	names := dstSortedEntryNamesMapLocked(node.entries)
 	entries := make([]fs.DirEntry, len(names))
 	for i, n := range names {
 		entries[i] = fs.FileInfoToDirEntry(dstFileInfoForNode(n, node.entries[n]))

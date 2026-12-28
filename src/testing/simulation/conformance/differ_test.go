@@ -9,6 +9,7 @@ package conformance
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -121,15 +122,6 @@ func TestDSTConformanceAllowlistMatchesOnlyRecordedShapes(t *testing.T) {
 			simOK:    outcome{Err: "PathError(write)/ErrDeadlineExceeded", N: 1124},
 			hostMiss: outcome{Err: "PathError(write)/ErrDeadlineExceeded", N: 1124}, // sim LOWER: the forbidden direction
 			simMiss:  outcome{Err: "PathError(write)/ErrDeadlineExceeded", N: 1024},
-		},
-		{
-			name:     "root-chown",
-			key:      "root-chown-fenced",
-			op:       op{name: `root-chown(root 0, "f1")`},
-			hostOK:   outcome{N: -1},
-			simOK:    outcome{Err: "PathError(chownat)/dst-unsupported", N: -1, State: "path=f1"},
-			hostMiss: outcome{N: -1},
-			simMiss:  outcome{Err: "PathError(chown)/dst-unsupported", N: -1, State: "path=f1"},
 		},
 		{
 			name:     "root-symlink",
@@ -259,17 +251,31 @@ func TestDSTConformanceErrClassIdentity(t *testing.T) {
 // The sim leg must actually run inside a simulation: were runOpsSim ever
 // to execute host-side (losing the simulation.Run wrapper), every domain
 // sweep would compare the host with itself and the net would be dead.
-// FileInfo.Sys() discriminates the legs independently of the environment:
-// nil for a simulated node, *syscall.Stat_t on the host.
+// FileInfo.Sys().(*syscall.Stat_t) discriminates the legs: host 0's simulated
+// disk reports st_dev=1 and uid/gid=7777, whereas no mounted host Linux
+// filesystem carries MKDEV(0, 1) (st_dev == 1).
 func TestDSTConformanceSimLegIsSimulated(t *testing.T) {
-	probe := []op{fsStatSys("")} // the world root itself
+	probe := []op{{
+		name: "leg-probe",
+		run: func(w *world) outcome {
+			fi, err := os.Stat(w.path(""))
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			st, ok := fi.Sys().(*syscall.Stat_t)
+			if !ok || st == nil {
+				return outcome{N: -1, State: "sys=missing"}
+			}
+			return outcome{N: -1, State: fmt.Sprintf("dev=%d uid=%d gid=%d", st.Dev, st.Uid, st.Gid)}
+		},
+	}}
 	sim := runOpsSim(t, 1, probe)
-	if sim[0].State != "sys=nil" {
-		t.Fatalf("sim-leg root stat = %+v, want the simulated sys=nil shape", sim[0])
+	if sim[0].State != "dev=1 uid=7777 gid=7777" {
+		t.Fatalf("sim-leg root stat = %+v, want dev=1 uid=7777 gid=7777", sim[0])
 	}
 	host := runOpsHost(t, probe)
-	if host[0].State != "sys=stat" {
-		t.Fatalf("host-leg root stat = %+v, want the real sys=stat shape", host[0])
+	if host[0].Err != "" || host[0].State == "sys=missing" || host[0].State == "dev=1 uid=7777 gid=7777" {
+		t.Fatalf("host-leg root stat = %+v, want real host Stat_t distinct from sim dev=1", host[0])
 	}
 }
 

@@ -51,6 +51,8 @@ func dstTruncateName(name string, size int64) (bool, error) { return false, nil 
 
 func dstChmod(name string, mode FileMode) (bool, error) { return false, nil }
 
+func dstChown(op, name string, uid, gid int) (bool, error) { return false, nil }
+
 func dstChtimes(name string, atime, mtime time.Time) (bool, error) { return false, nil }
 
 func dstNewPipe() (*File, *File, bool) { return nil, nil, false }

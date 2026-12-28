@@ -69,14 +69,14 @@ func TestDSTFSPhysicalPathWalk(t *testing.T) {
 }
 
 func TestDSTFSTerminalDotErrorPrecedence(t *testing.T) {
-	simulation.Run(1, func() {
-		if err := os.Mkdir("/dir", 0o755); err != nil {
+	run := func(t *testing.T, base string) {
+		if err := os.Mkdir(base+"/dir", 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile("/file", []byte("x"), 0o644); err != nil {
+		if err := os.WriteFile(base+"/file", []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile("/dir/source", []byte("x"), 0o644); err != nil {
+		if err := os.WriteFile(base+"/dir/source", []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		cases := []struct {
@@ -84,45 +84,49 @@ func TestDSTFSTerminalDotErrorPrecedence(t *testing.T) {
 			run  func() error
 			want error
 		}{
-			{"remove-missing-dot", func() error { return os.Remove("/missing/.") }, syscall.ENOENT},
-			{"remove-missing-dotdot", func() error { return os.Remove("/missing/..") }, syscall.ENOENT},
-			{"remove-file-dot", func() error { return os.Remove("/file/.") }, syscall.ENOTDIR},
-			{"remove-file-dotdot", func() error { return os.Remove("/file/..") }, syscall.ENOTDIR},
-			{"removeall-missing-dot", func() error { return os.RemoveAll("/missing/.") }, nil},
-			{"removeall-missing-dotdot", func() error { return os.RemoveAll("/missing/..") }, nil},
-			{"removeall-file-dot", func() error { return os.RemoveAll("/file/.") }, syscall.ENOTDIR},
-			{"removeall-file-dotdot", func() error { return os.RemoveAll("/file/..") }, syscall.ENOTDIR},
-			{"rename-old-missing-dot", func() error { return os.Rename("/missing/.", "/target") }, syscall.ENOENT},
-			{"rename-old-missing-dotdot", func() error { return os.Rename("/missing/..", "/target") }, syscall.ENOENT},
-			{"rename-old-file-dot", func() error { return os.Rename("/file/.", "/target") }, syscall.ENOTDIR},
-			{"rename-old-file-dotdot", func() error { return os.Rename("/file/..", "/target") }, syscall.ENOTDIR},
-			{"rename-new-missing-dot", func() error { return os.Rename("/dir/source", "/missing/.") }, syscall.ENOENT},
-			{"rename-new-missing-dotdot", func() error { return os.Rename("/dir/source", "/missing/..") }, syscall.ENOENT},
-			{"rename-new-file-dot", func() error { return os.Rename("/dir/source", "/file/.") }, syscall.ENOTDIR},
-			{"rename-new-file-dotdot", func() error { return os.Rename("/dir/source", "/file/..") }, syscall.ENOTDIR},
+			{"remove-missing-dot", func() error { return os.Remove(base + "/missing/.") }, syscall.ENOENT},
+			{"remove-missing-dotdot", func() error { return os.Remove(base + "/missing/..") }, syscall.ENOENT},
+			{"remove-file-dot", func() error { return os.Remove(base + "/file/.") }, syscall.ENOTDIR},
+			{"remove-file-dotdot", func() error { return os.Remove(base + "/file/..") }, syscall.ENOTDIR},
+			// os.RemoveAll checks endsWithDot(path) lexically before path lookup
+			// (removeall_at.go), while slashed "..././" and ".../.." resolve on disk.
+			{"removeall-missing-dot", func() error { return os.RemoveAll(base + "/missing/.") }, syscall.EINVAL},
+			{"removeall-missing-dot-slash", func() error { return os.RemoveAll(base + "/missing/./") }, nil},
+			{"removeall-missing-dotdot", func() error { return os.RemoveAll(base + "/missing/..") }, nil},
+			{"removeall-file-dot", func() error { return os.RemoveAll(base + "/file/.") }, syscall.EINVAL},
+			{"removeall-file-dot-slash", func() error { return os.RemoveAll(base + "/file/./") }, syscall.ENOTDIR},
+			{"removeall-file-dotdot", func() error { return os.RemoveAll(base + "/file/..") }, syscall.ENOTDIR},
+			{"rename-old-missing-dot", func() error { return os.Rename(base+"/missing/.", base+"/target") }, syscall.ENOENT},
+			{"rename-old-missing-dotdot", func() error { return os.Rename(base+"/missing/..", base+"/target") }, syscall.ENOENT},
+			{"rename-old-file-dot", func() error { return os.Rename(base+"/file/.", base+"/target") }, syscall.ENOTDIR},
+			{"rename-old-file-dotdot", func() error { return os.Rename(base+"/file/..", base+"/target") }, syscall.ENOTDIR},
+			{"rename-new-missing-dot", func() error { return os.Rename(base+"/dir/source", base+"/missing/.") }, syscall.ENOENT},
+			{"rename-new-missing-dotdot", func() error { return os.Rename(base+"/dir/source", base+"/missing/..") }, syscall.ENOENT},
+			{"rename-new-file-dot", func() error { return os.Rename(base+"/dir/source", base+"/file/.") }, syscall.ENOTDIR},
+			{"rename-new-file-dotdot", func() error { return os.Rename(base+"/dir/source", base+"/file/..") }, syscall.ENOTDIR},
 			// rename(2) resolves BOTH parent walks before the terminal-dot
 			// EBUSY and old-final existence checks (host-probed: a new-path
 			// walk error beats the old terminal's EBUSY, EBUSY beats the
 			// missing old final, and the missing old final beats the
 			// new-final trailing-slash assertion).
-			{"rename-new-walk-precedes-old-terminal", func() error { return os.Rename("/dir/.", "/missing/..") }, syscall.ENOENT},
-			{"rename-new-walk-notdir-precedes-old-terminal", func() error { return os.Rename("/dir/.", "/file/sub") }, syscall.ENOTDIR},
-			{"rename-new-walk-precedes-old-missing", func() error { return os.Rename("/missing", "/file/sub") }, syscall.ENOTDIR},
+			{"rename-new-walk-precedes-old-terminal", func() error { return os.Rename(base+"/dir/.", base+"/missing/..") }, syscall.ENOENT},
+			{"rename-new-walk-notdir-precedes-old-terminal", func() error { return os.Rename(base+"/dir/.", base+"/file/sub") }, syscall.ENOTDIR},
+			{"rename-new-walk-precedes-old-missing", func() error { return os.Rename(base+"/missing", base+"/file/sub") }, syscall.ENOTDIR},
 			// os.Rename's portable preamble (file_unix.go rename) Lstats an
 			// existing-directory newname and returns the OLDNAME error before
 			// any rename reaches the tree — raw rename(2) would say EBUSY
 			// here, but the Go surface says ENOENT on host and sim alike.
-			{"rename-existing-dir-newname-reports-oldname-error", func() error { return os.Rename("/missing", "/dir/.") }, syscall.ENOENT},
-			{"rename-old-missing-precedes-new-trailing-slash", func() error { return os.Rename("/missing", "/newname/") }, syscall.ENOENT},
-			{"rename-old-terminal-when-both-walks-clean", func() error { return os.Rename("/dir/.", "/target") }, syscall.EBUSY},
+			{"rename-existing-dir-newname-reports-oldname-error", func() error { return os.Rename(base+"/missing", base+"/dir/.") }, syscall.ENOENT},
+			{"rename-old-missing-precedes-new-trailing-slash", func() error { return os.Rename(base+"/missing", base+"/newname/") }, syscall.ENOENT},
+			{"rename-old-terminal-when-both-walks-clean", func() error { return os.Rename(base+"/dir/.", base+"/target") }, syscall.EBUSY},
 			// Terminal-dot EBUSY precedes the trailing-slash source check:
 			// a directory source would make "/newname2/" legal, but the
 			// "." terminal refuses first (host-probed).
-			{"rename-old-terminal-precedes-new-trailing-slash", func() error { return os.Rename("/dir/.", "/newname2/") }, syscall.EBUSY},
+			{"rename-old-terminal-precedes-new-trailing-slash", func() error { return os.Rename(base+"/dir/.", base+"/newname2/") }, syscall.EBUSY},
 			// Old trailing slash on a file with an existing-dir newname:
 			// the os.Rename preamble Lstats the newname (a directory) and
 			// reports the OLDNAME error — raw rename(2) would say EBUSY.
-			{"rename-preamble-reports-oldname-slash-error", func() error { return os.Rename("/file/", "/dir/.") }, syscall.ENOTDIR},
+			{"rename-preamble-reports-oldname-slash-error", func() error { return os.Rename(base+"/file/", base+"/dir/.") }, syscall.ENOTDIR},
 		}
 		for _, tc := range cases {
 			err := tc.run()
@@ -130,6 +134,14 @@ func TestDSTFSTerminalDotErrorPrecedence(t *testing.T) {
 				t.Errorf("%s: error = %v, want %v", tc.name, err, tc.want)
 			}
 		}
+	}
+	t.Run("host", func(t *testing.T) {
+		run(t, t.TempDir())
+	})
+	t.Run("sim", func(t *testing.T) {
+		simulation.Run(1, func() {
+			run(t, "")
+		})
 	})
 }
 

@@ -141,7 +141,7 @@ func (f *File) chmod(mode FileMode) error {
 // [syscall.EPLAN9] error, wrapped in [*PathError].
 func Chown(name string, uid, gid int) error {
 	if dstSimEnabled {
-		if err, fenced := dstFSFenced("chown", name); fenced {
+		if handled, err := dstChown("chown", name, uid, gid); handled {
 			return err
 		}
 	}
@@ -162,7 +162,7 @@ func Chown(name string, uid, gid int) error {
 // in [*PathError].
 func Lchown(name string, uid, gid int) error {
 	if dstSimEnabled {
-		if err, fenced := dstFSFenced("lchown", name); fenced {
+		if handled, err := dstChown("lchown", name, uid, gid); handled {
 			return err
 		}
 	}
@@ -186,7 +186,10 @@ func (f *File) Chown(uid, gid int) error {
 	}
 	if dstSimEnabled {
 		if dstf := dstBackendOf(f.file); dstf != nil {
-			return f.wrapErr("chown", dstErrUnsupportedFS)
+			if e := dstf.chownHandle(uid, gid); e != nil {
+				return f.wrapErr("chown", e)
+			}
+			return nil
 		}
 	}
 	if e := f.pfd.Fchown(uid, gid); e != nil {

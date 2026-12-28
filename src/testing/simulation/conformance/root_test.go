@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -336,10 +337,49 @@ func rootStatSys(rslot int, name string) op {
 			if err != nil {
 				return rootOutcome(w, err)
 			}
-			if fi.Sys() == nil {
+			st, ok := fi.Sys().(*syscall.Stat_t)
+			if !ok || st == nil {
 				return outcome{N: -1, State: "sys=nil"}
 			}
-			return outcome{N: -1, State: "sys=stat"}
+			uidMatch := st.Uid == uint32(os.Getuid())
+			gidMatch := st.Gid == uint32(os.Getgid())
+			if fi.IsDir() {
+				return outcome{
+					N: -1,
+					State: fmt.Sprintf("sys=stat ifmt=%#o uid=%v gid=%v blk=%v",
+						st.Mode&syscall.S_IFMT, uidMatch, gidMatch, st.Blksize > 0),
+				}
+			}
+			return outcome{
+				N: -1,
+				State: fmt.Sprintf("sys=stat ifmt=%#o size=%d nlink=%d uid=%v gid=%v blk=%v",
+					st.Mode&syscall.S_IFMT, st.Size, st.Nlink, uidMatch, gidMatch, st.Blksize > 0),
+			}
+		},
+	}
+}
+
+func rootStatModeFull(rslot int, name string) op {
+	return op{
+		name: fmt.Sprintf("root-stat-mode-full(root %d, %q)", rslot, name),
+		run: func(w *world) outcome {
+			r := slotRoot(w, rslot)
+			if r == nil {
+				return outcome{Err: nilSlot, N: -1}
+			}
+			fi, err := r.Stat(name)
+			if err != nil {
+				return rootOutcome(w, err)
+			}
+			st, ok := fi.Sys().(*syscall.Stat_t)
+			if !ok || st == nil {
+				return outcome{N: -1, State: "sys=nil"}
+			}
+			const mask = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+			return outcome{
+				N:     -1,
+				State: fmt.Sprintf("mode=%04o raw=%04o", fi.Mode()&mask, st.Mode&0o7777),
+			}
 		},
 	}
 }
@@ -467,6 +507,56 @@ func rootChown(rslot int, name string, lchown bool) op {
 	}
 }
 
+func rootChownSelf(rslot int, name string, lchown bool) op {
+	fn := "root-chown-self"
+	if lchown {
+		fn = "root-lchown-self"
+	}
+	return op{
+		name: fmt.Sprintf("%s(root %d, %q)", fn, rslot, name),
+		run: func(w *world) outcome {
+			r := slotRoot(w, rslot)
+			if r == nil {
+				return outcome{Err: nilSlot, N: -1}
+			}
+			var err error
+			if lchown {
+				err = r.Lchown(name, os.Getuid(), os.Getgid())
+			} else {
+				err = r.Chown(name, os.Getuid(), os.Getgid())
+			}
+			return rootOutcome(w, err)
+		},
+	}
+}
+
+func rootChownForeign(rslot int, name string, lchown bool) op {
+	fn := "root-chown-foreign"
+	if lchown {
+		fn = "root-lchown-foreign"
+	}
+	return op{
+		name: fmt.Sprintf("%s(root %d, %q)", fn, rslot, name),
+		run: func(w *world) outcome {
+			r := slotRoot(w, rslot)
+			if r == nil {
+				return outcome{Err: nilSlot, N: -1}
+			}
+			foreign := 65534
+			if os.Getuid() == foreign {
+				foreign = 1
+			}
+			var err error
+			if lchown {
+				err = r.Lchown(name, foreign, foreign)
+			} else {
+				err = r.Chown(name, foreign, foreign)
+			}
+			return rootOutcome(w, err)
+		},
+	}
+}
+
 func rootSymlink(rslot int, oldname, newname string) op {
 	return op{
 		name: fmt.Sprintf("root-symlink(root %d, %q, %q)", rslot, oldname, newname),
@@ -517,40 +607,6 @@ func rootAllowlist() []allowEntry {
 				sp, sRest, sok := parseStatePerm(sim.State)
 				return hok && sok && hRest == sRest && host.N == sim.N &&
 					hp == sp&^hostUmask && hp != sp
-			},
-		},
-		{
-			key:  "root-sys-nil",
-			cite: `design.md §Roadmap Landed (Disk): "Sys() is nil" (no host stat behind a simulated node)`,
-			match: func(o op, host, sim outcome) bool {
-				return strings.HasPrefix(o.name, "root-stat-sys(") &&
-					host.Err == "" && sim.Err == "" &&
-					host.State == "sys=stat" && sim.State == "sys=nil"
-			},
-		},
-		{
-			key:        "root-perm-not-enforced",
-			cite:       `design.md §In-memory deterministic filesystem: "Permission bits are stored and reported but not enforced in the base model (no simulated credential checks)"`,
-			applicable: func() bool { return os.Geteuid() != 0 },
-			match: func(o op, host, sim outcome) bool {
-				return strings.HasPrefix(o.name, "root-open-eacces-probe(") &&
-					host.Err == "PathError(openat)/errno:EACCES" && sim.Err == "" &&
-					strings.HasPrefix(host.State, "path=") && sim.State == ""
-			},
-		},
-		{
-			key:  "root-chown-fenced",
-			cite: `design.md §In-memory deterministic filesystem: "ownership is not represented at all — Chown/Lchown and File.Chown stay fenced"`,
-			match: func(o op, host, sim outcome) bool {
-				if strings.HasPrefix(o.name, "root-chown(") {
-					return host.Err == "" && sim.Err == "PathError(chownat)/dst-unsupported" &&
-						host.State == "" && strings.HasPrefix(sim.State, "path=")
-				}
-				if strings.HasPrefix(o.name, "root-lchown(") {
-					return host.Err == "" && sim.Err == "PathError(lchownat)/dst-unsupported" &&
-						host.State == "" && strings.HasPrefix(sim.State, "path=")
-				}
-				return false
 			},
 		},
 		{
@@ -619,6 +675,8 @@ func rootCoverageOps() []op {
 		rootRename(1, "a", "b"),
 		rootLink(1, "a", "b"),
 		rootChmod(1, "x", 0o644),
+		rootChown(1, "x", false),
+		rootChown(1, "x", true),
 		rootChtimes(1, "x"),
 		rootOpenSub(1, ".", false),
 
@@ -629,7 +687,7 @@ func rootCoverageOps() []op {
 		rootStat(0, ".", false, false),
 		rootStat(0, "f1", false, true),  // fires root-create-umask
 		rootStat(0, "d1", true, true),   // Lstat + umask
-		rootStatSys(0, "f1"),            // fires root-sys-nil
+		rootStatSys(0, "f1"),
 		rootOpenInRoot("jail", "f1"),
 		rootOpenInRoot("jail", "../outside"),
 		rootOpenInRoot("missing-jail", "f1"),
@@ -719,6 +777,8 @@ func rootCoverageOps() []op {
 		rootReadFile(2, "inner/item"),
 		rootRename(0, "sub", "sub_moved"),
 		rootReadFile(2, "inner/item"),       // open Root follows moved directory
+		rootRemove(2, "inner/."),            // EINVAL on subdirectory "."
+		rootRemove(2, "inner/./"),           // EINVAL on slashed subdirectory "."
 		rootRemoveAll(2, "inner/.."),        // empties sub_moved, returns EINVAL
 		rootFSReadDir(2, "."),               // now empty
 		rootRemove(2, "."),                  // EINVAL
@@ -734,15 +794,27 @@ func rootCoverageOps() []op {
 		rootFSReadDir(0, "."),
 		rootFSReadFile(0, "f1"),
 
-		// Deliberate firings of remaining allowlist entries.
-		rootCreate(0, "perm0", false),
-		rootChmod(0, "perm0", 0o000),
-		rootOpenProbe("root-open-eacces-probe", 0, "perm0", os.O_RDONLY), // fires root-perm-not-enforced
+		// Ownership, S_ISUID/S_ISGID clearing, and FileInfo.Sys() arms.
+		rootChown(0, "f1", false),
+		rootChown(0, "f1", true),
+		rootChownSelf(0, "f1", false),
+		rootChownSelf(0, "f1", true),
+		rootChmod(0, "f1", os.ModeSetuid|os.ModeSetgid|0o755),
+		rootChown(0, "f1", false),
+		rootStatModeFull(0, "f1"),
+		rootChmod(0, "f1", os.ModeSetuid|os.ModeSetgid|0o755),
+		rootChownSelf(0, "f1", false),
+		rootStatModeFull(0, "f1"),
+		rootChmod(0, "f1", os.ModeSetuid|os.ModeSetgid|0o644),
+		rootChownSelf(0, "f1", true),
+		rootStatModeFull(0, "f1"),
+		rootChmod(0, "f1", 0o644),
+
+		rootOpenFile(0, "perm0", os.O_CREATE|os.O_RDWR, 0o000, false), // FMODE_CREATED on 0000
 		rootChmod(0, "perm0", 0o644),
 		rootRemove(0, "perm0"),
 
-		rootChown(0, "f1", false),                    // fires root-chown-fenced
-		rootChown(0, "f1", true),                     // Lchown arm
+		// Deliberate firings of remaining allowlist entries.
 		rootSymlink(0, "f1", "sym_probe"),            // fires root-symlink-fenced (Symlink)
 		rootReadlink(0, "f1"),                        // fires root-symlink-fenced (Readlink)
 		rootChtimesOmitMissing(0, "no-such-chtimes"), // fires root-chtimes-omit-missing
@@ -753,6 +825,84 @@ func rootCoverageOps() []op {
 		fsPread(1, 16, 0),
 		fsClose(1),
 	)
+	if !hostIsRoot {
+		add(
+			rootChownForeign(0, "f1", false),
+			rootChownForeign(0, "f1", true),
+
+			rootCreate(0, "perm0", false),
+			rootChmod(0, "perm0", 0o000),
+			rootOpenProbe("root-open-eacces-probe", 0, "perm0", os.O_RDONLY),
+			rootOpenSub(0, "perm0", false), // Openat fails EACCES before newRoot !IsDir
+			rootChmod(0, "perm0", 0o644),
+			rootRemove(0, "perm0"),
+
+			// Confined doInRoot DAC ladder: intermediate openDirFunc requires
+			// MAY_READ (0400), lookup inside a dir requires MAY_EXEC (0100),
+			// and ".." in doInRoot rewrites without a syscall on the opened dir.
+			rootMkdirAll(0, "rdac/d400/sub", 0o700),
+			rootWriteFile(0, "rdac/d400/f", []byte("x"), 0o600),
+			rootChmod(0, "rdac/d400", 0o400),
+			rootMkdirAll(0, "rdac/d100/sub", 0o700),
+			rootWriteFile(0, "rdac/d100/f", []byte("x"), 0o600),
+			rootChmod(0, "rdac/d100", 0o100),
+			rootMkdirAll(0, "rdac/d500/sub", 0o700),
+			rootWriteFile(0, "rdac/d500/f", []byte("x"), 0o600),
+			rootChmod(0, "rdac/d500", 0o500),
+
+			rootStat(0, "rdac/d400/..", false, false), // succeeds in doInRoot!
+			rootStat(0, "rdac/d100/..", false, false), // fails openDirFunc MAY_READ!
+			rootStat(0, "rdac/d400/f", false, false),
+			rootStat(0, "rdac/d100/f", false, false),
+			rootFSReadDir(0, "rdac/d400"), // open succeeds (MAY_READ), fstatat fails (lacks MAY_EXEC)!
+			rootFSReadDir(0, "rdac/d100"), // openat fails (lacks MAY_READ)!
+			rootFSReadDir(0, "rdac/d500"), // succeeds (MAY_READ|MAY_EXEC)!
+			rootOpenSub(0, "rdac/d100", false),
+			rootOpenSub(0, "rdac/d400", false),
+			rootMkdirAll(0, "rdac/d400", 0o755),
+			rootMkdirAll(0, "rdac/d400/a", 0o755),
+			rootMkdirAll(0, "rdac/d400/sub/a", 0o755),
+			rootMkdirAll(0, "rdac/d100/a", 0o755),
+			rootMkdirAll(0, "rdac/d500/sub", 0o755),
+			rootMkdirAll(0, "rdac/d500/a", 0o755),
+			rootMkdirAll(0, "rdac/d500/a/b", 0o755),
+			rootMkdirAll(0, "rdac/d500/f", 0o755),
+			rootMkdir(0, "rdac/d500/f", 0o755),
+			rootMkdir(0, "rdac/d500/new", 0o755),
+			rootOpenFile(0, "rdac/d500/newf", os.O_CREATE|os.O_WRONLY, 0o600, false),
+			rootRemove(0, "rdac/d500/sub"),
+			rootLink(0, "f1", "rdac/d500/f"),
+			rootLink(0, "d1", "rdac/d500/newlink"),
+			rootRename(0, "rdac/d500/f", "rdac/d500/f"),
+			rootRename(0, "rdac/d500/f", "rdac/moved"),
+
+			// Root itself chmodded after OpenRoot (root slot 3).
+			rootOpenSub(0, "rdac", true), // root slot 3
+			fsChmod("jail/rdac", 0o400),
+			rootStat(3, "..", false, false),
+			rootStat(3, ".", false, false),
+			rootStat(3, "d500", false, false),
+			rootFSReadDir(3, "."),
+			rootMkdirAll(3, ".", 0o755),
+			rootMkdirAll(3, "newdir", 0o755),
+			rootMkdirAll(3, "newdir/sub", 0o755),
+			fsChmod("jail/rdac", 0o100),
+			rootStat(3, ".", false, false),
+			rootFSReadDir(3, "."),
+			rootMkdirAll(3, ".", 0o755),
+			rootRemoveAll(3, "d500/.."), // root 0100 lacks MAY_READ -> EACCES
+			fsChmod("jail/rdac", 0o500),
+			rootFSReadDir(3, "."),
+			rootRemoveAll(3, "d500/.."), // root 0500 lacks MAY_WRITE -> EACCES
+			rootClose(3),
+
+			fsChmod("jail/rdac", 0o700),
+			rootChmod(0, "rdac/d400", 0o700),
+			rootChmod(0, "rdac/d100", 0o700),
+			rootChmod(0, "rdac/d500", 0o700),
+			rootRemoveAll(0, "rdac"),
+		)
+	}
 	return ops
 }
 
@@ -1126,15 +1276,19 @@ func (g *rootGen) step() {
 			}
 		}
 
-	case r < 86: // Stat / Lstat / Root.FS() ReadDir & ReadFile
+	case r < 86: // Stat / Lstat / StatSys / Chown / Root.FS() ReadDir & ReadFile
 		idx := g.pick()
-		switch g.rng.IntN(4) {
+		switch g.rng.IntN(6) {
 		case 0:
 			if g.kind[idx] == 'd' {
 				g.add(rootFSReadDir(0, rootPathPool[idx]))
 			} else {
 				g.add(rootFSReadFile(0, rootPathPool[idx]))
 			}
+		case 1:
+			g.add(rootStatSys(0, g.decoratePath(rootPathPool[idx])))
+		case 2:
+			g.add(rootChownSelf(0, g.decoratePath(rootPathPool[idx]), g.rng.IntN(2) == 0))
 		default:
 			g.add(rootStat(0, g.decoratePath(rootPathPool[idx]), g.rng.IntN(2) == 0, g.kind[idx] != 0 && g.permCreate[idx]))
 		}

@@ -10,7 +10,6 @@ import (
 	"errors"
 	"slices"
 	"syscall"
-	"time"
 )
 
 // Unified physical component-wise VFS lookup kernel (namei).
@@ -91,6 +90,7 @@ type dstNameiRes struct {
 	nodeDentry    *dstFSDentry
 	procAbs       string // non-empty ("/proc" or "/proc/...") when dstLookupAllowProc resolved inside procfs
 	trailingSlash bool
+	finalDot      bool // true iff resolution terminated at a "." component (including confined ".." collapsing to root)
 }
 
 // dstNameiLocked resolves name component-by-component under dstFS.mu.
@@ -114,6 +114,7 @@ type dstNameiRes struct {
 func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 	createDirs := req.flags&dstLookupCreateDirs != 0
 	assertFinalSlash := req.flags&dstLookupAssertFinalSlash != 0
+	enforceDAC := req.flags&dstLookupBypassDAC == 0
 	noDentry := req.flags&dstLookupNoDentry != 0
 	interceptProc := req.flags&dstLookupNoProc == 0
 	allowProc := req.flags&dstLookupAllowProc != 0
@@ -158,7 +159,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 		}
 	}
 
-	terminalDir := func() (dstNameiRes, error) {
+	terminalDir := func(finalDot bool) (dstNameiRes, error) {
 		cur := stack[len(stack)-1]
 		if len(stack) == 1 {
 			base := "/"
@@ -170,6 +171,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 				node:          cur.node,
 				nodeDentry:    cur.dentry,
 				trailingSlash: endsInSlash,
+				finalDot:      finalDot,
 			}, nil
 		}
 		prev := stack[len(stack)-2]
@@ -180,6 +182,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 			node:          cur.node,
 			nodeDentry:    cur.dentry,
 			trailingSlash: endsInSlash,
+			finalDot:      finalDot,
 		}, nil
 	}
 
@@ -230,37 +233,51 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 			}
 		}
 
+		if part == ".." && req.rootCeiling != nil {
+			restarts++
+			end := i + 1
+			for end < len(parts) && parts[end] == ".." {
+				end++
+			}
+			count := end - i
+			if count > i {
+				return dstNameiRes{}, wrapCreateWhole(errPathEscapes)
+			}
+			parts = slices.Delete(parts, i-count, end)
+			if len(parts) == 0 {
+				parts = append(parts[:0], ".")
+			}
+			i = 0
+			stack = stack[:1]
+			procInvalid = false
+			continue
+		}
+
+		if enforceDAC && !cur.isProc {
+			if errno := cur.node.checkPermLocked(dstPermExec); errno != 0 {
+				if createDirs {
+					op := "openat"
+					if last {
+						op = "mkdirat"
+					}
+					return dstNameiRes{}, &PathError{Op: op, Path: dstJoinPartsSlash(parts[:i+1]), Err: errno}
+				}
+				return dstNameiRes{}, errno
+			}
+		}
+
 		switch part {
 		case ".":
 			if last {
-				return terminalDir()
+				return terminalDir(true)
 			}
 			i++
 		case "..":
-			if req.rootCeiling != nil {
-				restarts++
-				end := i + 1
-				for end < len(parts) && parts[end] == ".." {
-					end++
-				}
-				count := end - i
-				if count > i {
-					return dstNameiRes{}, wrapCreateWhole(errPathEscapes)
-				}
-				parts = slices.Delete(parts, i-count, end)
-				if len(parts) == 0 {
-					parts = append(parts[:0], ".")
-				}
-				i = 0
-				stack = stack[:1]
-				procInvalid = false
-				continue
-			}
 			if len(stack) > 1 {
 				stack = stack[:len(stack)-1]
 			}
 			if last {
-				return terminalDir()
+				return terminalDir(false)
 			}
 			i++
 		default:
@@ -299,13 +316,18 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 				if cur.dentry.isDeadLocked(req.disk.rootDentry) {
 					return dstNameiRes{}, &PathError{Op: "mkdirat", Path: relPath, Err: syscall.ENOENT}
 				}
+				if enforceDAC {
+					if errno := cur.node.checkPermLocked(dstPermWrite); errno != 0 {
+						return dstNameiRes{}, &PathError{Op: "mkdirat", Path: relPath, Err: errno}
+					}
+				}
 				if req.disk.diskFullForCreate() {
 					dstRecordCausalCaller(dstCausalFSENOSPC, dstFSOpMkdir, 0, 0, 0, 0, relPath)
 					return dstNameiRes{}, &PathError{Op: "mkdirat", Path: relPath, Err: syscall.ENOSPC}
 				}
 				child = dstFSNewNode(req.disk, ModeDir, req.createPerm)
 				cur.node.attachEntryLocked(part, child)
-				cur.node.modTime = time.Now()
+				cur.node.touchModTimeLocked()
 			} else if !child.isDir {
 				if !createDirs {
 					return dstNameiRes{}, syscall.ENOTDIR
@@ -315,6 +337,14 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 					return dstNameiRes{}, &PathError{Op: "mkdirat", Path: relPath, Err: syscall.EEXIST}
 				}
 				return dstNameiRes{}, &PathError{Op: "openat", Path: relPath, Err: syscall.ENOTDIR}
+			}
+			if !last && req.rootCeiling != nil && enforceDAC {
+				if errno := child.checkPermLocked(dstPermRead); errno != 0 {
+					if createDirs {
+						return dstNameiRes{}, &PathError{Op: "openat", Path: dstJoinPartsSlash(parts[:i+1]), Err: errno}
+					}
+					return dstNameiRes{}, errno
+				}
 			}
 			var childDentry *dstFSDentry
 			if !noDentry {
@@ -333,7 +363,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 			trailingSlash: endsInSlash,
 		}, nil
 	}
-	return terminalDir()
+	return terminalDir(false)
 }
 
 // dstSplitPathInRootInto splits a Linux os.Root-relative path into dst without

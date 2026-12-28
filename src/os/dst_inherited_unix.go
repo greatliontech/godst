@@ -248,14 +248,13 @@ func (f *dstInheritedFile) closeFile() error {
 	return f.host.Close()
 }
 
-func (f *dstInheritedFile) readdir(n int) ([]string, []FileInfo, error) {
+func (f *dstInheritedFile) readdir(n int, mode readdirMode, _ bool) ([]string, []DirEntry, []FileInfo, error) {
 	old, err := f.begin()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer dstSetHostIO(old)
-	names, _, infos, err := f.host.readdir(n, readdirFileInfo)
-	return names, infos, err
+	return f.host.readdir(n, mode)
 }
 
 func (f *dstInheritedFile) chdirHandle() error {
@@ -269,6 +268,15 @@ func (f *dstInheritedFile) chmodHandle(mode FileMode) error {
 	}
 	defer dstSetHostIO(old)
 	return f.host.pfd.Fchmod(syscallMode(mode))
+}
+
+func (f *dstInheritedFile) chownHandle(uid, gid int) error {
+	old, err := f.begin()
+	if err != nil {
+		return err
+	}
+	defer dstSetHostIO(old)
+	return f.host.pfd.Fchown(uid, gid)
 }
 
 // The interface pin lives here rather than dst_backend.go: dstInheritedFile is

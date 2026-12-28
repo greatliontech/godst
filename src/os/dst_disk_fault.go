@@ -169,7 +169,7 @@ func dstApplyDiskFaultOp(op, host uint32, arg int64, name string) {
 func dstFSDiskForHost(host uint32) *dstFSDisk {
 	d := dstFS.disks[host]
 	if d == nil {
-		d = newDstFSDisk()
+		d = newDstFSDisk(host)
 		dstFS.disks[host] = d
 	}
 	return d

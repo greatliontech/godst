@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/simulation"
 	"time"
@@ -141,6 +142,58 @@ func pipeFchmod(slot int, perm os.FileMode) op {
 				return outcome{Err: nilSlot, N: -1}
 			}
 			return outcome{Err: errClass(f.Chmod(perm)), N: -1}
+		},
+	}
+}
+
+func pipeFchown(slot int, kind string) op {
+	return op{
+		name: fmt.Sprintf("pipe-fchown(slot %d, %s)", slot, kind),
+		run: func(w *world) outcome {
+			f := slotFile(w, slot)
+			if f == nil {
+				return outcome{Err: nilSlot, N: -1}
+			}
+			uid, gid := -1, -1
+			switch kind {
+			case "self":
+				uid, gid = os.Getuid(), os.Getgid()
+			case "foreign":
+				foreign := 65534
+				if os.Getuid() == foreign {
+					foreign = 1
+				}
+				uid, gid = foreign, foreign
+			}
+			return outcome{Err: errClass(f.Chown(uid, gid)), N: -1}
+		},
+	}
+}
+
+func pipeStatFull(slot int) op {
+	return op{
+		name: fmt.Sprintf("pipe-stat-full(slot %d)", slot),
+		run: func(w *world) outcome {
+			f := slotFile(w, slot)
+			if f == nil {
+				return outcome{Err: nilSlot, N: -1}
+			}
+			fi, err := f.Stat()
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			st, ok := fi.Sys().(*syscall.Stat_t)
+			if !ok || st == nil {
+				return outcome{N: -1, State: "sys=nil"}
+			}
+			const mask = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+			uidMatch := st.Uid == uint32(os.Getuid())
+			gidMatch := st.Gid == uint32(os.Getgid())
+			return outcome{
+				N: -1,
+				State: fmt.Sprintf("ifmt=%#o mode=%04o raw=%04o uid=%v gid=%v nlink=%d size=%d",
+					st.Mode&syscall.S_IFMT, fi.Mode()&mask, st.Mode&0o7777, uidMatch, gidMatch, st.Nlink, st.Size),
+			}
 		},
 	}
 }
@@ -355,6 +408,16 @@ func pipeCoverageOps() []op {
 	add(fsFstat(rC, false)) // size stays 0 with bytes buffered
 	add(pipeFchmod(rC, 0o640))
 	add(fsFstat(rC, false)) // chmod shows in Stat
+	add(pipeStatFull(rC))
+	add(pipeFchmod(rC, os.ModeSetuid|os.ModeSetgid|0o610))
+	add(pipeFchown(rC, "noop"))
+	add(pipeStatFull(rC))
+	add(pipeFchmod(rC, os.ModeSetuid|os.ModeSetgid|0o600))
+	add(pipeFchown(wC, "self"))
+	add(pipeStatFull(rC))
+	if !hostIsRoot {
+		add(pipeFchown(rC, "foreign"))
+	}
 	add(pipeFchmod(rC, 0o600))
 	// Fill to capacity, then block.
 	add(pipeWrite(wC, pat(pipeCap-9, 30), 0))            // exactly fills
@@ -508,10 +571,15 @@ func (g *pipeGen) step() {
 		if p.rSt.closed && p.wSt.closed && len(g.pipes) < 6 {
 			g.newPipe()
 		}
-	case r < 96: // stat-shaped
-		if g.rng.IntN(2) == 0 {
+	case r < 96: // stat-shaped & fchown
+		switch g.rng.IntN(4) {
+		case 0:
 			g.add(fsFstat(p.r, false))
-		} else {
+		case 1:
+			g.add(pipeStatFull(p.r))
+		case 2:
+			g.add(pipeFchown(p.w, "self"))
+		default:
 			g.add(pipeSameFile(p.r, p.w))
 		}
 	default: // non-stream surface

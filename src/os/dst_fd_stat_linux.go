@@ -42,24 +42,24 @@ func dstFDFstat(fd int, stat *syscall.Stat_t) (syscall.Errno, bool) {
 	if errno := dstFDErr(err); errno != 0 {
 		return errno, true
 	}
+	dstFillStatFromInfo(stat, info.(*dstFileInfo))
+	return 0, true
+}
+
+func dstFillStatFromInfo(stat *syscall.Stat_t, dfi *dstFileInfo) {
 	*stat = syscall.Stat_t{}
-	stat.Size = info.Size()
-	stat.Nlink = 1
+	stat.Size = dfi.size
+	stat.Nlink = dstStatNlink(stat.Nlink, max(dfi.nlink, 1))
 	stat.Blksize = 4096
-	if stat.Size > 0 {
-		stat.Blocks = (stat.Size + 511) / 512
-	}
-	// (st_dev, st_ino) is the file-identity pair inode-keyed SUTs (the
-	// SQLite/LMDB per-file lock-dedup pattern) require: dev derives from the
-	// owning host's id (+1 so no simulated device is 0), ino is the node's
-	// synthetic inode. Proc-overlay fds carry no tree node and keep (dev, ino)
-	// zero — no SUT keys identity on synthetic procfs stats. All node fields
-	// come from the dstFileInfo snapshot captured under dstFile.enter() so
-	// fstat never races with concurrent close or link/block mutations.
-	_, isTree := entry.backend.(*dstFile)
-	if isTree {
-		dfi := info.(*dstFileInfo)
-		stat.Dev = dstStatDev(stat.Dev, entry.host)
+	stat.Uid = dfi.uid
+	stat.Gid = dfi.gid
+	if dfi.hasTree {
+		// (st_dev, st_ino) is the file-identity pair inode-keyed SUTs (the
+		// SQLite/LMDB per-file lock-dedup pattern) require: dev derives from the
+		// owning host's id (+1 so no simulated device is 0), ino is the node's
+		// synthetic inode. Proc-overlay and anonymous-pipe FileInfos carry no
+		// tree node and keep (dev, ino) zero.
+		stat.Dev = dstStatDev(stat.Dev, dfi.host)
 		stat.Ino = dfi.ino
 		stat.Blocks = dfi.blocks
 		if !dfi.isDir {
@@ -68,35 +68,38 @@ func dstFDFstat(fd int, stat *syscall.Stat_t) (syscall.Errno, bool) {
 			stat.Nlink = dstStatNlink(stat.Nlink, dfi.nlink)
 		}
 	}
-	// Proc-overlay fds carry no tree node: (st_dev, st_ino) stays zero —
-	// synthetic procfs identity, per the spec's proc-fd contract — and so
-	// do the timestamps (the overlay's zero mtime would otherwise turn
-	// into UnixNano's garbage negative, a shape no kernel reports), so the
-	// mtime stamping below is scoped to tree files.
-	stat.Mode = syscallMode(info.Mode())
+	stat.Mode = syscallMode(dfi.mode)
 	switch {
-	case info.IsDir():
+	case dfi.isDir:
 		stat.Mode |= syscall.S_IFDIR
 		// A directory's link count is at least 2 ("." and its parent's entry);
 		// per-subdirectory increments are not modeled (recorded in the spec).
 		stat.Nlink = 2
-	case info.Mode()&ModeCharDevice != 0:
+	case dfi.mode&ModeCharDevice != 0:
 		// The simulated /dev/null. st_rdev is the DEVICE's identity, fixed by
 		// Linux at (major 1, minor 3) — machine-independent, unlike st_dev
 		// (host-verified rdev shape; minor lives in the low byte, major in
 		// the next twelve bits for small numbers).
 		stat.Mode |= syscall.S_IFCHR
 		stat.Rdev = 1<<8 | 3
+	case dfi.mode&ModeNamedPipe != 0:
+		stat.Mode |= syscall.S_IFIFO
 	default:
 		stat.Mode |= syscall.S_IFREG
 	}
-	if isTree {
-		mtime := info.ModTime()
-		stat.Mtim = syscall.NsecToTimespec(mtime.UnixNano())
+	if !dfi.modTime.IsZero() {
+		// Proc-overlay entries keep zero timestamps so a synthetic zero
+		// time.Time never turns into UnixNano's negative epoch offset.
+		stat.Mtim = syscall.NsecToTimespec(dfi.modTime.UnixNano())
 		stat.Atim = stat.Mtim
 		stat.Ctim = stat.Mtim
 	}
-	return 0, true
+}
+
+func (fi *dstFileInfo) Sys() any {
+	var st syscall.Stat_t
+	dstFillStatFromInfo(&st, fi)
+	return &st
 }
 
 func dstFillTreeStatfsLocked(buf *syscall.Statfs_t, host uint32, disk *dstFSDisk) {

@@ -109,7 +109,7 @@ func rootChmod(r *Root, name string, mode FileMode) error {
 func rootChown(r *Root, name string, uid, gid int) error {
 	if dstSimEnabled {
 		if dstRootActive(r) {
-			return dstRootUnsupported(r, "chownat", name)
+			return dstRootChown(r, "chownat", name, uid, gid)
 		}
 	}
 	_, err := doInRoot(r, name, 0, nil, func(parent sysfdType, name string, endsInSlash bool) (struct{}, error) {
@@ -124,7 +124,7 @@ func rootChown(r *Root, name string, uid, gid int) error {
 func rootLchown(r *Root, name string, uid, gid int) error {
 	if dstSimEnabled {
 		if dstRootActive(r) {
-			return dstRootUnsupported(r, "lchownat", name)
+			return dstRootChown(r, "lchownat", name, uid, gid)
 		}
 	}
 	_, err := doInRoot(r, name, 0, nil, func(parent sysfdType, name string, endsInSlash bool) (struct{}, error) {

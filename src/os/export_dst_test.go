@@ -24,6 +24,21 @@ func DSTFSNodeTimes(name string) (modTime, syncedModTime int64, ok bool) {
 	return mt, smt, ok
 }
 
+// DSTFSNodeOwner reports a simulated node's live and durable (uid, gid) pairs.
+func DSTFSNodeOwner(name string) (uid, gid, syncedUid, syncedGid uint32, ok bool) {
+	if !dstFSActive() {
+		return 0, 0, 0, 0, false
+	}
+	dstFS.mu.Lock()
+	defer dstFS.mu.Unlock()
+	dstFSRoll()
+	res, errno := dstFSNameiHereFlagsLocked(name, dstLookupAssertFinalSlash|dstLookupBypassDAC|dstLookupNoDentry)
+	if errno != nil || res.node == nil {
+		return 0, 0, 0, 0, false
+	}
+	return res.node.uid, res.node.gid, res.node.syncedUid, res.node.syncedGid, true
+}
+
 func dstFSNodeStateFull(name string) (cur, synced string, curEntries, syncedEntries []string, mode, syncedMode FileMode, modTime, syncedModTime int64, ok bool) {
 	if !dstFSActive() {
 		return "", "", nil, nil, 0, 0, 0, 0, false
@@ -31,24 +46,13 @@ func dstFSNodeStateFull(name string) (cur, synced string, curEntries, syncedEntr
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
-	_, _, node, errno := dstFSResolve(name)
-	if errno != nil || node == nil {
+	res, errno := dstFSNameiHereFlagsLocked(name, dstLookupAssertFinalSlash|dstLookupBypassDAC|dstLookupNoDentry)
+	if errno != nil || res.node == nil {
 		return "", "", nil, nil, 0, 0, 0, 0, false
 	}
-	sorted := func(m map[string]*dstFSNode) []string {
-		out := make([]string, 0, len(m))
-		for k := range m {
-			out = append(out, k)
-		}
-		for i := 1; i < len(out); i++ {
-			for j := i; j > 0 && out[j] < out[j-1]; j-- {
-				out[j], out[j-1] = out[j-1], out[j]
-			}
-		}
-		return out
-	}
+	node := res.node
 	return string(node.data), string(node.synced.bytes()),
-		sorted(node.entries), sorted(node.syncedEntries),
+		dstSortedEntryNamesMapLocked(node.entries), dstSortedEntryNamesMapLocked(node.syncedEntries),
 		node.mode, node.syncedMode,
 		node.modTime.UnixNano(), node.syncedModTime.UnixNano(), true
 }
@@ -121,6 +125,12 @@ func DSTSetRootCloseObserver(fn func(name string)) {
 		return
 	}
 	dstRootCloseHook = func(r *root) { fn(r.name) }
+}
+
+// DSTProcChownOutsideBubblePrecondition exercises dstProcChownAbs's
+// stage-independent live-PID totality guard outside an active simulation run.
+func DSTProcChownOutsideBubblePrecondition() error {
+	return dstProcChownAbs("/proc/self/ns/pid", -1, -1, true, false)
 }
 
 // DSTSMaxBytes exposes the modeled s_maxbytes for the white-box tests.

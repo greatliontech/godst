@@ -37,8 +37,9 @@ type dstFileBackend interface {
 	closeFile() error
 	chdirHandle() error
 	stat() (FileInfo, error)
-	readdir(n int) (names []string, infos []FileInfo, err error)
+	readdir(n int, mode readdirMode, inRoot bool) (names []string, dirents []DirEntry, infos []FileInfo, err error)
 	chmodHandle(mode FileMode) error
+	chownHandle(uid, gid int) error
 	setDeadline(rd, wd bool, t time.Time) error
 }
 

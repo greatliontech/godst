@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"testing"
 	"testing/simulation"
+	"testing/synctest"
 	"time"
 	"unsafe"
 )
@@ -706,44 +707,40 @@ func TestDSTOFDLockExploreBlockingWakeupOrder(t *testing.T) {
 		}
 
 		var firstWinner atomic.Int32
-		p1Entering := make(chan struct{})
-		p2Entering := make(chan struct{})
-		errCh := make(chan error, 2)
+		var err1, err2 error
 
-		waitProc := func(name string, id int32, entering chan struct{}) {
+		waitProc := func(name string, id int32, errOut *error) {
 			simulation.Process(name, func() {
 				f, err := os.OpenFile("/slotw", os.O_RDWR, 0)
 				if err != nil {
-					close(entering)
-					errCh <- fmt.Errorf("%s OpenFile: %w", name, err)
+					*errOut = fmt.Errorf("%s OpenFile: %w", name, err)
 					return
 				}
 				defer f.Close()
 				_ = f.Fd()
-				close(entering)
 				if err := testOFDFlock(f, testFcntlOFDSetlkw, &syscall.Flock_t{Type: syscall.F_WRLCK, Start: 0, Len: 16}); err != nil {
-					errCh <- fmt.Errorf("%s SETLKW: %w", name, err)
+					*errOut = fmt.Errorf("%s SETLKW: %w", name, err)
 					return
 				}
 				firstWinner.CompareAndSwap(0, id)
-				errCh <- testOFDFlock(f, testFcntlOFDSetlk, &syscall.Flock_t{Type: syscall.F_UNLCK, Start: 0, Len: 16})
+				*errOut = testOFDFlock(f, testFcntlOFDSetlk, &syscall.Flock_t{Type: syscall.F_UNLCK, Start: 0, Len: 16})
 			})
 		}
 
-		go waitProc("w1", 1, p1Entering)
-		<-p1Entering
-		time.Sleep(5 * time.Millisecond) // w1 parks on <-wait strictly before w2 starts
-		go waitProc("w2", 2, p2Entering)
-		<-p2Entering
-		time.Sleep(5 * time.Millisecond) // w2 also parks on <-wait before holder unlocks
+		go waitProc("w1", 1, &err1)
+		synctest.Wait() // w1 parks on <-wait strictly before w2 starts
+		go waitProc("w2", 2, &err2)
+		synctest.Wait() // w2 also parks on <-wait before holder unlocks
 
 		if err := holder.Close(); err != nil {
 			return fmt.Errorf("holder Close: %w", err)
 		}
-		for range 2 {
-			if err := <-errCh; err != nil {
-				return err
-			}
+		synctest.Wait()
+		if err1 != nil {
+			return err1
+		}
+		if err2 != nil {
+			return err2
 		}
 		switch firstWinner.Load() {
 		case 1:

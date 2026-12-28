@@ -390,7 +390,8 @@ func fsFstatNlink(slot int) op {
 	}
 }
 
-// fsStatSys pins the FileInfo.Sys() shape (recorded: nil under DST).
+// fsStatSys compares FileInfo.Sys().(*syscall.Stat_t) invariant fields across
+// host and simulated legs.
 func fsStatSys(rel string) op {
 	return op{
 		name: fmt.Sprintf("stat-sys(%q)", rel),
@@ -399,13 +400,44 @@ func fsStatSys(rel string) op {
 			if err != nil {
 				return outcome{Err: errClass(err), N: -1}
 			}
-			if _, ok := fi.Sys().(*syscall.Stat_t); ok {
-				return outcome{N: -1, State: "sys=stat"}
-			}
-			if fi.Sys() == nil {
+			st, ok := fi.Sys().(*syscall.Stat_t)
+			if !ok || st == nil {
 				return outcome{N: -1, State: "sys=nil"}
 			}
-			return outcome{N: -1, State: "sys=other"}
+			uidMatch := st.Uid == uint32(os.Getuid())
+			gidMatch := st.Gid == uint32(os.Getgid())
+			if fi.IsDir() {
+				return outcome{
+					N:     -1,
+					State: fmt.Sprintf("sys=stat ifmt=%#o uid=%v gid=%v blk=%v", st.Mode&syscall.S_IFMT, uidMatch, gidMatch, st.Blksize > 0),
+				}
+			}
+			return outcome{
+				N: -1,
+				State: fmt.Sprintf("sys=stat ifmt=%#o size=%d nlink=%d uid=%v gid=%v blk=%v",
+					st.Mode&syscall.S_IFMT, st.Size, st.Nlink, uidMatch, gidMatch, st.Blksize > 0),
+			}
+		},
+	}
+}
+
+func fsStatModeFull(rel string) op {
+	return op{
+		name: fmt.Sprintf("stat-mode-full(%q)", rel),
+		run: func(w *world) outcome {
+			fi, err := os.Stat(w.path(rel))
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			st, ok := fi.Sys().(*syscall.Stat_t)
+			if !ok || st == nil {
+				return outcome{N: -1, State: "sys=nil"}
+			}
+			const mask = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+			return outcome{
+				N:     -1,
+				State: fmt.Sprintf("mode=%04o raw=%04o", fi.Mode()&mask, st.Mode&0o7777),
+			}
 		},
 	}
 }
@@ -419,13 +451,120 @@ func fsChmod(rel string, perm os.FileMode) op {
 	}
 }
 
-// fsChownNoop calls Chown(-1, -1): a no-op on the host (no ownership
-// change), fenced under DST (the recorded no-ownership-model gap).
 func fsChownNoop(rel string) op {
 	return op{
 		name: fmt.Sprintf("chown(%q, -1, -1)", rel),
 		run: func(w *world) outcome {
 			return outcome{Err: errClass(os.Chown(w.path(rel), -1, -1)), N: -1}
+		},
+	}
+}
+
+func fsChownSelf(rel string, lchown bool) op {
+	fn := "chown-self"
+	if lchown {
+		fn = "lchown-self"
+	}
+	return op{
+		name: fmt.Sprintf("%s(%q)", fn, rel),
+		run: func(w *world) outcome {
+			if lchown {
+				return outcome{Err: errClass(os.Lchown(w.path(rel), os.Getuid(), os.Getgid())), N: -1}
+			}
+			return outcome{Err: errClass(os.Chown(w.path(rel), os.Getuid(), os.Getgid())), N: -1}
+		},
+	}
+}
+
+func fsChownForeign(rel string, lchown bool) op {
+	fn := "chown-foreign"
+	if lchown {
+		fn = "lchown-foreign"
+	}
+	return op{
+		name: fmt.Sprintf("%s(%q)", fn, rel),
+		run: func(w *world) outcome {
+			foreign := 65534
+			if os.Getuid() == foreign {
+				foreign = 1
+			}
+			if lchown {
+				return outcome{Err: errClass(os.Lchown(w.path(rel), foreign, foreign)), N: -1}
+			}
+			return outcome{Err: errClass(os.Chown(w.path(rel), foreign, foreign)), N: -1}
+		},
+	}
+}
+
+func fsFchownSelf(slot int) op {
+	return op{
+		name: fmt.Sprintf("fchown-self(slot %d)", slot),
+		run: func(w *world) outcome {
+			f := slotFile(w, slot)
+			if f == nil {
+				return outcome{Err: nilSlot, N: -1}
+			}
+			return outcome{Err: errClass(f.Chown(os.Getuid(), os.Getgid())), N: -1}
+		},
+	}
+}
+
+func fsFchownForeign(slot int) op {
+	return op{
+		name: fmt.Sprintf("fchown-foreign(slot %d)", slot),
+		run: func(w *world) outcome {
+			f := slotFile(w, slot)
+			if f == nil {
+				return outcome{Err: nilSlot, N: -1}
+			}
+			foreign := 65534
+			if os.Getuid() == foreign {
+				foreign = 1
+			}
+			return outcome{Err: errClass(f.Chown(foreign, foreign)), N: -1}
+		},
+	}
+}
+
+func fsFchdirProbe(slot int) op {
+	return op{
+		name: fmt.Sprintf("fchdir-probe(slot %d)", slot),
+		run: func(w *world) outcome {
+			f := slotFile(w, slot)
+			if f == nil {
+				return outcome{Err: nilSlot, N: -1}
+			}
+			orig, err := os.Getwd()
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			err = f.Chdir()
+			_ = os.Chdir(orig)
+			return outcome{Err: errClass(err), N: -1}
+		},
+	}
+}
+
+func fsChdirProbe(rel string) op {
+	return op{
+		name: fmt.Sprintf("chdir-probe(%q)", rel),
+		run: func(w *world) outcome {
+			orig, err := os.Getwd()
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			err = os.Chdir(w.path(rel))
+			_ = os.Chdir(orig)
+			return outcome{Err: errClass(err), N: -1}
+		},
+	}
+}
+
+func fsLink(oldRel, newRel string) op {
+	return op{
+		name: fmt.Sprintf("link(%q, %q)", oldRel, newRel),
+		run: func(w *world) outcome {
+			return outcome{Err: errClass(os.Link(w.path(oldRel), w.path(newRel))), N: -1}
 		},
 	}
 }
@@ -812,32 +951,6 @@ func fsAllowlist() []allowEntry {
 			},
 		},
 		{
-			key:  "fs-sys-nil",
-			cite: `design.md §Roadmap Landed (Disk): "Sys() is nil" (no host stat behind a simulated node)`,
-			match: func(o op, host, sim outcome) bool {
-				return strings.HasPrefix(o.name, "stat-sys(") &&
-					host.Err == "" && sim.Err == "" &&
-					host.State == "sys=stat" && sim.State == "sys=nil"
-			},
-		},
-		{
-			key:        "fs-perm-not-enforced",
-			cite:       `design.md §In-memory deterministic filesystem: "Permission bits are stored and reported but not enforced in the base model (no simulated credential checks)"`,
-			applicable: func() bool { return os.Geteuid() != 0 },
-			match: func(o op, host, sim outcome) bool {
-				return strings.HasPrefix(o.name, "open-eacces-probe(") &&
-					host.Err == "PathError(open)/errno:EACCES" && sim.Err == ""
-			},
-		},
-		{
-			key:  "fs-chown-fenced",
-			cite: `design.md §In-memory deterministic filesystem: "ownership is not represented at all — Chown/Lchown and File.Chown stay fenced"`,
-			match: func(o op, host, sim outcome) bool {
-				return strings.HasPrefix(o.name, "chown(") &&
-					host.Err == "" && sim.Err == "PathError(chown)/dst-unsupported"
-			},
-		},
-		{
 			key:  "fs-removeall-op-name",
 			cite: `design.md §In-memory deterministic filesystem: "RemoveAll under a run is a single atomic subtree unlink on the tree ... so its failures carry *PathError Op \"removeall\" where the host surfaces the failing step's name (unlinkat, openat, …); the wrapped errno identity is preserved"`,
 			match: func(o op, host, sim outcome) bool {
@@ -850,7 +963,7 @@ func fsAllowlist() []allowEntry {
 					return false
 				}
 				switch hOp {
-				case "unlinkat", "openat", "open", "fdopendir", "remove":
+				case "unlinkat", "openat", "open", "fdopendir", "remove", "openfdat", "readdirnames":
 					return true
 				}
 				return false
@@ -911,13 +1024,118 @@ func fsCoverageOps() []op {
 	add(fsSeek(d1, 0, io.SeekStart))
 	add(fsClose(d1))
 
-	// Ownership/permission/chtimes recorded-gap arms.
+	// Ownership, S_ISUID/S_ISGID clearing, DAC, and chtimes arms.
 	add(fsChownNoop("f1"))
-	denied := track(fsOpen("denied", os.O_WRONLY|os.O_CREATE, 0o644, true))
+	add(fsChownSelf("f1", false))
+	add(fsChownSelf("f1", true))
+	add(fsFchownSelf(f1))
+	add(fsStatSys("d1"))
+	// Setuid + setgid clearing on regular files: both (-1,-1) and self-chown
+	// clear S_ISUID unconditionally and clear S_ISGID iff 0o010 (S_IXGRP) is set
+	// per Linux fs/open.c chown_common.
+	add(fsChmod("f1", os.ModeSetuid|os.ModeSetgid|0o755))
+	add(fsChownNoop("f1"))
+	add(fsStatModeFull("f1"))
+	add(fsChmod("f1", os.ModeSetuid|os.ModeSetgid|0o755))
+	add(fsChownSelf("f1", false))
+	add(fsStatModeFull("f1"))
+	add(fsChmod("f1", os.ModeSetuid|os.ModeSetgid|0o644))
+	add(fsChownSelf("f1", true))
+	add(fsStatModeFull("f1"))
+	add(fsChmod("f1", 0o644))
+	// Directories keep S_ISUID|S_ISGID across chown.
+	add(fsChmod("d1", os.ModeSetuid|os.ModeSetgid|0o755))
+	add(fsChownSelf("d1", false))
+	add(fsStatModeFull("d1"))
+	add(fsChmod("d1", 0o755))
+
+	denied := track(fsOpen("denied", os.O_RDWR|os.O_CREATE, 0o000, true)) // FMODE_CREATED on 0000
+	add(fsWrite(denied, []byte("ok")))                                    // open handle ignores later mode 0000
 	add(fsClose(denied))
-	add(fsChmod("denied", 0))
-	add(fsOpenProbe("open-eacces-probe", "denied", os.O_RDONLY))
+	if !hostIsRoot {
+		add(fsChownForeign("f1", false))
+		add(fsChownForeign("f1", true))
+		add(fsFchownForeign(f1))
+		add(fsOpenProbe("open-eacces-probe", "denied", os.O_RDONLY))
+		add(fsOpen("denied", os.O_RDWR|os.O_CREATE, 0o666, false))      // existing 0000 without O_EXCL -> EACCES
+		add(fsOpen("denied", os.O_RDWR|os.O_CREATE|os.O_EXCL, 0, false)) // O_EXCL precedes EACCES -> EEXIST
+		add(fsTruncateName("denied", 0))                                 // EACCES
+		add(fsChmod("denied", 0o400))
+		add(fsOpen("denied", os.O_RDONLY|os.O_TRUNC, 0, false)) // O_TRUNC needs MAY_WRITE -> EACCES
+		add(fsChmod("denied", 0o200))
+		add(fsOpen("denied", os.O_WRONLY|os.O_TRUNC, 0, false)) // O_WRONLY|O_TRUNC needs only MAY_WRITE
+
+		// Directory DAC matrix: 0400 (r--), 0100 (--x), 0500 (r-x), 0600 (rw-), 0300 (-wx).
+		add(fsMkdir("dac_dir", 0o700))
+		add(fsOpen("dac_dir/item", os.O_WRONLY|os.O_CREATE, 0o600, false))
+		add(fsMkdir("dac_dir/sub", 0o700))
+		add(fsOpen("dac_dir/sub/leaf", os.O_WRONLY|os.O_CREATE, 0o600, false))
+
+		// 0400: ReadDir works; traversal (".", "..", child) and Chdir fail EACCES.
+		add(fsChmod("dac_dir", 0o400))
+		add(fsReadDir("dac_dir"))
+		add(fsStat("dac_dir/item", false))
+		add(fsStat("dac_dir/.", false))
+		add(fsStat("dac_dir/..", false))
+		add(fsChdirProbe("dac_dir"))
+
+		// 0100: traversal and Chdir work; OpenDir/ReadDir fail EACCES; open fd fchdir re-checks live 0100.
+		add(fsChmod("dac_dir", 0o100))
+		add(fsStat("dac_dir/item", false))
+		add(fsReadDir("dac_dir"))
+		add(fsChdirProbe("dac_dir"))
+		add(fsChmod("dac_dir", 0o700))
+		dacFD := track(fsOpen("dac_dir", os.O_RDONLY, 0, true))
+		add(fsChmod("dac_dir", 0o400))
+		add(fsFchdirProbe(dacFD))
+		add(fsClose(dacFD))
+
+		// 0500: positive Mkdir/Link EEXIST beats EACCES; create/unlink/rename/link-new fail EACCES;
+		// same-file rename succeeds; cross-parent rename of 0500 dir fails EACCES.
+		add(fsChmod("dac_dir", 0o500))
+		add(fsMkdir("dac_dir/item", 0o700))
+		add(fsMkdir("dac_dir/newsub", 0o700))
+		add(fsOpen("dac_dir/newf", os.O_WRONLY|os.O_CREATE, 0o600, false))
+		add(fsRemove("dac_dir/item"))
+		add(fsRemove("dac_dir/sub")) // EACCES beats ENOTEMPTY
+		add(fsLink("f1", "dac_dir/item"))
+		add(fsLink("d1", "dac_dir/newlink")) // EACCES beats dir EPERM
+		add(fsRename("dac_dir/item", "dac_dir/item"))
+		add(fsRename("dac_dir/sub", "dac_dir/sub/leaf/into"))
+		add(fsRename("dac_dir/item", "moved_item"))
+		add(fsRemoveAll("dac_dir/item"))
+
+		// Cross-parent vs same-parent directory rename on a 0500 directory.
+		add(fsChmod("dac_dir", 0o700))
+		add(fsMkdir("dac_peer", 0o700))
+		add(fsChmod("dac_dir/sub", 0o500))
+		add(fsRename("dac_dir/sub", "dac_dir/sub2"))
+		add(fsRename("dac_dir/sub2", "dac_peer/sub3"))
+		add(fsChmod("dac_dir/sub2", 0o700))
+
+		// RemoveAll DAC cases: 0600 (rw-, no x), 0300 parent (-wx, no r), and 0000 empty dir.
+		add(fsChmod("dac_dir/sub2", 0o600))
+		add(fsRemoveAll("dac_dir/sub2"))
+		add(fsChmod("dac_dir/sub2", 0o700))
+		add(fsChmod("dac_dir", 0o300))
+		add(fsRemoveAll("dac_dir/sub2"))
+		add(fsChmod("dac_dir", 0o700))
+		add(fsMkdir("dac_dir/empty000", 0o000))
+		add(fsRemoveAll("dac_dir/empty000"))
+
+		// Trailing-slash RemoveAll on regular file across writable vs 0500 parent.
+		add(fsOpen("dac_dir/tsfile", os.O_WRONLY|os.O_CREATE, 0o600, false))
+		add(fsChmod("dac_dir", 0o500))
+		add(fsRemoveAll("dac_dir/tsfile/"))
+		add(fsChmod("dac_dir", 0o700))
+		add(fsRemoveAll("dac_dir/tsfile/"))
+		add(fsStat("dac_dir/tsfile", false))
+
+		add(fsRemoveAll("dac_dir"))
+		add(fsRemoveAll("dac_peer"))
+	}
 	add(fsChmod("denied", 0o644))
+	add(fsRemove("denied"))
 	add(fsChtimesOmitMissing("missing-for-chtimes"))
 	add(fsChtimes("f1"))
 	add(fsStatMtime("f1"))
@@ -1470,11 +1688,20 @@ func (g *fsGen) step() {
 				g.moveSubtree(src, dst)
 			}
 		}
-	case r < 78: // stat / readdir
+	case r < 78: // stat / stat-sys / readdir / chown
 		idx := g.pick()
-		if g.rng.IntN(3) == 0 && g.kind[idx] == 'd' {
-			g.add(fsReadDir(fsPathPool[idx]))
-		} else {
+		switch g.rng.IntN(5) {
+		case 0:
+			if g.kind[idx] == 'd' {
+				g.add(fsReadDir(fsPathPool[idx]))
+			} else {
+				g.add(fsStat(fsPathPool[idx], g.kind[idx] != 0 && g.permCreate[idx]))
+			}
+		case 1:
+			g.add(fsStatSys(fsPathPool[idx]))
+		case 2:
+			g.add(fsChownSelf(fsPathPool[idx], g.rng.IntN(2) == 0))
+		default:
 			g.add(fsStat(fsPathPool[idx], g.kind[idx] != 0 && g.permCreate[idx]))
 		}
 	case r < 84: // chmod

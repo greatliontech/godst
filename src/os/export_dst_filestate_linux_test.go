@@ -22,8 +22,11 @@ func (dstReapStubBackend) sync() error                                     { ret
 func (dstReapStubBackend) closeFile() error                                { return nil }
 func (dstReapStubBackend) chdirHandle() error                              { return nil }
 func (dstReapStubBackend) stat() (FileInfo, error)                         { return nil, nil }
-func (dstReapStubBackend) readdir(n int) ([]string, []FileInfo, error)     { return nil, nil, nil }
+func (dstReapStubBackend) readdir(int, readdirMode, bool) ([]string, []DirEntry, []FileInfo, error) {
+	return nil, nil, nil, nil
+}
 func (dstReapStubBackend) chmodHandle(mode FileMode) error                 { return nil }
+func (dstReapStubBackend) chownHandle(uid, gid int) error                  { return nil }
 func (dstReapStubBackend) setDeadline(rd, wd bool, t time.Time) error      { return nil }
 
 // DSTFileStateReapProbe registers a throwaway file in the out-of-line

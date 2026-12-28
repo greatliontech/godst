@@ -18,6 +18,8 @@ import (
 	"unsafe"
 )
 
+var dstErrNotADirectory = errors.New("not a directory")
+
 type dstRoot struct {
 	node   *dstFSNode
 	dentry *dstFSDentry
@@ -173,8 +175,11 @@ func dstOpenRoot(name string) (*Root, bool, error) {
 	if node == nil {
 		return wrap(syscall.ENOENT)
 	}
+	if errno := node.checkPermLocked(dstPermRead); errno != 0 {
+		return wrap(errno)
+	}
 	if !node.isDir {
-		return wrap(errors.New("not a directory"))
+		return wrap(dstErrNotADirectory)
 	}
 	return dstNewRoot(name, node, nodeDentry, dstFSDiskHere()), true, nil
 }
@@ -220,16 +225,6 @@ func dstCoarseRootNamespaceDep(root *Root, r *dstRoot, write bool) {
 		dstCoarseRecord(uintptr(unsafe.Pointer(r.disk)), write && r.disk.capped.Load())
 	}
 	dstCoarseRecord(uintptr(unsafe.Pointer(root.root)), false)
-}
-
-func dstRootUnsupported(root *Root, op, name string) error {
-	r, err := dstRootEnter(root)
-	if err != nil {
-		return &PathError{Op: op, Path: name, Err: err}
-	}
-	defer root.root.decref()
-	dstCoarseRootNamespaceDep(root, r, false)
-	return &PathError{Op: op, Path: name, Err: dstErrUnsupportedFS}
 }
 
 // dstRootWalkLocked walks name inside r component by component via the unified
@@ -285,8 +280,11 @@ func dstRootOpenRoot(root *Root, name string) (*Root, error) {
 	if node == nil {
 		return nil, &PathError{Op: "openat", Path: name, Err: syscall.ENOENT}
 	}
+	if errno := node.checkPermLocked(dstPermRead); errno != 0 {
+		return nil, &PathError{Op: "openat", Path: name, Err: errno}
+	}
 	if !node.isDir {
-		return nil, &PathError{Op: "open", Path: joinPath(root.Name(), name), Err: errors.New("not a directory")}
+		return nil, &PathError{Op: "open", Path: joinPath(root.Name(), name), Err: dstErrNotADirectory}
 	}
 	return dstNewRoot(joinPath(root.Name(), name), node, nodeDentry, r.disk), nil
 }
@@ -316,22 +314,14 @@ func dstRootOpenFile(root *Root, name string, flag int, perm FileMode) (*File, e
 	}
 	parentDentry, base, node, nodeDentry, trailingSlash := res.parentDentry, res.base, res.node, res.nodeDentry, res.trailingSlash
 	accWrite := flag&(O_WRONLY|O_RDWR) != 0
-	if node != nil && node.isDir {
-		// do_open's ordering — see dstOpenFile: O_CREAT|O_EXCL's EEXIST
-		// precedes EISDIR and the write/O_TRUNC checks on an existing dir.
-		if flag&(O_CREATE|O_EXCL) == O_CREATE|O_EXCL {
-			return wrap(syscall.EEXIST)
+	if node != nil {
+		if errno := dstCheckExistingOpenLocked(node, flag); errno != 0 {
+			return wrap(errno)
 		}
-		if accWrite || flag&(O_TRUNC|O_CREATE) != 0 {
-			return wrap(syscall.EISDIR)
+	} else {
+		if flag&O_CREATE == 0 {
+			return wrap(syscall.ENOENT)
 		}
-	}
-	switch {
-	case node == nil && flag&O_CREATE == 0:
-		return wrap(syscall.ENOENT)
-	case node != nil && flag&(O_CREATE|O_EXCL) == O_CREATE|O_EXCL:
-		return wrap(syscall.EEXIST)
-	case node == nil:
 		if trailingSlash {
 			// The ROOTED create through a trailing slash is ENOENT, not the
 			// plain path's EISDIR: openat2(2) (os.Root's resolver) rejects
@@ -345,6 +335,9 @@ func dstRootOpenFile(root *Root, name string, flag int, perm FileMode) (*File, e
 			// Root dentry) is ENOENT, as openat(2) answers on the host.
 			return wrap(syscall.ENOENT)
 		}
+		if errno := parentDentry.node.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
+			return wrap(errno)
+		}
 		if r.disk.diskFullForCreate() {
 			dstRecordCausalCaller(dstCausalFSENOSPC, dstFSOpCreate, 0, 0, 0, 0, name)
 			return wrap(syscall.ENOSPC)
@@ -352,7 +345,7 @@ func dstRootOpenFile(root *Root, name string, flag int, perm FileMode) (*File, e
 		node = dstFSNewNode(r.disk, 0, perm)
 		parent := parentDentry.node
 		parent.attachEntryLocked(base, node)
-		parent.modTime = time.Now()
+		parent.touchModTimeLocked()
 	}
 	if flag&O_TRUNC != 0 && !node.isDevice() {
 		// Same rule as the plain-path open: Linux truncates even for
@@ -456,6 +449,36 @@ func dstRootChmod(root *Root, name string, mode FileMode) error {
 	return nil
 }
 
+func dstRootChown(root *Root, op, name string, uid, gid int) error {
+	r, err := dstRootEnter(root)
+	if err != nil {
+		return &PathError{Op: op, Path: name, Err: err}
+	}
+	defer root.root.decref()
+	dstCoarseRootNamespaceDep(root, r, true)
+	dstRootDelay(r)
+	dstFS.mu.Lock()
+	defer dstFS.mu.Unlock()
+	res, errno := dstRootNameiLocked(r, name, dstLookupAssertFinalSlash|dstLookupAllowProc)
+	if errno != nil {
+		return &PathError{Op: op, Path: name, Err: errno}
+	}
+	if res.procAbs != "" {
+		if procErr := dstProcChownAbs(res.procAbs, uid, gid, op == "lchownat", true); procErr != nil {
+			return &PathError{Op: op, Path: name, Err: procErr}
+		}
+		return nil
+	}
+	node := res.node
+	if node == nil {
+		return &PathError{Op: op, Path: name, Err: syscall.ENOENT}
+	}
+	if err := node.chownLocked(uid, gid); err != nil {
+		return &PathError{Op: op, Path: name, Err: err}
+	}
+	return nil
+}
+
 func dstRootChtimes(root *Root, name string, atime, mtime time.Time) error {
 	r, err := dstRootEnter(root)
 	if err != nil {
@@ -515,13 +538,16 @@ func dstRootMkdir(root *Root, name string, perm FileMode) error {
 	if parentDentry.isDeadLocked(r.disk.rootDentry) {
 		return &PathError{Op: "mkdirat", Path: name, Err: syscall.ENOENT}
 	}
+	if errno := parentDentry.node.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
+		return &PathError{Op: "mkdirat", Path: name, Err: errno}
+	}
 	if r.disk.diskFullForCreate() {
 		dstRecordCausalCaller(dstCausalFSENOSPC, dstFSOpMkdir, 0, 0, 0, 0, name)
 		return &PathError{Op: "mkdirat", Path: name, Err: syscall.ENOSPC}
 	}
 	parent := parentDentry.node
 	parent.attachEntryLocked(base, dstFSNewNode(r.disk, ModeDir, perm))
-	parent.modTime = time.Now()
+	parent.touchModTimeLocked()
 	return nil
 }
 
@@ -554,17 +580,20 @@ func dstRootRemove(root *Root, name string) error {
 		return &PathError{Op: "removeat", Path: name, Err: errno}
 	}
 	parent, base, node := res.parentNode, res.base, res.node
-	if base == "." {
+	if res.finalDot {
 		return &PathError{Op: "removeat", Path: name, Err: syscall.EINVAL}
 	}
 	if node == nil {
 		return &PathError{Op: "removeat", Path: name, Err: syscall.ENOENT}
 	}
+	if errno := parent.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
+		return &PathError{Op: "removeat", Path: name, Err: errno}
+	}
 	if node.isDir && len(node.entries) > 0 {
 		return &PathError{Op: "removeat", Path: name, Err: syscall.ENOTEMPTY}
 	}
 	dstFSUnlinkEntryLocked(parent, base, node)
-	parent.modTime = time.Now()
+	parent.touchModTimeLocked()
 	return nil
 }
 
@@ -598,19 +627,13 @@ func dstRootRemoveAll(root *Root, name string) error {
 	if parent == nil {
 		// A path such as "d/.." passes endsWithDot and resolves to the root
 		// itself (base == "."): host doInRoot calls removeAllFrom(rootfd, "."),
-		// which unlinks every entry inside the root and then fails
-		// unlinkat(rootfd, ".", AT_REMOVEDIR) with EINVAL.
-		if len(node.entries) > 0 {
-			dstFSClearDirEntriesLocked(node)
-			node.modTime = time.Now()
-		}
-		return &PathError{Op: "RemoveAll", Path: name, Err: syscall.EINVAL}
+		// which recursively removes entries inside the root (subject to DAC)
+		// and then fails unlinkat(rootfd, ".", AT_REMOVEDIR) with EINVAL.
+		return &PathError{Op: "RemoveAll", Path: name, Err: dstRemoveAllDotDirLocked(node, syscall.EINVAL)}
 	}
-	if node.isDir {
-		dstFSClearDirEntriesLocked(node)
+	if err := dstRemoveAllFromLocked(parent, base); err != nil {
+		return &PathError{Op: "RemoveAll", Path: name, Err: err}
 	}
-	dstFSUnlinkEntryLocked(parent, base, node)
-	parent.modTime = time.Now()
 	return nil
 }
 
@@ -683,14 +706,14 @@ func dstRootRename(root *Root, oldname, newname string) error {
 		if oldNode == nil {
 			return &LinkError{Op: "renameat", Old: oldname, New: newname, Err: syscall.ENOENT}
 		}
-		if newNode != oldNode || dstRootRenameFinal(oldname, oldBase) == dstRootRenameFinal(newname, newBase) {
+		if newNode != oldNode || dstRootRenameFinal(oldRes) == dstRootRenameFinal(newRes) {
 			return &LinkError{Op: "renameat", Old: oldname, New: newname, Err: syscall.EEXIST}
 		}
 		// Same node, differing finals: fall through to renameat's ladder —
 		// the terminal-dot arm below answers EBUSY (one side must carry
 		// the dot for the finals to differ).
 	}
-	if oldBase == "." || dstRootFinalIsDot(oldname) || newBase == "." || dstRootFinalIsDot(newname) {
+	if oldRes.finalDot || newRes.finalDot {
 		// renameat(2)'s terminal-"." refusal. A new-side "." always names
 		// an existing directory, so the preamble above answers it first;
 		// the arm is kept for both sides as renameat itself has it.
@@ -702,6 +725,9 @@ func dstRootRename(root *Root, oldname, newname string) error {
 	if newNode == oldNode {
 		return nil
 	}
+	if newParentDentry.isDeadLocked(r.disk.rootDentry) {
+		return &LinkError{Op: "renameat", Old: oldname, New: newname, Err: syscall.ENOENT}
+	}
 	// newParentDentry is never nil here: only a root-resolving newname yields a
 	// nil parent, and the root is a directory the preamble above always
 	// answers (EEXIST, ENOENT, or the same-node escape into the dot arm).
@@ -710,17 +736,25 @@ func dstRootRename(root *Root, oldname, newname string) error {
 	if oldNode.isDir && dstNodeContains(oldNode, newParent) {
 		return &LinkError{Op: "renameat", Old: oldname, New: newname, Err: syscall.EINVAL}
 	}
+	if errno := oldParent.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
+		return &LinkError{Op: "renameat", Old: oldname, New: newname, Err: errno}
+	}
+	if errno := newParent.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
+		return &LinkError{Op: "renameat", Old: oldname, New: newname, Err: errno}
+	}
 	if newNode != nil && oldNode.isDir {
 		// newNode is a file here (directory targets were EEXIST above).
 		return &LinkError{Op: "renameat", Old: oldname, New: newname, Err: syscall.ENOTDIR}
 	}
-	if newNode == nil && newParentDentry.isDeadLocked(r.disk.rootDentry) {
-		return &LinkError{Op: "renameat", Old: oldname, New: newname, Err: syscall.ENOENT}
+	if oldNode.isDir && oldParent != newParent {
+		if errno := oldNode.checkPermLocked(dstPermWrite); errno != 0 {
+			return &LinkError{Op: "renameat", Old: oldname, New: newname, Err: errno}
+		}
 	}
 	dstFSMoveEntryLocked(oldParentDentry, oldBase, oldNode, newParentDentry, newBase, newNode)
 	now := time.Now()
-	oldParent.modTime = now
-	newParent.modTime = now
+	oldParent.touchModTimeAtLocked(now)
+	newParent.touchModTimeAtLocked(now)
 	return nil
 }
 
@@ -728,27 +762,11 @@ func dstRootRename(root *Root, oldname, newname string) error {
 // preamble compares it: the resolver's base (which carries the host's ".."
 // restart-rewrite collapse) except that a literal terminal "." — which the
 // resolver collapses onto the named directory — stays ".".
-func dstRootRenameFinal(name, base string) string {
-	if dstRootFinalIsDot(name) {
+func dstRootRenameFinal(res dstNameiRes) string {
+	if res.finalDot {
 		return "."
 	}
-	return base
-}
-
-// dstRootFinalIsDot reports whether the path's final component is a literal
-// "." — renameat(2) refuses those EBUSY, and the resolver collapses them
-// onto the named directory, so it alone cannot distinguish "de/." from "de".
-// (A terminal ".." is NOT a dot final: the host's restart rewrite collapses
-// it onto the parent name, exactly as the resolver does, and the rename
-// legally targets that parent.) splitPathInRoot drops "." components except
-// at the end, so checking the last part is exact.
-func dstRootFinalIsDot(name string) bool {
-	var partsBuf [16]string
-	parts, _, err := dstSplitPathInRootInto(name, partsBuf[:0])
-	if err != nil || len(parts) == 0 {
-		return false
-	}
-	return parts[len(parts)-1] == "."
+	return res.base
 }
 
 // dstRootLink mirrors the HOST os.Root.Link surface (Go's openat walk
@@ -799,12 +817,15 @@ func dstRootLink(root *Root, oldname, newname string) error {
 	if newParentDentry.isDeadLocked(r.disk.rootDentry) {
 		return wrap(syscall.ENOENT)
 	}
+	if errno := newParentDentry.node.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
+		return wrap(errno)
+	}
 	if oldNode.isDir {
 		return wrap(syscall.EPERM)
 	}
 	newParent := newParentDentry.node
 	newParent.attachEntryLocked(newBase, oldNode)
-	oldNode.nlink++
-	newParent.modTime = time.Now()
+	oldNode.addLinkLocked()
+	newParent.touchModTimeLocked()
 	return nil
 }

@@ -11,7 +11,6 @@ import (
 	"internal/goarch"
 	"internal/poll"
 	"io"
-	"io/fs"
 	"runtime"
 	"sync"
 	"syscall"
@@ -49,27 +48,20 @@ func (d *dirInfo) close() {
 func (f *File) readdir(n int, mode readdirMode) (names []string, dirents []DirEntry, infos []FileInfo, err error) {
 	if dstSimEnabled {
 		if dstf := dstBackendOf(f.file); dstf != nil {
-			dnames, dinfos, derr := dstf.readdir(n)
+			dnames, ddirents, dinfos, derr := dstf.readdir(n, mode, f.inRoot)
 			if derr != nil {
 				if derr == io.EOF {
 					return nil, nil, nil, io.EOF
+				}
+				if pe, ok := derr.(*PathError); ok {
+					return dnames, ddirents, dinfos, pe
 				}
 				if derr == poll.ErrFileClosing {
 					derr = ErrClosed
 				}
 				return nil, nil, nil, &PathError{Op: "readdirent", Path: f.name, Err: derr}
 			}
-			switch mode {
-			case readdirName:
-				return dnames, nil, nil, nil
-			case readdirDirEntry:
-				for _, fi := range dinfos {
-					dirents = append(dirents, fs.FileInfoToDirEntry(fi))
-				}
-				return nil, dirents, nil, nil
-			default:
-				return nil, nil, dinfos, nil
-			}
+			return dnames, ddirents, dinfos, nil
 		}
 	}
 	// If this file has no dirInfo, create one.

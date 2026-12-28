@@ -175,8 +175,6 @@ func TestDSTFSFences(t *testing.T) {
 			name string
 			call func() error
 		}{
-			{"chown", func() error { return os.Chown("/x", 0, 0) }},
-			{"lchown", func() error { return os.Lchown("/x", 0, 0) }},
 			{"readlink", func() error { _, err := os.Readlink("/x"); return err }},
 		}
 		for _, op := range pathOps {
@@ -318,8 +316,11 @@ func TestDSTFSCopyAndIdentity(t *testing.T) {
 		if fi2, _ := mf.Stat(); fi2.Mode() != 0o600 {
 			t.Fatalf("File.Chmod mode = %v, want 0600", fi2.Mode())
 		}
-		if err := mf.Chown(0, 0); !isDSTUnsupportedFS(err) {
-			t.Fatalf("File.Chown = %v, want unsupported", err)
+		if err := mf.Chown(-1, -1); err != nil {
+			t.Fatalf("File.Chown(-1, -1) = %v", err)
+		}
+		if err := mf.Chown(0, 0); !errors.Is(err, syscall.EPERM) {
+			t.Fatalf("File.Chown(0, 0) = %v, want EPERM", err)
 		}
 		if err := mf.Chdir(); !errors.Is(err, syscall.ENOTDIR) {
 			t.Fatalf("File.Chdir on file = %v, want ENOTDIR", err)
@@ -943,11 +944,17 @@ func TestDSTFSOpenRoot(t *testing.T) {
 		mustErrIs("Root.OpenFile create trailing slash", err, syscall.ENOENT)
 		_, err = r.OpenFile("sub/dir", os.O_RDONLY|os.O_TRUNC, 0)
 		mustErrIs("Root.OpenFile truncate dir", err, syscall.EISDIR)
-		if err := r.Chown("sub/dir/file", 1, 1); !isDSTUnsupportedFS(err) {
-			t.Fatalf("Root.Chown = %v, want unsupported-under-simulation", err)
+		if err := r.Chown("sub/dir/file", -1, -1); err != nil {
+			t.Fatalf("Root.Chown(-1, -1) = %v", err)
 		}
-		if err := r.Lchown("sub/dir/file", 1, 1); !isDSTUnsupportedFS(err) {
-			t.Fatalf("Root.Lchown = %v, want unsupported-under-simulation", err)
+		if err := r.Chown("sub/dir/file", 1, 1); !errors.Is(err, syscall.EPERM) {
+			t.Fatalf("Root.Chown(1, 1) = %v, want EPERM", err)
+		}
+		if err := r.Lchown("sub/dir/file", -1, -1); err != nil {
+			t.Fatalf("Root.Lchown(-1, -1) = %v", err)
+		}
+		if err := r.Lchown("sub/dir/file", 1, 1); !errors.Is(err, syscall.EPERM) {
+			t.Fatalf("Root.Lchown(1, 1) = %v, want EPERM", err)
 		}
 		if _, err := r.Readlink("sub/dir/file"); !isDSTUnsupportedFS(err) {
 			t.Fatalf("Root.Readlink = %v, want unsupported-under-simulation", err)
@@ -1651,8 +1658,12 @@ func TestDSTFSMetadata(t *testing.T) {
 		if mt1 == smt1 || smt1 != smt0 {
 			t.Fatalf("Chtimes advanced the durable stamp: mt=%d smt=%d smt0=%d", mt1, smt1, smt0)
 		}
-		// Named Truncate after sync: content image untouched (the handle
-		// path is pinned in the durability test; this pins the wrapper).
+		// Named Truncate after sync: refused EACCES while 0400, succeeds once
+		// owner write is restored without advancing the durable content image.
+		if err := os.Truncate("/m", 2); !errors.Is(err, syscall.EACCES) {
+			t.Fatalf("Truncate on 0400 /m = %v, want EACCES", err)
+		}
+		must("Chmod writable after sync", os.Chmod("/m", 0o640))
 		_, synced0, _, _, _, _, _ := os.DSTFSNodeState("/m")
 		must("named Truncate after sync", os.Truncate("/m", 2))
 		cur1, synced1, _, _, _, _, _ := os.DSTFSNodeState("/m")
