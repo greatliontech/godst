@@ -6,7 +6,10 @@
 
 package os
 
-import "unsafe"
+import (
+	"syscall"
+	"unsafe"
+)
 
 // DSTFSNodeState is the white-box inspector for the durability-monotonicity
 // invariant: it reports a simulated node's current vs durable state so tests
@@ -127,9 +130,16 @@ func DSTSetRootCloseObserver(fn func(name string)) {
 	dstRootCloseHook = func(r *root) { fn(r.name) }
 }
 
-// DSTProcChownOutsideBubblePrecondition exercises dstProcChownAbs's
-// stage-independent live-PID totality guard outside an active simulation run.
+// DSTProcChownOutsideBubblePrecondition exercises dstProcChownAbs's and
+// dstProcReadlinkAbs's stage-independent live-PID totality guards outside an
+// active simulation run.
 func DSTProcChownOutsideBubblePrecondition() error {
+	if _, err := dstProcReadlinkAbs("/proc/mounts"); err != syscall.ENOENT {
+		return ErrInvalid
+	}
+	if err := dstProcChownAbs("/proc/mounts", -1, -1, true, false); err != syscall.ENOENT {
+		return ErrInvalid
+	}
 	return dstProcChownAbs("/proc/self/ns/pid", -1, -1, true, false)
 }
 
@@ -144,9 +154,154 @@ var DSTErrUnsupportedFS = dstErrUnsupportedFS
 // dstProcStatDataAbs outside a bubble directly to exercise their
 // stage-independent totality guards.
 func DSTNameiEmptyUnconfinedPrecondition() (nameiErr error, procErrno uint) {
-	d := &dstFSDisk{root: &dstFSNode{isDir: true}}
-	d.rootDentry = &dstFSDentry{node: d.root, name: "/"}
-	_, nameiErr = dstNameiLocked("", dstNameiReq{disk: d, startDentry: d.rootDentry})
+	d := newDstFSDisk(0)
+	_, nameiErr = dstNameiLocked("", dstNameiReq{disk: d, start: dstPath{mnt: d.rootMnt, dentry: d.rootDentry}})
 	_, _, errno := dstProcStatDataAbs(dstProcBootIDPath)
 	return nameiErr, uint(errno)
+}
+
+// DSTNodeDentryCount returns len(node.dentries) for the VFS node at name, or
+// -1 if absent.
+func DSTNodeDentryCount(name string) int {
+	dstFS.mu.Lock()
+	defer dstFS.mu.Unlock()
+	dstFSRoll()
+	res, errno := dstFSNameiHereLocked(name, false)
+	if errno != nil || res.node == nil {
+		return -1
+	}
+	return len(res.node.dentries)
+}
+
+// DSTCurrentProcHasResources reports whether the calling simulated process slot
+// currently holds exit-teardown kernel resources (dstHasProcResources).
+func DSTCurrentProcHasResources() bool {
+	_, proc := dstFSCurrentNode()
+	return dstHasProcResources(proc)
+}
+
+// DSTTestMountBackendHooks configures a synthetic dstMountBackend superblock
+// attached at target inside the calling process's simulated host mount tree so
+// white-box tests can exercise the backend seam (superOptions, statfs,
+// busyRefs, disconnected ENOTCONN vs LOOKUP_MOUNTPOINT SYS_UMOUNT2, onUnmount,
+// and onFinalDrain) before /dev/fuse lands.
+type DSTTestMountBackendHooks struct {
+	FSType              string
+	Source              string
+	Magic               int64
+	DisconnectOnUnmount bool
+	SuperOptions        func() string
+	Statfs              func() (bsize, blocks, bfree, bavail, files, ffree uint64, errno syscall.Errno)
+	BusyRefs            func() int
+	Disconnected        func() bool
+	OnUnmount           func(lazy bool)
+	OnFinalDrain        func()
+}
+
+type dstTestMountBackendAdapter struct {
+	h            DSTTestMountBackendHooks
+	disconnected bool
+}
+
+func (a *dstTestMountBackendAdapter) superOptionsLocked() string {
+	if a.h.SuperOptions != nil {
+		return a.h.SuperOptions()
+	}
+	return ""
+}
+
+func (a *dstTestMountBackendAdapter) statfsLocked() (bsize, blocks, bfree, bavail, files, ffree uint64, errno syscall.Errno) {
+	if a.h.Statfs != nil {
+		return a.h.Statfs()
+	}
+	return dstPageSize, 1024, 512, 512, 256, 128, 0
+}
+
+func (a *dstTestMountBackendAdapter) busyRefsLocked() int {
+	if a.h.BusyRefs != nil {
+		return a.h.BusyRefs()
+	}
+	return 0
+}
+
+func (a *dstTestMountBackendAdapter) disconnectedLocked() bool {
+	if a.disconnected {
+		return true
+	}
+	if a.h.Disconnected != nil {
+		return a.h.Disconnected()
+	}
+	return false
+}
+
+func (a *dstTestMountBackendAdapter) onUnmountLocked(lazy bool) {
+	if a.h.DisconnectOnUnmount {
+		a.disconnected = true
+	}
+	if a.h.OnUnmount != nil {
+		a.h.OnUnmount(lazy)
+	}
+}
+
+func (a *dstTestMountBackendAdapter) onFinalDrainLocked() {
+	if a.h.OnFinalDrain != nil {
+		a.h.OnFinalDrain()
+	}
+}
+
+// DSTAttachTestBackendMount attaches a fresh superblock backed by hooks at an
+// existing directory target in the current bubble host's mount namespace.
+func DSTAttachTestBackendMount(target string, hooks DSTTestMountBackendHooks) error {
+	if !dstFSActive() {
+		return ErrInvalid
+	}
+	dstFS.mu.Lock()
+	defer dstFS.mu.Unlock()
+	dstFSRoll()
+	disk := dstFSDiskHere()
+	res, errno := dstFSNameiHereFlagsLocked(target, dstLookupAssertFinalSlash)
+	if errno != nil {
+		return errno
+	}
+	if res.node == nil {
+		return syscall.ENOENT
+	}
+	dstDentry := res.nodeDentry
+	if dstDentry == nil && res.parentDentry != nil {
+		dstDentry = res.parentDentry.childLocked(res.base, res.node)
+	}
+	targetPath := dstFollowMountLocked(dstPath{mnt: res.mnt, dentry: dstDentry})
+	if targetPath.mnt == nil || targetPath.mnt.detached || targetPath.dentry == nil || targetPath.dentry.isDeadLocked() {
+		return syscall.ENOENT
+	}
+	if !targetPath.dentry.node.isDir {
+		return syscall.ENOTDIR
+	}
+	fstype := hooks.FSType
+	if fstype == "" {
+		fstype = "fuse.test"
+	}
+	src := hooks.Source
+	if src == "" {
+		src = "testbackend"
+	}
+	magic := hooks.Magic
+	if magic == 0 {
+		magic = 0x65735546 // FUSE_SUPER_MAGIC
+	}
+	sb := &dstSuperblock{
+		disk:     disk,
+		fstype:   dstCloneKernelString(fstype),
+		devMajor: 0,
+		devMinor: disk.allocSubDevMinorLocked(),
+		magic:    magic,
+		backend:  &dstTestMountBackendAdapter{h: hooks},
+	}
+	rootNode := dstFSNewNodeWithSB(disk, sb, ModeDir, 0o755)
+	rootNode.durableRefs = 1
+	rootNode.dirLinks = 1
+	sb.root = rootNode
+	sb.rootDentry = &dstFSDentry{node: rootNode, name: "/"}
+	dstNewVFSMountLocked(disk, sb, sb.rootDentry, targetPath.mnt, targetPath.dentry, "", dstCloneKernelString(src), dstMntNosuid|dstMntNodev|dstMntRelatime)
+	return nil
 }

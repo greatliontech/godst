@@ -7,11 +7,13 @@
 package os
 
 import (
+	"cmp"
 	"errors"
 	"internal/poll"
 	isync "internal/sync"
 	"io"
 	"runtime"
+	"slices"
 	"syscall"
 	"unsafe" // go:linkname + coarse sync
 )
@@ -67,6 +69,12 @@ func dstSetFallocateHook(func(fd int, mode int, off, length int64) (err syscall.
 //go:linkname dstSetFutexHook syscall.dstSetFutexHook
 func dstSetFutexHook(func(addr *uint32, op int, val uint32, timeoutNs int64, hasTimeout bool) (ret int, err syscall.Errno, handled bool))
 
+//go:linkname dstSetMountHook syscall.dstSetMountHook
+func dstSetMountHook(func(source string, hasSrc bool, target string, fstype string, hasFS bool, flags uintptr, data string) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetUmount2Hook syscall.dstSetUmount2Hook
+func dstSetUmount2Hook(func(target string, flags int) (err syscall.Errno, handled bool))
+
 func init() {
 	dstSetReadHook(dstFDRead)
 	dstSetWriteHook(dstFDWrite)
@@ -84,6 +92,8 @@ func init() {
 	dstSetRenameat2Hook(dstRenameat2)
 	dstSetFallocateHook(dstFDFallocate)
 	dstSetFutexHook(dstFutexOp)
+	dstSetMountHook(dstSysMount)
+	dstSetUmount2Hook(dstSysUmount2)
 }
 
 type dstFDEntry struct {
@@ -207,6 +217,7 @@ func dstReleaseFDState(state *dstFileState) {
 		delete(state.fds, key)
 	}
 	dstFDRegistry.mu.Unlock()
+	slices.SortFunc(releases, func(a, b release) int { return cmp.Compare(a.fd, b.fd) })
 	for _, rel := range releases {
 		dstCoarseRecord(dstCoarseFDID(rel.fd), true)
 		dstFlockReleaseFD(rel.entry, rel.fd)
@@ -228,6 +239,7 @@ func dstReleaseBackendFDs(backend dstFileBackend) {
 		}
 	}
 	dstFDRegistry.mu.Unlock()
+	slices.SortFunc(releases, func(a, b release) int { return cmp.Compare(a.fd, b.fd) })
 	for _, rel := range releases {
 		dstCoarseRecord(dstCoarseFDID(rel.fd), true)
 		dstFlockReleaseFD(rel.entry, rel.fd)
@@ -297,16 +309,29 @@ func dstReleaseFDs(match func(dstFDEntry) bool) {
 		}
 	}
 	dstFDRegistry.mu.Unlock()
+	slices.SortFunc(releases, func(a, b release) int { return cmp.Compare(a.fd, b.fd) })
 	for _, rel := range releases {
 		dstCoarseRecord(dstCoarseFDID(rel.fd), true)
 		dstFlockReleaseFD(rel.entry, rel.fd)
 	}
 }
 
-func dstDropClosedNode(backend dstFileBackend) {
-	if file, ok := backend.(*dstFile); ok {
-		dstOFDReleaseClosedFile(file)
-		file.dropClosedNode()
+func dstDropClosedNode(backend dstFileBackend) bool {
+	switch b := backend.(type) {
+	case *dstFile:
+		return b.releaseResources(false)
+	case *dstProcFile:
+		b.dropClosedMount()
+	}
+	return true
+}
+
+func dstDropClosedNodeForce(backend dstFileBackend) {
+	switch b := backend.(type) {
+	case *dstFile:
+		b.releaseResources(true)
+	case *dstProcFile:
+		b.dropClosedMount()
 	}
 }
 
@@ -512,13 +537,7 @@ func dstFDClose(fd int) (syscall.Errno, bool) {
 	if !handled || errno != 0 {
 		return errno, handled
 	}
-	errno = dstFDErr(entry.backend.closeFile())
-	if errno != 0 {
-		return errno, true
-	}
-	dstReleaseBackendFDs(entry.backend)
-	dstDropClosedNode(entry.backend)
-	return 0, true
+	return dstFDErr(dstCloseBackend(nil, entry.backend)), true
 }
 
 // dstFDFallocate backs the SYS_FALLOCATE dispatch (unix.Fallocate and

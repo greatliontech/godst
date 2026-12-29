@@ -183,7 +183,7 @@ func dstFSNodeAt(d *dstFSDisk, name string) *dstFSNode {
 	res, err := dstNameiLocked("/"+name, dstNameiReq{
 		disk:        d,
 		maxSymlinks: dstMaxSymlinks,
-		flags:       dstLookupAssertFinalSlash | dstLookupBypassDAC | dstLookupNoDentry | dstLookupNoProc,
+		flags:       dstLookupAssertFinalSlash | dstLookupBypassDAC | dstLookupNoDentry | dstLookupNoProc | dstLookupNoMounts,
 	})
 	if err != nil {
 		return nil

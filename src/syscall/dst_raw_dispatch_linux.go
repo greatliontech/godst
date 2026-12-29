@@ -62,6 +62,35 @@ import (
 //go:nosplit
 //go:nocheckptr
 func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno, handled bool) {
+	if trap == SYS_MOUNT {
+		var srcp, tgtp, fsp, datap *byte
+		if a1 != 0 {
+			srcp = (*byte)(unsafe.Pointer(a1))
+		}
+		if a2 != 0 {
+			tgtp = (*byte)(unsafe.Pointer(a2))
+		}
+		if a3 != 0 {
+			fsp = (*byte)(unsafe.Pointer(a3))
+		}
+		if a5 != 0 {
+			datap = (*byte)(unsafe.Pointer(a5))
+		}
+		return dstRawMount(srcp, tgtp, fsp, a4, datap)
+	}
+	if trap == SYS_UMOUNT2 || trap == dstSysUmount {
+		flags := 0
+		if trap == SYS_UMOUNT2 {
+			flags = int(int32(a2))
+			if flags&^0xf != 0 {
+				return 0, EINVAL, true
+			}
+		}
+		if a1 == 0 {
+			return 0, EFAULT, true
+		}
+		return dstRawUmount2(trap, (*byte)(unsafe.Pointer(a1)), flags)
+	}
 	if trap == dstSysRenameat2 {
 		// renameat2(olddirfd, oldpath, newdirfd, newpath, flags): only the
 		// AT_FDCWD-relative form is the simulation's — a dirfd-relative form
@@ -526,6 +555,89 @@ func dstRawFutex(addr *uint32, op int, val uint32, ts *Timespec) (r1 uintptr, er
 		return uintptr(n), e, true
 	}
 	dstSyscallRefuse(SYS_FUTEX)
+	return 0, 0, true
+}
+
+// dstSysUmount is the legacy 1-argument umount(2) syscall number on Linux
+// architectures that define it alongside umount2(2), and ^uintptr(0) on newer
+// architectures (amd64, arm64, riscv64) that omit it.
+var dstSysUmount = func() uintptr {
+	switch goarch.GOARCH {
+	case "amd64", "arm64", "riscv64":
+		return ^uintptr(0)
+	case "386", "arm", "ppc64", "ppc64le", "s390x":
+		return 22
+	}
+	panic("dst: umount number unknown for " + goarch.GOARCH)
+}()
+
+// dstMountOptionsString reads a mount(2) data buffer bounded the way Linux
+// copy_mount_options + generic_parse_monolithic bounds monolithic option pages:
+// scanning up to PAGE_SIZE-1 (4095) bytes and stopping at the first NUL byte or
+// clamping at 4095 (matching ((char *)data)[PAGE_SIZE - 1] = 0).
+func dstMountOptionsString(p *byte) string {
+	const optMax = 4095
+	n := 0
+	for ; n < optMax; n++ {
+		if *(*byte)(unsafe.Add(unsafe.Pointer(p), n)) == 0 {
+			break
+		}
+	}
+	return string(unsafe.Slice(p, n))
+}
+
+//go:noinline
+func dstRawMount(src, tgt, fstype *byte, flags uintptr, data *byte) (r1 uintptr, err Errno, handled bool) {
+	// Linux SYSCALL_DEFINE5(mount) copies fstype and dev_name via
+	// strndup_user(..., PATH_MAX) (returning EINVAL when >= PATH_MAX without
+	// NUL) and options via copy_mount_options (PAGE_SIZE copy clamped at
+	// PAGE_SIZE-1 by generic_parse_monolithic, ignored by MS_BIND) before
+	// do_mount resolves dir_name (EFAULT on NULL, ENAMETOOLONG when >= PATH_MAX
+	// without NUL).
+	var fsStr string
+	if fstype != nil {
+		var ok bool
+		fsStr, ok = dstCString(fstype)
+		if !ok {
+			return 0, EINVAL, true
+		}
+	}
+	var srcStr string
+	if src != nil {
+		var ok bool
+		srcStr, ok = dstCString(src)
+		if !ok {
+			return 0, EINVAL, true
+		}
+	}
+	if tgt == nil {
+		return 0, EFAULT, true
+	}
+	target, ok := dstCString(tgt)
+	if !ok {
+		return 0, ENAMETOOLONG, true
+	}
+	var dataStr string
+	if data != nil {
+		dataStr = dstMountOptionsString(data)
+	}
+	if e, ok := dstTryMount(srcStr, src != nil, target, fsStr, fstype != nil, flags, dataStr); ok {
+		return 0, e, true
+	}
+	dstSyscallRefuse(SYS_MOUNT)
+	return 0, 0, true
+}
+
+//go:noinline
+func dstRawUmount2(trap uintptr, tgt *byte, flags int) (r1 uintptr, err Errno, handled bool) {
+	target, ok := dstCString(tgt)
+	if !ok {
+		return 0, ENAMETOOLONG, true
+	}
+	if e, ok := dstTryUmount2(target, flags); ok {
+		return 0, e, true
+	}
+	dstSyscallRefuse(trap)
 	return 0, 0, true
 }
 

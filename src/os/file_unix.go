@@ -338,15 +338,7 @@ func (file *file) close() error {
 		return syscall.EINVAL
 	}
 	if dstSimEnabled {
-		if dstf := dstBackendOf(file); dstf != nil {
-			var err error
-			if e := dstf.closeFile(); e != nil {
-				err = &PathError{Op: "close", Path: file.name, Err: ErrClosed}
-			} else {
-				dstUnregisterOpenFile(file)
-				dstReleaseFD(file)
-				dstDropClosedNode(dstf)
-			}
+		if handled, err := dstCloseFile(file); handled {
 			return err
 		}
 	}

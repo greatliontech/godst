@@ -71,7 +71,7 @@ func (h dstHostFS) resolveLocked(op, name string, noFollow bool) (*dstFSNode, st
 		d = newDstFSDisk(h.host)
 		dstFS.nextIno = savedIno
 	}
-	flags := dstLookupAssertFinalSlash | dstLookupBypassDAC | dstLookupNoDentry | dstLookupNoProc
+	flags := dstLookupAssertFinalSlash | dstLookupBypassDAC | dstLookupNoDentry | dstLookupNoProc | dstLookupNoMounts
 	if noFollow {
 		flags |= dstLookupNoFollow
 	}

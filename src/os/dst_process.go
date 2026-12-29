@@ -36,7 +36,8 @@ func dstHasProcResources(proc uint32) bool {
 	return dstHasOpenProcFiles(proc) ||
 		dstHasOpenProcRoots(proc) ||
 		dstFDHasFlockForProc(proc) ||
-		dstMMapHasPendingFlockForProc(proc) ||
+		dstMMapHasMountOrFlockForProc(proc) ||
+		dstFSCwdHasMountRefForProc(proc) ||
 		dstFutexHasWaitersForProc(proc)
 }
 
@@ -44,6 +45,8 @@ func dstApplyProcessTeardown(proc uint32) {
 	if !dstFSActive() {
 		return
 	}
+	dstKernelSectionEnter()
+	defer dstKernelSectionExit()
 	dstCloseProcFiles(proc)
 	dstReleaseProcFDs(proc)
 	dstMMapReleaseProc(proc)
@@ -54,8 +57,13 @@ func dstApplyProcessTeardown(proc uint32) {
 func dstApplyProcessStateTeardown(proc uint32) {
 	dstFS.mu.Lock()
 	dstFSRoll()
-	for key := range dstFS.cwds {
+	for key, cwd := range dstFS.cwds {
 		if key[1] == proc {
+			cwd.mnt.dropCwdRefLocked()
+			if cwd.dentry != nil && cwd.dentry.node != nil && cwd.dentry.node.openFiles > 0 {
+				cwd.dentry.node.openFiles--
+				dstNodeNotifyPinDropLocked(cwd.dentry.node)
+			}
 			delete(dstFS.cwds, key)
 		}
 	}

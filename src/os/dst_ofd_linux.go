@@ -165,8 +165,10 @@ func dstFDOFDFlock(fd int, cmd int, lk *syscall.Flock_t) (syscall.Errno, bool) {
 		return syscall.EAGAIN, true
 	}
 
+	file.refs++
 	wait := node.ofd.waiter()
 	file.leave()
+	defer file.unpinOpen()
 	for {
 		<-wait
 		if dstFSActive() {
@@ -178,20 +180,22 @@ func dstFDOFDFlock(fd int, cmd int, lk *syscall.Flock_t) (syscall.Errno, bool) {
 				return dstFDErr(err), true
 			}
 			// Closed while blocked: Linux keeps the F_OFD_SETLKW wait alive on
-			// the pinned struct file and grants when conflicts clear; the grant
-			// persists only if live MAP_SHARED mappings still reference the
-			// description, and releases immediately at syscall return otherwise.
+			// the pinned struct file and grants when conflicts clear;
+			// defer file.unpinOpen() releases the grant via finishReleaseLocked
+			// once the last fdget and MAP_SHARED reference drops.
 			dstFS.mu.Lock()
+			if file.mntReleased {
+				dstFS.mu.Unlock()
+				return syscall.EBADF, true
+			}
+			if errno := file.mnt.checkConnectedLocked(false); errno != 0 {
+				dstFS.mu.Unlock()
+				return errno, true
+			}
 			if _, conflict := node.ofd.firstConflict(file, start, end, exclusive); !conflict {
+				node.ofd.apply(node, file, openSeq, start, end, req.Type)
 				dstMMapRegistry.mu.Lock()
-				dstMMapRollLocked()
-				if dstMMapLiveThroughLocked(file) > 0 {
-					node.ofd.apply(node, file, openSeq, start, end, req.Type)
-					dstStorePendingLocksLocked(file, node, false, dstFlockOwner{}, false, true, node.ofd.hasOwner(file))
-				} else {
-					node.ofd.unlockOwner(node, file)
-					dstStorePendingLocksLocked(file, node, false, dstFlockOwner{}, false, true, false)
-				}
+				dstStorePendingLocksLocked(file, node, false, dstFlockOwner{}, false, true, node.ofd.hasOwner(file))
 				dstMMapRegistry.mu.Unlock()
 				dstKernelRaceAcquire(unsafe.Pointer(&node.ofd.raceSync))
 				dstFS.mu.Unlock()
@@ -210,45 +214,6 @@ func dstFDOFDFlock(fd int, cmd int, lk *syscall.Flock_t) (syscall.Errno, bool) {
 		wait = node.ofd.waiter()
 		file.leave()
 	}
-}
-
-// dstOFDReleaseClosedFile releases OFD byte-range locks held by a closing open
-// file description, or defers release via file.flockPending when live
-// MAP_SHARED mappings still reference the description. Invoked from
-// dstDropClosedNode (every *dstFile close funnel, independent of whether any
-// virtual fd remains registered in dstFDRegistry).
-func dstOFDReleaseClosedFile(file *dstFile) {
-	if file == nil {
-		return
-	}
-	file.mu.Lock()
-	node := file.node
-	epochOk := file.closed && dstFSActive() && file.epoch == dstFSEpoch()
-	file.mu.Unlock()
-	if node == nil || !epochOk {
-		return
-	}
-	dstFS.mu.Lock()
-	heldOFD := node.ofd.hasOwner(file)
-	if heldOFD {
-		dstMMapRegistry.mu.Lock()
-		dstMMapRollLocked()
-		if dstMMapLiveThroughLocked(file) > 0 {
-			dstStorePendingLocksLocked(file, node, false, dstFlockOwner{}, false, true, true)
-			dstMMapRegistry.mu.Unlock()
-			dstFS.mu.Unlock()
-			return
-		}
-		dstMMapRegistry.mu.Unlock()
-	}
-	dstFS.mu.Unlock()
-	if !heldOFD {
-		return
-	}
-	dstCoarseDep(uintptr(unsafe.Pointer(node)), true)
-	dstFS.mu.Lock()
-	node.ofd.unlockOwner(node, file)
-	dstFS.mu.Unlock()
 }
 
 // dstResolveOFDRange converts (base, l_start, l_len) into an inclusive byte

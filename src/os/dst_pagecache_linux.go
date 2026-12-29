@@ -120,13 +120,15 @@ func dstNodeBackLocked(node *dstFSNode) {
 }
 
 // dstNodeMaybeReleaseLocked reclaims node's memfd and internal mapping-region
-// view once no live dirent, durable parent dirent, open file description, or
-// live SUT mapping can ever reach it again. Caller holds dstFS.mu.
+// view once no live dirent, durable parent dirent, open file description,
+// live SUT mapping, or active/draining vfsmount root can ever reach it again.
+// Caller holds dstFS.mu.
 func dstNodeMaybeReleaseLocked(node *dstFSNode) {
 	if node == nil || node.pc == nil {
 		return
 	}
-	if node.nlink > 0 || node.durableRefs > 0 || node.openFiles > 0 || node.liveMaps > 0 {
+	durablePinned := node.durableRefs > 0 && (node.sb == nil || !node.sb.isTmpfs)
+	if node.nlink > 0 || durablePinned || node.openFiles > 0 || node.liveMaps > 0 || node.mountRefs > 0 {
 		return
 	}
 	idx := node.pc.backedIdx

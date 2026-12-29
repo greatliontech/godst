@@ -62,7 +62,8 @@ func dstProcDirExists(dir string) bool {
 
 // dstProcOpenAbsFileLocked returns a generated procfs *File for the synthetic
 // /proc surface DST models. Caller holds dstFS.mu.
-func dstProcOpenAbsFileLocked(displayPath, procAbs string, flag int, inRoot, lastNorm bool) (*File, error) {
+func dstProcOpenAbsFileLocked(displayPath, procAbs string, mnt *dstVFSMount, flag int, inRoot, lastNorm bool) (*File, error) {
+	// Unrooted O_CREATE slashed /proc check.
 	if !inRoot && flag&O_CREATE != 0 && lastNorm && stringslite.HasSuffix(procAbs, "/") {
 		trimmed := procAbs
 		for len(trimmed) > 0 && trimmed[len(trimmed)-1] == '/' {
@@ -73,6 +74,15 @@ func dstProcOpenAbsFileLocked(displayPath, procAbs string, flag int, inRoot, las
 		}
 		_, _, errno := dstProcStatDataAbs(procAbs)
 		return nil, errno
+	}
+	if procAbs == "/proc/mounts" {
+		if flag&(O_CREATE|O_EXCL) == O_CREATE|O_EXCL {
+			return nil, syscall.EEXIST
+		}
+		if flag&syscall.O_DIRECTORY != 0 {
+			return nil, syscall.ENOTDIR
+		}
+		return nil, syscall.ELOOP
 	}
 	data, ident, errno := dstProcStatDataAbs(procAbs)
 	if errno != 0 {
@@ -92,12 +102,26 @@ func dstProcOpenAbsFileLocked(displayPath, procAbs string, flag int, inRoot, las
 		data:     data,
 		name:     displayPath,
 		ident:    ident,
+		mnt:      mnt,
 		ownerUID: ownerUID,
 		ownerGID: ownerGID,
 	}, displayPath), nil
 }
 
 func dstProcStatInfoAbsLocked(displayBase, procAbs string) (FileInfo, error) {
+	if procAbs == "/proc/mounts" {
+		_, _, host, boot, _ := dstHostBootIdent()
+		ident := "/proc/mounts#e" + strconv.FormatUint(dstFSEpoch(), 10) + "#h" + strconv.Itoa(int(host)) + "#b" + strconv.FormatUint(boot, 10)
+		return &dstFileInfo{
+			name:  displayBase,
+			size:  int64(len("self/mounts")),
+			mode:  ModeSymlink | ModePerm,
+			ident: ident,
+			nlink: 1,
+			uid:   0,
+			gid:   0,
+		}, nil
+	}
 	_, ident, errno := dstProcStatDataAbs(procAbs)
 	if errno != 0 {
 		return nil, errno
@@ -117,6 +141,15 @@ func dstProcChownAbs(procAbs string, uid, gid int, nofollow, inRoot bool) error 
 	trimmed := procAbs
 	for len(trimmed) > 0 && trimmed[len(trimmed)-1] == '/' {
 		trimmed = trimmed[:len(trimmed)-1]
+	}
+	if trimmed == "/proc/mounts" {
+		if !dstProcLeafExists(trimmed) {
+			return syscall.ENOENT
+		}
+		if errno := dstCheckChownCred(0, uid, gid); errno != 0 {
+			return errno
+		}
+		return nil
 	}
 	if trimmed == "/proc/self/ns/pid" {
 		if !dstProcLeafExists(trimmed) {
@@ -166,6 +199,12 @@ func dstProcChownAbs(procAbs string, uid, gid int, nofollow, inRoot bool) error 
 // A trailing slash on the ns/pid symlink itself takes the lookup-errno route
 // too — the slash forces the resolver past the link, exactly as on the host.
 func dstProcReadlinkAbs(abs string) (string, error) {
+	if abs == "/proc/mounts" {
+		if _, ok := dstSimGetpid(); !ok {
+			return "", syscall.ENOENT
+		}
+		return "self/mounts", nil
+	}
 	if abs == "/proc/self/ns/pid" {
 		if _, ok := dstSimGetpid(); !ok {
 			return "", syscall.ENOENT
@@ -183,8 +222,8 @@ func dstProcReadlinkAbs(abs string) (string, error) {
 	for len(trimmed) > 0 && trimmed[len(trimmed)-1] == '/' {
 		trimmed = trimmed[:len(trimmed)-1]
 	}
-	_, isStat := dstProcStatPID(trimmed)
-	if isStat || trimmed == dstProcBootIDPath || trimmed == "/proc/self/ns/pid" {
+	_, _, isTaskLeaf := dstProcTaskLeaf(trimmed)
+	if isTaskLeaf || trimmed == dstProcBootIDPath || trimmed == "/proc/self/ns/pid" || trimmed == "/proc/mounts" {
 		_, _, errno := dstProcStatDataAbs(abs)
 		if errno == 0 {
 			errno = syscall.EINVAL
@@ -195,10 +234,10 @@ func dstProcReadlinkAbs(abs string) (string, error) {
 }
 
 // dstProcLeafExists reports whether the slash-trimmed proc path names a leaf
-// that currently exists: a live pid's stat file, the ns/pid symlink of a live
-// simulated pid, or the boot_id leaf of an active run.
+// that currently exists: a live pid's stat/mounts/mountinfo file, the
+// /proc/mounts or ns/pid symlink of a live simulated pid, or the boot_id leaf.
 func dstProcLeafExists(trimmed string) bool {
-	if pidText, ok := dstProcStatPID(trimmed); ok {
+	if pidText, _, ok := dstProcTaskLeaf(trimmed); ok {
 		pid, ok := dstProcResolvePID(pidText)
 		if !ok {
 			return false
@@ -206,7 +245,7 @@ func dstProcLeafExists(trimmed string) bool {
 		_, _, ok = dstPidStarttime(int32(pid))
 		return ok
 	}
-	if trimmed == "/proc/self/ns/pid" {
+	if trimmed == "/proc/self/ns/pid" || trimmed == "/proc/mounts" {
 		_, ok := dstSimGetpid()
 		return ok
 	}
@@ -241,7 +280,7 @@ func dstProcStatDataAbs(abs string) (data []byte, ident string, errno syscall.Er
 		data, ident := dstProcBootIDContents(hi, lo, host, boot)
 		return data, ident, 0
 	}
-	pidText, ok := dstProcStatPID(abs)
+	pidText, leaf, ok := dstProcTaskLeaf(abs)
 	if !ok {
 		return nil, abs, syscall.ENOENT
 	}
@@ -255,12 +294,18 @@ func dstProcStatDataAbs(abs string) (data []byte, ident string, errno syscall.Er
 	}
 	_, _, host, boot, _ := dstHostBootIdent()
 	// The identity uses the canonical pid form scoped to (epoch, host, boot,
-	// slot, start), so /proc/self/stat and /proc/<own-pid>/stat are one file to
-	// SameFile within one task incarnation while distinct runs, machines,
-	// reboots, and reused pids (Options.PIDMax, even within one 10ms USER_HZ
-	// tick) never share a procfs inode.
-	ident = "/proc/" + strconv.Itoa(pid) + "/stat#e" + strconv.FormatUint(dstFSEpoch(), 10) + "#h" + strconv.Itoa(int(host)) + "#b" + strconv.FormatUint(boot, 10) + "#s" + strconv.Itoa(int(slot)) + "#t" + strconv.FormatUint(start, 10)
-	return []byte(dstProcStatContents(pid, start)), ident, 0
+	// slot, start), so /proc/self/<leaf> and /proc/<own-pid>/<leaf> are one file
+	// to SameFile within one task incarnation while distinct runs, machines,
+	// reboots, and reused pids never share a procfs inode.
+	ident = "/proc/" + strconv.Itoa(pid) + "/" + leaf + "#e" + strconv.FormatUint(dstFSEpoch(), 10) + "#h" + strconv.Itoa(int(host)) + "#b" + strconv.FormatUint(boot, 10) + "#s" + strconv.Itoa(int(slot)) + "#t" + strconv.FormatUint(start, 10)
+	switch leaf {
+	case "mounts":
+		return dstRenderProcMountsLocked(dstFSDiskHere()), ident, 0
+	case "mountinfo":
+		return dstRenderProcMountinfoLocked(dstFSDiskHere()), ident, 0
+	default:
+		return []byte(dstProcStatContents(pid, start)), ident, 0
+	}
 }
 
 // dstProcBootIDContents renders the boot_id leaf: the canonical lowercase
@@ -289,21 +334,27 @@ func dstProcBootIDContents(hi, lo uint64, host uint32, boot uint64) (data []byte
 	return out, dstProcBootIDPath + "#e" + strconv.FormatUint(dstFSEpoch(), 10) + "#h" + strconv.Itoa(int(host)) + "#b" + strconv.FormatUint(boot, 10)
 }
 
-func dstProcStatPID(abs string) (string, bool) {
+func dstProcTaskLeaf(abs string) (pidText, leaf string, ok bool) {
 	const prefix = "/proc/"
-	const suffix = "/stat"
-	if !stringslite.HasPrefix(abs, prefix) || !stringslite.HasSuffix(abs, suffix) {
-		return "", false
+	if !stringslite.HasPrefix(abs, prefix) {
+		return "", "", false
 	}
-	pid := abs[len(prefix) : len(abs)-len(suffix)]
-	if pid == "" || stringslite.IndexByte(pid, '/') >= 0 {
-		return "", false
+	rest := abs[len(prefix):]
+	slash := stringslite.IndexByte(rest, '/')
+	if slash <= 0 {
+		return "", "", false
 	}
-	return pid, true
+	pidText = rest[:slash]
+	leaf = rest[slash+1:]
+	switch leaf {
+	case "stat", "mounts", "mountinfo":
+		return pidText, leaf, true
+	}
+	return "", "", false
 }
 
 func dstProcResolvePID(pidText string) (int, bool) {
-	if pidText == "self" {
+	if pidText == "self" || pidText == "thread-self" {
 		pid, ok := dstSimGetpid()
 		return pid, ok && pid > 0
 	}
@@ -344,6 +395,7 @@ type dstProcFile struct {
 	data      []byte
 	name      string
 	ident     string
+	mnt       *dstVFSMount
 	ownerUID  uint32
 	ownerGID  uint32
 	off       int64
@@ -537,7 +589,6 @@ func (f *dstProcFile) stat() (FileInfo, error) {
 }
 
 func (f *dstProcFile) closeFile() error {
-	f.coarseDep(true)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
@@ -549,6 +600,26 @@ func (f *dstProcFile) closeFile() error {
 		dstKernelRaceReleaseMerge(unsafe.Pointer(&f.closeSync))
 	}
 	return nil
+}
+
+func (f *dstProcFile) dropClosedMount() {
+	f.mu.Lock()
+	var mnt *dstVFSMount
+	var epoch uint64
+	if f.closed && f.mnt != nil {
+		mnt = f.mnt
+		epoch = f.epoch
+		f.mnt = nil
+	}
+	f.mu.Unlock()
+	if mnt == nil {
+		return
+	}
+	dstFS.mu.Lock()
+	if dstFS.disks != nil && epoch == dstFSEpoch() {
+		mnt.dropOpenRefLocked(false)
+	}
+	dstFS.mu.Unlock()
 }
 
 func (f *dstProcFile) setDeadline(rd, wd bool, t time.Time) error {

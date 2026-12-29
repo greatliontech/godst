@@ -27,7 +27,7 @@ func dstOpenFile(name string, flag int, perm FileMode) (*File, bool, error) {
 //go:linkname dstFSRunTeardown
 func dstFSRunTeardown() {}
 
-func dstReadlink(name string) (string, bool, error)              { return "", false, nil }
+func dstReadlink(name string) (string, bool, error)                { return "", false, nil }
 func dstSymlink(oldname, newname string) (handled bool, err error) { return false, nil }
 func dstLink(oldname, newname string) (handled bool, err error)    { return false, nil }
 
@@ -56,11 +56,7 @@ func dstNewPipe() (*File, *File, bool) { return nil, nil, false }
 
 func dstFD(file *file) int { return -1 }
 
-func dstReleaseFD(file *file) {}
-
-func dstUnregisterOpenFile(file *file) {}
-
-func dstDropClosedNode(backend dstFileBackend) {}
+func dstCloseFile(file *file) (bool, error) { return false, nil }
 
 // dstErrUnsupportedFS exists untagged only so fence gates type-check; every
 // reference is behind the folded dstSimEnabled constant.

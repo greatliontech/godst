@@ -60,6 +60,7 @@ type dstMMapEntry struct {
 	// holds outlives its descriptor's close until the mapping is gone
 	// (dstFlockReleaseFD, dstMMapReleaseFile).
 	file  *dstFile
+	mnt   *dstVFSMount
 	seq   uint64
 	epoch uint64
 	host  uint32
@@ -265,6 +266,7 @@ func dstFDMmap(fd int, offset int64, length int, prot int, flags int) ([]byte, s
 		mapLen:     mapLen,
 		node:       file.node,
 		file:       file,
+		mnt:        file.mnt,
 		seq:        dstMMapRegistry.nextSeq,
 		epoch:      dstFSEpoch(),
 		host:       host,
@@ -274,6 +276,7 @@ func dstFDMmap(fd int, offset int64, length int, prot int, flags int) ([]byte, s
 		fdWritable: file.wr,
 	})
 	file.node.liveMaps++
+	file.mnt.addOpenRefLocked(file.wr)
 	if writable {
 		file.node.ensureWritebackSnapLocked()
 		file.node.everMappedWrite.Store(true)
@@ -342,7 +345,7 @@ func dstMMapLiveThroughLocked(file *dstFile) int {
 // mapping registry's lock is held; the decision is atomic against
 // dstFlockReleaseFD, which records the pending release under the same lock.
 func dstMMapReleaseFileLocked(file *dstFile) *dstFlockPending {
-	if file == nil || dstMMapLiveThroughLocked(file) > 0 {
+	if file == nil || dstMMapLiveThroughLocked(file) > 0 || (!file.mntReleased && file.refs > 0) {
 		return nil
 	}
 	return file.flockPending.Swap(nil)
@@ -352,23 +355,27 @@ func dstMunmap(data []byte) (syscall.Errno, bool) {
 	if len(data) > 0 && dstFSActive() {
 		dstCoarseRangeDep(uintptr(unsafe.Pointer(&data[0])), dstMMapAlignedLen(uintptr(len(data))), true)
 	}
-	errno, handled, pending := dstMunmapLocked(data)
-	dstFlockReleasePending(pending)
-	return errno, handled
+	return dstMunmapLocked(data)
 }
 
-func dstMunmapLocked(data []byte) (syscall.Errno, bool, *dstFlockPending) {
+func dstMunmapLocked(data []byte) (syscall.Errno, bool) {
 	key, errno := dstMMapKey(data)
 	if errno != 0 {
-		return errno, true, nil
+		return errno, true
 	}
 	start, end, errno := dstMMapRange(data)
 	if errno != 0 {
-		return errno, true, nil
+		return errno, true
 	}
 	host, proc := dstFSCurrentNode()
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
+	errno, handled, pending := dstMunmapRegistryLocked(data, key, start, end, host, proc)
+	dstFlockReleasePendingLocked(pending)
+	return errno, handled
+}
+
+func dstMunmapRegistryLocked(data []byte, key *byte, start, end uintptr, host, proc uint32) (syscall.Errno, bool, *dstFlockPending) {
 	dstMMapRegistry.mu.Lock()
 	defer dstMMapRegistry.mu.Unlock()
 	dstMMapRollLocked()
@@ -377,9 +384,10 @@ func dstMunmapLocked(data []byte) (syscall.Errno, bool, *dstFlockPending) {
 		entry := bucket[i]
 		if entry.epoch == dstFSEpoch() && entry.host == host && entry.proc == proc && len(entry.data) == len(data) && len(entry.data) != 0 && &entry.data[0] == &data[0] {
 			dstPageCacheUnmap(entry.mapBase, entry.mapLen, dstSpanUnmapped)
+			entry.mnt.dropOpenRefLocked(entry.fdWritable)
 			if entry.node != nil {
 				entry.node.liveMaps--
-				dstNodeMaybeReleaseLocked(entry.node)
+				dstNodeNotifyPinDropLocked(entry.node)
 			}
 			bucket = append(bucket[:i], bucket[i+1:]...)
 			if len(bucket) == 0 {
@@ -416,25 +424,26 @@ func dstMunmapLocked(data []byte) (syscall.Errno, bool, *dstFlockPending) {
 // instead, and dstRestoreHostDiskFor is what rewinds the page cache to the
 // durable image — this function only gives back the address space.
 func dstMMapReleaseHost(host uint32) {
-	for _, p := range dstMMapReleaseWhere(func(e *dstMMapEntry) bool { return e.host == host }) {
-		dstFlockReleasePending(p)
-	}
+	dstMMapReleaseWhere(func(e *dstMMapEntry) bool { return e.host == host })
 }
 
 func dstMMapReleaseProc(proc uint32) {
-	for _, p := range dstMMapReleaseWhere(func(e *dstMMapEntry) bool { return e.proc == proc }) {
-		dstFlockReleasePending(p)
-	}
+	dstMMapReleaseWhere(func(e *dstMMapEntry) bool { return e.proc == proc })
 }
 
-func dstMMapHasPendingFlockForProc(proc uint32) bool {
+func dstMMapHasMountOrFlockForProc(proc uint32) bool {
+	dstFS.mu.Lock()
+	defer dstFS.mu.Unlock()
 	dstMMapRegistry.mu.Lock()
 	defer dstMMapRegistry.mu.Unlock()
 	dstMMapRollLocked()
 	epoch := dstFSEpoch()
 	for _, bucket := range dstMMapRegistry.maps {
 		for _, entry := range bucket {
-			if entry.epoch == epoch && entry.proc == proc && entry.file != nil && entry.file.flockPending.Load() != nil {
+			if entry.epoch != epoch || entry.proc != proc {
+				continue
+			}
+			if (entry.mnt != nil && (entry.fdWritable || entry.mnt.parent != nil || entry.mnt.detached)) || (entry.file != nil && entry.file.flockPending.Load() != nil) {
 				return true
 			}
 		}
@@ -443,13 +452,18 @@ func dstMMapHasPendingFlockForProc(proc uint32) bool {
 }
 
 // dstMMapReleaseWhere unmaps every mapping of this run that match selects
-// (a crashed process's or host's), and returns the flock releases the
-// dropped mappings were the last reference for — performed by the caller
-// once the locks are gone, as an exiting process's mm teardown drops its
-// descriptions' last references.
-func dstMMapReleaseWhere(match func(*dstMMapEntry) bool) []*dstFlockPending {
+// (a crashed process's or host's) and releases any deferred advisory locks
+// whose last mapping reference just dropped, all within one dstFS.mu critical
+// section.
+func dstMMapReleaseWhere(match func(*dstMMapEntry) bool) {
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
+	for _, p := range dstMMapReleaseRegistryLocked(match) {
+		dstFlockReleasePendingLocked(p)
+	}
+}
+
+func dstMMapReleaseRegistryLocked(match func(*dstMMapEntry) bool) []*dstFlockPending {
 	dstMMapRegistry.mu.Lock()
 	defer dstMMapRegistry.mu.Unlock()
 	dstMMapRollLocked()
@@ -475,9 +489,10 @@ func dstMMapReleaseWhere(match func(*dstMMapEntry) bool) []*dstFlockPending {
 	var pendings []*dstFlockPending
 	for _, entry := range matched {
 		dstPageCacheUnmap(entry.mapBase, entry.mapLen, dstSpanCrashed)
+		entry.mnt.dropOpenRefLocked(entry.fdWritable)
 		if entry.node != nil {
 			entry.node.liveMaps--
-			dstNodeMaybeReleaseLocked(entry.node)
+			dstNodeNotifyPinDropLocked(entry.node)
 		}
 		if p := dstMMapReleaseFileLocked(entry.file); p != nil {
 			pendings = append(pendings, p)

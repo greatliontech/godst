@@ -130,12 +130,12 @@ func TestDSTStatSysCrossSurfaceConsistency(t *testing.T) {
 		}
 
 		for label, fi := range map[string]fs.FileInfo{
-			"os.Stat":     fiStat,
-			"os.Lstat":    fiLstat,
-			"File.Stat":   fiHandle,
-			"Root.Stat":   fiRootStat,
-			"Root.Lstat":  fiRootLstat,
-			"DirEntry":    fiDirEntry,
+			"os.Stat":    fiStat,
+			"os.Lstat":   fiLstat,
+			"File.Stat":  fiHandle,
+			"Root.Stat":  fiRootStat,
+			"Root.Lstat": fiRootLstat,
+			"DirEntry":   fiDirEntry,
 		} {
 			st := fi.Sys().(*syscall.Stat_t)
 			if *st != fstat {

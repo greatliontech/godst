@@ -16,9 +16,9 @@ type dstRoot struct{}
 // INV-TYPESHAPE).
 func dstRootOf(r *root) *dstRoot { return nil }
 
-func dstUnregisterRoot(*root)  {}
-func dstCloseProcRoots(uint32) {}
-func dstCloseHostRoots(uint32) {}
+func dstRootClose(*root, *dstRoot) error { return nil }
+func dstCloseProcRoots(uint32)           {}
+func dstCloseHostRoots(uint32)           {}
 
 func dstRootActive(r *Root) bool { return false }
 

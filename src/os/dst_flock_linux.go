@@ -42,16 +42,21 @@ func dstFDFlock(fd int, how int) (syscall.Errno, bool) {
 			dstCoarseRecord(uintptr(unsafe.Pointer(peekNode)), true)
 		}
 	}
-	// Pin the node for the duration of the call: an in-flight flock holds a
-	// reference to the open file description on Linux, so a concurrent close
-	// of the fd neither aborts the wait nor invalidates the lock state the
-	// call operates on (dropClosedNode nils file.node; the pinned pointer is
-	// this call's reference).
+	// Pin the open file description for the duration of the call: an in-flight
+	// flock holds a struct file reference (fdget) on Linux, so a concurrent
+	// close of the fd neither aborts the wait nor drops the description's
+	// vfsmount, inode, or lock ownership until the syscall completes.
 	if err := file.enter(); err != nil {
 		return dstFDErr(err), true
 	}
 	node := file.node
+	if node == nil {
+		file.leave()
+		return syscall.EBADF, true
+	}
+	file.refs++
 	file.leave()
+	defer file.unpinOpen()
 	for {
 		if err := file.enter(); err != nil {
 			if !file.flockClosedInRun() {
@@ -59,12 +64,18 @@ func dstFDFlock(fd int, how int) (syscall.Errno, bool) {
 			}
 			// The fd was closed elsewhere while we were blocked. Linux keeps
 			// the wait alive on the pinned open file description and GRANTS
-			// when the lock becomes available. If live MAP_SHARED mappings
-			// still hold references to the open file description, the grant
-			// persists in holders/flockPending until the last Munmap; if no
-			// mappings remain, this in-flight call's reference drops at return
-			// and releases the grant immediately.
+			// when the lock becomes available; defer file.unpinOpen() releases
+			// the grant via finishReleaseLocked once the last fdget and
+			// MAP_SHARED reference drops.
 			dstFS.mu.Lock()
+			if file.mntReleased {
+				dstFS.mu.Unlock()
+				return syscall.EBADF, true
+			}
+			if errno := file.mnt.checkConnectedLocked(false); errno != 0 {
+				dstFS.mu.Unlock()
+				return errno, true
+			}
 			if op == syscall.LOCK_UN {
 				dstMMapRegistry.mu.Lock()
 				dstStorePendingLocksLocked(file, node, true, dstFlockOwner{}, false, false, false)
@@ -75,14 +86,9 @@ func dstFDFlock(fd int, how int) (syscall.Errno, bool) {
 			}
 			node.flock.removeForConversionNode(node, owner, exclusive)
 			if node.flock.canLock(owner, exclusive) {
+				node.flock.lock(owner, exclusive)
 				dstMMapRegistry.mu.Lock()
-				dstMMapRollLocked()
-				if dstMMapLiveThroughLocked(file) > 0 {
-					node.flock.lock(owner, exclusive)
-					dstStorePendingLocksLocked(file, node, true, owner, true, false, false)
-				} else {
-					dstStorePendingLocksLocked(file, node, true, dstFlockOwner{}, false, false, false)
-				}
+				dstStorePendingLocksLocked(file, node, true, owner, true, false, false)
 				dstMMapRegistry.mu.Unlock()
 				dstKernelRaceAcquire(unsafe.Pointer(&node.flock.raceSync))
 				dstFS.mu.Unlock()
@@ -207,43 +213,37 @@ func dstFlockReleaseFD(entry dstFDEntry, fd int) {
 		return
 	}
 	dstFS.mu.Lock()
+	defer dstFS.mu.Unlock()
 	_, heldFlock := node.flock.holders[owner]
-	if heldFlock {
-		dstMMapRegistry.mu.Lock()
-		dstMMapRollLocked()
-		if dstMMapLiveThroughLocked(file) > 0 {
-			dstStorePendingLocksLocked(file, node, true, owner, true, false, false)
-			dstMMapRegistry.mu.Unlock()
-			dstFS.mu.Unlock()
-			return
-		}
-		dstMMapRegistry.mu.Unlock()
-	}
-	dstFS.mu.Unlock()
 	if !heldFlock {
 		return
 	}
-	dstCoarseDep(uintptr(unsafe.Pointer(node)), true)
-	dstFS.mu.Lock()
+	dstMMapRegistry.mu.Lock()
+	dstMMapRollLocked()
+	if dstMMapLiveThroughLocked(file) > 0 || (!file.mntReleased && file.refs > 0) {
+		dstStorePendingLocksLocked(file, node, true, owner, true, false, false)
+		dstMMapRegistry.mu.Unlock()
+		return
+	}
+	dstMMapRegistry.mu.Unlock()
+	dstCoarseRecord(uintptr(unsafe.Pointer(node)), true)
 	node.flock.unlockNode(node, owner)
-	dstFS.mu.Unlock()
 }
 
-// dstFlockReleasePending releases the advisory locks a closed descriptor left
-// on its description once the description's last mapping is gone.
-func dstFlockReleasePending(p *dstFlockPending) {
+// dstFlockReleasePendingLocked releases the advisory locks a closed descriptor
+// left on its description once the description's last mapping is gone. Caller
+// holds dstFS.mu.
+func dstFlockReleasePendingLocked(p *dstFlockPending) {
 	if p == nil || p.node == nil || (!p.hasFlock && !p.hasOFD) {
 		return
 	}
-	dstCoarseDep(uintptr(unsafe.Pointer(p.node)), true)
-	dstFS.mu.Lock()
+	dstCoarseRecord(uintptr(unsafe.Pointer(p.node)), true)
 	if p.hasFlock {
 		p.node.flock.unlockNode(p.node, p.owner)
 	}
 	if p.hasOFD {
 		p.node.ofd.unlockOwner(p.node, p.file)
 	}
-	dstFS.mu.Unlock()
 }
 
 func (node *dstFSNode) flockReleaseHBLocked() {

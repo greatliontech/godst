@@ -6,24 +6,17 @@
 
 package os
 
-import (
-	"syscall"
-	"unsafe"
-)
+import "syscall"
 
-const (
-	dstStatfsExt4Magic  = 0xef53 // EXT4_SUPER_MAGIC
-	dstStatfsProcMagic  = 0x9fa0 // PROC_SUPER_MAGIC
-	dstStatfsTotalFiles = 1 << 20
-)
+const dstStatfsTotalFiles = 1 << 20
 
 // dstStatDev converts the simulated host id to the arch's st_dev field width
 // (uint64 on most Linux arches, uint32 on mips) without per-arch files: the
 // zero-valued field pins T. Host ids are small; +1 keeps device 0 unused.
 func dstStatNlink[T ~uint32 | ~uint64](_ T, n int) T { return T(n) }
 
-func dstStatDev[T ~uint32 | ~uint64](_ T, host uint32) T {
-	return T(host) + 1
+func dstStatDev[T ~uint32 | ~uint64](_ T, dev uint64) T {
+	return T(dev)
 }
 
 func dstStatfsVal[T ~int32 | ~uint32 | ~int64](_ T, v int64) T {
@@ -59,7 +52,7 @@ func dstFillStatFromInfo(stat *syscall.Stat_t, dfi *dstFileInfo) {
 		// owning host's id (+1 so no simulated device is 0), ino is the node's
 		// synthetic inode. Proc-overlay and anonymous-pipe FileInfos carry no
 		// tree node and keep (dev, ino) zero.
-		stat.Dev = dstStatDev(stat.Dev, dfi.host)
+		stat.Dev = dstStatDev(stat.Dev, dstEncodeDev(0, dfi.devMinor))
 		stat.Ino = dfi.ino
 		stat.Blocks = dfi.blocks
 		if !dfi.isDir {
@@ -104,13 +97,35 @@ func (fi *dstFileInfo) Sys() any {
 	return &st
 }
 
-func dstFillTreeStatfsLocked(buf *syscall.Statfs_t, host uint32, disk *dstFSDisk) {
-	usedPages, usedInodes := disk.usageLocked(true)
-	var totalPages, freePages uint64
-	if disk.capped.Load() {
-		if disk.capacity > 0 {
-			totalPages = uint64(disk.capacity / dstPageSize)
+func dstFillSuperblockStatfsLocked(buf *syscall.Statfs_t, host uint32, mnt *dstVFSMount, sb *dstSuperblock) syscall.Errno {
+	if sb.backend != nil {
+		bsize, blocks, bfree, bavail, files, ffree, errno := sb.backend.statfsLocked()
+		if errno != 0 {
+			return errno
 		}
+		if bsize == 0 {
+			bsize = dstPageSize
+		}
+		*buf = syscall.Statfs_t{}
+		buf.Type = dstStatfsVal(buf.Type, sb.magic)
+		buf.Bsize = dstStatfsVal(buf.Bsize, int64(bsize))
+		buf.Frsize = dstStatfsVal(buf.Frsize, int64(bsize))
+		buf.Namelen = dstStatfsVal(buf.Namelen, 255)
+		buf.Flags = dstStatfsVal(buf.Flags, mnt.statfsFlagsLocked())
+		buf.Blocks = blocks
+		buf.Bfree = bfree
+		buf.Bavail = bavail
+		buf.Files = files
+		buf.Ffree = ffree
+		buf.Fsid.X__val[0] = int32(host) + 1
+		buf.Fsid.X__val[1] = int32(sb.devMinor)
+		return 0
+	}
+
+	usedPages, usedInodes := sb.usageLocked(true)
+	var totalPages, freePages uint64
+	if sb.hasExplicitSizeCap() {
+		totalPages = sb.capPagesLocked()
 		if usedPages < totalPages {
 			freePages = totalPages - usedPages
 		}
@@ -122,64 +137,106 @@ func dstFillTreeStatfsLocked(buf *syscall.Statfs_t, host uint32, disk *dstFSDisk
 		totalPages = max(usedPages, defPages)
 		freePages = totalPages - usedPages
 	}
-	totalFiles := max(usedInodes, uint64(dstStatfsTotalFiles))
-	freeFiles := totalFiles - usedInodes
+	var totalFiles, freeFiles uint64
+	if sb.isTmpfs && sb.hasInodeCap.Load() {
+		totalFiles = sb.inodeCap
+		if usedInodes < totalFiles {
+			freeFiles = totalFiles - usedInodes
+		}
+	} else {
+		totalFiles = max(usedInodes, uint64(dstStatfsTotalFiles))
+		freeFiles = totalFiles - usedInodes
+	}
 
 	*buf = syscall.Statfs_t{}
-	buf.Type = dstStatfsVal(buf.Type, dstStatfsExt4Magic)
+	buf.Type = dstStatfsVal(buf.Type, sb.magic)
 	buf.Bsize = dstStatfsVal(buf.Bsize, dstPageSize)
 	buf.Frsize = dstStatfsVal(buf.Frsize, dstPageSize)
 	buf.Namelen = dstStatfsVal(buf.Namelen, 255)
+	buf.Flags = dstStatfsVal(buf.Flags, mnt.statfsFlagsLocked())
 	buf.Blocks = totalPages
 	buf.Bfree = freePages
 	buf.Bavail = freePages
 	buf.Files = totalFiles
 	buf.Ffree = freeFiles
 	buf.Fsid.X__val[0] = int32(host) + 1
+	if sb != nil && sb.disk != nil && sb != sb.disk.rootSB {
+		buf.Fsid.X__val[1] = int32(sb.devMinor)
+	}
+	return 0
 }
 
-func dstFillProcStatfs(buf *syscall.Statfs_t) {
+func dstFillProcStatfsLocked(buf *syscall.Statfs_t, mnt *dstVFSMount) {
 	*buf = syscall.Statfs_t{}
 	buf.Type = dstStatfsVal(buf.Type, dstStatfsProcMagic)
 	buf.Bsize = dstStatfsVal(buf.Bsize, dstPageSize)
 	buf.Frsize = dstStatfsVal(buf.Frsize, dstPageSize)
 	buf.Namelen = dstStatfsVal(buf.Namelen, 255)
+	flags := int64(dstMntValid | dstMntNosuid | dstMntNodev | dstMntNoexec | dstMntRelatime)
+	if mnt != nil {
+		flags = mnt.statfsFlagsLocked()
+	}
+	buf.Flags = dstStatfsVal(buf.Flags, flags)
+}
+
+func dstProcPathExists(procAbs string) syscall.Errno {
+	trimmed := procAbs
+	for len(trimmed) > 0 && trimmed[len(trimmed)-1] == '/' {
+		trimmed = trimmed[:len(trimmed)-1]
+	}
+	if dstProcDirExists(trimmed) {
+		return 0
+	}
+	if dstProcLeafExists(trimmed) {
+		if len(trimmed) != len(procAbs) {
+			return syscall.ENOTDIR
+		}
+		return 0
+	}
+	return syscall.ENOENT
 }
 
 func dstStatfs(path string, buf *syscall.Statfs_t) (syscall.Errno, bool) {
-	if !dstFSActive() {
-		return 0, false
-	}
 	dstCoarsePathDep(path, false)
 	dstDiskDelayPath(path)
-	dstFS.mu.Lock()
-	defer dstFS.mu.Unlock()
-	dstFSRoll()
-	res, errno := dstFSNameiHereFlagsLocked(path, dstLookupAssertFinalSlash|dstLookupAllowProc)
-	if errno != nil {
-		return errno.(syscall.Errno), true
-	}
-	if res.procAbs != "" {
-		if _, _, procErrno := dstProcStatDataAbs(res.procAbs); procErrno != 0 {
-			return procErrno, true
+	var kbuf syscall.Statfs_t
+	errno := func() syscall.Errno {
+		dstFS.mu.Lock()
+		defer dstFS.mu.Unlock()
+		dstFSRoll()
+		res, nameiErr := dstFSNameiHereFlagsLocked(path, dstLookupAssertFinalSlash|dstLookupAllowProc)
+		if nameiErr != nil {
+			return nameiErr.(syscall.Errno)
+		}
+		if res.procAbs != "" {
+			if procErrno := dstProcPathExists(res.procAbs); procErrno != 0 {
+				return procErrno
+			}
+			if buf == nil {
+				return syscall.EFAULT
+			}
+			dstFillProcStatfsLocked(&kbuf, res.mnt)
+			return 0
+		}
+		node := res.node
+		if node == nil {
+			return syscall.ENOENT
 		}
 		if buf == nil {
-			return syscall.EFAULT, true
+			return syscall.EFAULT
 		}
-		dstFillProcStatfs(buf)
-		return 0, true
+		host, _ := dstFSCurrentNode()
+		sb := node.sb
+		if res.mnt != nil && res.mnt.sb != nil {
+			sb = res.mnt.sb
+		}
+		sb.recordCapDepLocked(false)
+		return dstFillSuperblockStatfsLocked(&kbuf, host, res.mnt, sb)
+	}()
+	if errno != 0 {
+		return errno, true
 	}
-	node := res.node
-	if node == nil {
-		return syscall.ENOENT, true
-	}
-	if buf == nil {
-		return syscall.EFAULT, true
-	}
-	host, _ := dstFSCurrentNode()
-	disk := dstFSDiskHere()
-	dstCoarseRecord(uintptr(unsafe.Pointer(disk)), false)
-	dstFillTreeStatfsLocked(buf, host, disk)
+	*buf = kbuf
 	return 0, true
 }
 
@@ -188,26 +245,47 @@ func dstFDFstatfs(fd int, buf *syscall.Statfs_t) (syscall.Errno, bool) {
 	if !handled || errno != 0 {
 		return errno, handled
 	}
+	var kbuf syscall.Statfs_t
 	if f, ok := entry.backend.(*dstFile); ok {
 		f.coarseOp(false, false)
 		dstCoarseRecord(dstCoarseNamespaceForHost(entry.host), false)
-		if err := f.enter(); err != nil {
-			return dstFDErr(err), true
+		errno = func() syscall.Errno {
+			if err := f.enter(); err != nil {
+				return dstFDErr(err)
+			}
+			defer f.leave()
+			if buf == nil {
+				return syscall.EFAULT
+			}
+			sb := f.node.sb
+			if f.mnt != nil && f.mnt.sb != nil {
+				sb = f.mnt.sb
+			}
+			sb.recordCapDepLocked(false)
+			return dstFillSuperblockStatfsLocked(&kbuf, entry.host, f.mnt, sb)
+		}()
+		if errno != 0 {
+			return errno, true
 		}
-		defer f.leave()
-		if buf == nil {
-			return syscall.EFAULT, true
-		}
-		dstCoarseRecord(uintptr(unsafe.Pointer(f.disk)), false)
-		dstFillTreeStatfsLocked(buf, entry.host, f.disk)
+		*buf = kbuf
 		return 0, true
 	}
 	if _, err := entry.backend.stat(); err != nil {
 		return dstFDErr(err), true
 	}
+	dstCoarseRecord(dstCoarseNamespaceForHost(entry.host), false)
 	if buf == nil {
 		return syscall.EFAULT, true
 	}
-	dstFillProcStatfs(buf)
+	var mnt *dstVFSMount
+	if pf, ok := entry.backend.(*dstProcFile); ok {
+		pf.mu.Lock()
+		mnt = pf.mnt
+		pf.mu.Unlock()
+	}
+	dstFS.mu.Lock()
+	dstFillProcStatfsLocked(&kbuf, mnt)
+	dstFS.mu.Unlock()
+	*buf = kbuf
 	return 0, true
 }

@@ -530,6 +530,13 @@ func (e *dstPipeEnd) setDeadline(rd, wd bool, t time.Time) error {
 	return nil
 }
 
+func (e *dstPipeEnd) coarseCloseDep() {
+	if dstFSActive() && dstInSimBubble() {
+		dstCoarseDep(uintptr(unsafe.Pointer(e.p)), true)
+		dstCoarseRecord(uintptr(unsafe.Pointer(&e.closeSync)), true)
+	}
+}
+
 // closeFile closes this end. Unlike every other operation it is NOT fenced
 // outside the pipe's run: Close must always work (defers, finalizers — the
 // File finalizer runs it, possibly outside any bubble). It only flips state
@@ -537,11 +544,6 @@ func (e *dstPipeEnd) setDeadline(rd, wd bool, t time.Time) error {
 // no waiter can exist (the run's goroutines are gone with its bubble).
 func (e *dstPipeEnd) closeFile() error {
 	p := e.p
-	pipeID := uintptr(unsafe.Pointer(p))
-	if dstFSActive() && dstInSimBubble() {
-		dstCoarseDep(pipeID, true)
-		dstCoarseRecord(uintptr(unsafe.Pointer(&e.closeSync)), true)
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if e.ownClosed() {

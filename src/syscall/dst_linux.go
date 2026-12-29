@@ -24,10 +24,14 @@ const dstVirtualSockFDCount = 1 << 20
 type dstStatfsHook func(path string, buf *Statfs_t) (err Errno, handled bool)
 type dstFstatfsHook func(fd int, buf *Statfs_t) (err Errno, handled bool)
 type dstOFDFlockHook func(fd int, cmd int, lk *Flock_t) (err Errno, handled bool)
+type dstMountHook func(source string, hasSrc bool, target string, fstype string, hasFS bool, flags uintptr, data string) (err Errno, handled bool)
+type dstUmount2Hook func(target string, flags int) (err Errno, handled bool)
 
 var dstStatfsHookFn dstStatfsHook
 var dstFstatfsHookFn dstFstatfsHook
 var dstOFDFlockHookFn dstOFDFlockHook
+var dstMountHookFn dstMountHook
+var dstUmount2HookFn dstUmount2Hook
 
 //go:linkname dstSetStatfsHook
 func dstSetStatfsHook(fn dstStatfsHook) { dstStatfsHookFn = fn }
@@ -37,6 +41,12 @@ func dstSetFstatfsHook(fn dstFstatfsHook) { dstFstatfsHookFn = fn }
 
 //go:linkname dstSetOFDFlockHook
 func dstSetOFDFlockHook(fn dstOFDFlockHook) { dstOFDFlockHookFn = fn }
+
+//go:linkname dstSetMountHook
+func dstSetMountHook(fn dstMountHook) { dstMountHookFn = fn }
+
+//go:linkname dstSetUmount2Hook
+func dstSetUmount2Hook(fn dstUmount2Hook) { dstUmount2HookFn = fn }
 
 func dstTryStatfs(path string, buf *Statfs_t) (err Errno, handled bool) {
 	if !dstHookActive() || dstStatfsHookFn == nil {
@@ -57,6 +67,20 @@ func dstTryOFDFlock(fd int, cmd int, lk *Flock_t) (err Errno, handled bool) {
 		return 0, false
 	}
 	return dstOFDFlockHookFn(fd, cmd, lk)
+}
+
+func dstTryMount(source string, hasSrc bool, target string, fstype string, hasFS bool, flags uintptr, data string) (err Errno, handled bool) {
+	if !dstHookActive() || dstMountHookFn == nil {
+		return 0, false
+	}
+	return dstMountHookFn(source, hasSrc, target, fstype, hasFS, flags, data)
+}
+
+func dstTryUmount2(target string, flags int) (err Errno, handled bool) {
+	if !dstHookActive() || dstUmount2HookFn == nil {
+		return 0, false
+	}
+	return dstUmount2HookFn(target, flags)
 }
 
 // dstSyscallHostClose reports whether a bubble goroutine is closing a real

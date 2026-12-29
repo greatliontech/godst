@@ -42,8 +42,12 @@ func dstRestoreHostDiskFor(host uint32) {
 	// The working directories of the host's processes (including host root slot 0)
 	// live in the dead kernel's task structs and vanish on power loss even if the
 	// host never instantiated its disk tree.
-	for key := range dstFS.cwds {
+	for key, cwd := range dstFS.cwds {
 		if key[0] == host {
+			cwd.mnt.dropCwdRefLocked()
+			if cwd.dentry != nil && cwd.dentry.node != nil && cwd.dentry.node.openFiles > 0 {
+				cwd.dentry.node.openFiles--
+			}
 			delete(dstFS.cwds, key)
 		}
 	}
@@ -66,24 +70,28 @@ func dstRestoreHostDiskFor(host uint32) {
 	// durable walk rebuilds them from surviving syncedEntries edges, then
 	// reclaim any regular file on this disk that no longer survives on the
 	// platter (closeHostFilesFor already dropped openFiles and liveMaps).
-	seenDirs := make(map[*dstFSNode]bool)
-	var zeroDirs func(d *dstFSNode)
-	zeroDirs = func(d *dstFSNode) {
-		if d == nil || !d.isDir || seenDirs[d] {
+	seenNodes := make(map[*dstFSNode]bool)
+	var zeroNodes func(d *dstFSNode)
+	zeroNodes = func(d *dstFSNode) {
+		if d == nil || seenNodes[d] {
 			return
 		}
-		seenDirs[d] = true
+		seenNodes[d] = true
+		d.mountRefs = 0
+		d.dentries = nil
+		if !d.isDir {
+			return
+		}
 		d.durableRefs = 0
 		d.dirLinks = 0
-		d.dentries = nil
 		for _, c := range d.entries {
-			zeroDirs(c)
+			zeroNodes(c)
 		}
 		for _, c := range d.syncedEntries {
-			zeroDirs(c)
+			zeroNodes(c)
 		}
 	}
-	zeroDirs(disk.root)
+	zeroNodes(disk.root)
 	disk.root.durableRefs = 1
 	disk.root.dirLinks = 1
 	disk.rootDentry = &dstFSDentry{node: disk.root, name: "/"}
@@ -91,9 +99,12 @@ func dstRestoreHostDiskFor(host uint32) {
 		if n.disk == disk {
 			n.nlink = 0
 			n.durableRefs = 0
+			n.mountRefs = 0
+			n.dentries = nil
 		}
 	}
 	dstRestoreNodeLocked(disk.root, make(map[*dstFSNode]bool), make(map[*dstFSNode]bool))
+	disk.initMountsLocked()
 	for i := len(dstFS.backed) - 1; i >= 0; i-- {
 		if n := dstFS.backed[i]; n.disk == disk {
 			dstNodeMaybeReleaseLocked(n)
@@ -247,6 +258,8 @@ func dstRestoreNodeLocked(node *dstFSNode, restored, ancestors map[*dstFSNode]bo
 //
 //go:linkname dstCloseHostFilesFor
 func dstCloseHostFilesFor(host uint32) {
+	dstKernelSectionEnter()
+	defer dstKernelSectionExit()
 	dstFutexTeardownHost(host)
 	if !dstFSActive() {
 		return

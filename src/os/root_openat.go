@@ -37,22 +37,16 @@ type root struct {
 
 func (r *root) Close() error {
 	if dstSimEnabled {
-		if dstRootOf(r) != nil {
-			dstUnregisterRoot(r)
+		if dr := dstRootOf(r); dr != nil {
+			return dstRootClose(r, dr)
 		} else if dstFenceActive() && !dstHostIOActive() {
 			return &PathError{Op: "close", Path: r.name, Err: dstErrUnsupportedFS}
 		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if dstSimEnabled {
-		if !r.closed && r.refs == 0 && dstRootOf(r) == nil {
-			syscall.Close(r.fd)
-		}
-	} else {
-		if !r.closed && r.refs == 0 {
-			syscall.Close(r.fd)
-		}
+	if !r.closed && r.refs == 0 {
+		syscall.Close(r.fd)
 	}
 	r.closed = true
 	runtime.SetFinalizer(r, nil) // no need for a finalizer any more
@@ -76,14 +70,8 @@ func (r *root) decref() {
 		panic("bad Root refcount")
 	}
 	r.refs--
-	if dstSimEnabled {
-		if r.closed && r.refs == 0 && dstRootOf(r) == nil {
-			syscall.Close(r.fd)
-		}
-	} else {
-		if r.closed && r.refs == 0 {
-			syscall.Close(r.fd)
-		}
+	if r.closed && r.refs == 0 {
+		syscall.Close(r.fd)
 	}
 }
 
