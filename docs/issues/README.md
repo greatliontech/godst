@@ -47,6 +47,22 @@ resolved entry is deleted.
   `simulation.SignalProcess` and namespace-scoped `syscall.Kill(pid, sig)` for
   graceful `SIGTERM`/`SIGINT`/`SIGHUP` drain vs. `SIGKILL`/`CrashHost` races.
   See [virtual-process-signals.md](virtual-process-signals.md).
+- **simulated `/dev/fuse` character device and Linux FUSE wire-protocol bridge (`hanwen/go-fuse/v2` `DirectMount`, async `FUSE_RELEASE` vs. `Unmount` `EBUSY`, `CrashProcess -> ECONNABORTED` / `ENOTCONN`)** —
+  Lands: pending feature (`godst` simulated-FUSE track; builds on the POSIX VFS
+  `(vfsmount, dentry)` mount table, `dstMountBackend` seam, `SYS_MOUNT` /
+  `SYS_UMOUNT2`, `/proc/self/mounts` + `mountinfo`, virtual FDs +
+  `(*os.File).SyscallConn()`, `SYS_OPENAT2`, `SYS_GETDENTS64`, `xattrs`, and
+  special VFS nodes). Models `/dev/fuse` (`S_IFCHR`, `10:229`) and the
+  `<linux/fuse.h>` `7.x` binary request/reply protocol (negotiating `FUSE_INIT`
+  at `7.12` to keep `go-fuse/v2/splice`'s process-global singletons inert across
+  DPOR and multi-host runs, dropping `dstFS.mu` across blocking upcalls, waking
+  `/dev/fuse` readers with `ENODEV` on unmount, and handling `/dev/fuse`
+  `SYS_IOCTL` + `FUSE_POLL`) so unmodified `hanwen/go-fuse/v2` servers (`ocifs`
+  read-only and writable mounts) run deterministically inside
+  `testing/simulation` bubbles, including async `FUSE_RELEASE`/`FUSE_RELEASEDIR`
+  holding `vfsmount` refcounts across `close(fd)` under DPOR and server
+  `CrashProcess -> ECONNABORTED / ENOTCONN` recovery via `MNT_DETACH`. See
+  [simulated-fuse.md](simulated-fuse.md).
 - **simulated local IPC (`AF_UNIX` `unix` / `unixpacket` / `unixgram`, named FIFO `S_IFIFO` stream I/O, and pipe virtual FDs)** —
   Lands: pending feature (`godst` local-IPC track; builds on POSIX VFS `S_IFSOCK`
   and `S_IFIFO` inodes and virtual FDs). Models stream, seqpacket, and datagram

@@ -8,7 +8,7 @@ requires distinct hostnames or chroot trees on a shared host filesystem
 
 A single Go runtime shares one address space and cannot `fork(2)` or `clone(2)`
 real OS processes inside a deterministic `synctest` bubble (`os/exec` and
-`syscall.Unshare` / `Setns` / `Mount` are fenced by design; `design.md`). Instead,
+`syscall.Unshare` / `Setns` / `Chroot` are fenced by design; `design.md`). Instead,
 `godst` already models the **observable resource boundaries** that Linux namespaces
 provide:
 
@@ -27,10 +27,12 @@ Therefore:
 - **Co-pod sidecar containers sharing a host volume and network** while isolated in
   PID visibility are already modeled via co-located `ProcessWith` declarations on
   one `Host` using distinct `ProcessConfig.PIDNamespace` values.
-- Simulating imperative `unix.Unshare`, `unix.Setns`, or `unix.Mount` syscalls inside
-  one Go process would add substantial VFS mount-propagation complexity while serving
-  container runtimes (`runc`/`kubelet`) rather than distributed systems under test,
-  and remains deliberately out of scope.
+- Simulating imperative `unix.Unshare`, `unix.Setns`, or `unix.Chroot` syscalls
+  (and per-process mount-namespace / peer-group propagation) inside one Go process
+  would add substantial namespace-cloning complexity while serving container
+  runtimes (`runc`/`kubelet`) rather than distributed systems under test, and
+  remains deliberately out of scope (per-host VFS mount tables are modeled at the
+  enclosing `Host` boundary).
 
 ## Additive scope if triggered
 
