@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // ---------------------------------------------------------------------------
@@ -35,6 +36,8 @@ func statKind(fi os.FileInfo) string {
 		return "c"
 	case m&os.ModeNamedPipe != 0:
 		return "p"
+	case m&os.ModeSocket != 0:
+		return "S"
 	case m.IsRegular():
 		return "f"
 	default:
@@ -688,6 +691,10 @@ func fsReadDir(rel string) op {
 					kind = "d"
 				} else if e.Type()&os.ModeSymlink != 0 {
 					kind = "L"
+				} else if e.Type()&os.ModeNamedPipe != 0 {
+					kind = "p"
+				} else if e.Type()&os.ModeSocket != 0 {
+					kind = "S"
 				}
 				parts[i] = e.Name() + ":" + kind
 			}
@@ -979,6 +986,364 @@ func fsDevNullStat() op {
 	}
 }
 
+func rawSetxattrPath(path, attr string, val []byte, flags int, nofollow bool) error {
+	p0, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return err
+	}
+	p1, err := syscall.BytePtrFromString(attr)
+	if err != nil {
+		return err
+	}
+	var p2 uintptr
+	if len(val) > 0 {
+		p2 = uintptr(unsafe.Pointer(&val[0]))
+	}
+	trap := uintptr(syscall.SYS_SETXATTR)
+	if nofollow {
+		trap = syscall.SYS_LSETXATTR
+	}
+	_, _, e := syscall.Syscall6(trap, uintptr(unsafe.Pointer(p0)), uintptr(unsafe.Pointer(p1)), p2, uintptr(len(val)), uintptr(flags), 0)
+	if e != 0 {
+		return e
+	}
+	return nil
+}
+
+func rawFsetxattrFD(fd int, attr string, val []byte, flags int) error {
+	p1, err := syscall.BytePtrFromString(attr)
+	if err != nil {
+		return err
+	}
+	var p2 uintptr
+	if len(val) > 0 {
+		p2 = uintptr(unsafe.Pointer(&val[0]))
+	}
+	_, _, e := syscall.Syscall6(syscall.SYS_FSETXATTR, uintptr(fd), uintptr(unsafe.Pointer(p1)), p2, uintptr(len(val)), uintptr(flags), 0)
+	if e != 0 {
+		return e
+	}
+	return nil
+}
+
+func rawGetxattrPath(path, attr string, dest []byte, size int, nofollow bool) (int, error) {
+	p0, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return 0, err
+	}
+	p1, err := syscall.BytePtrFromString(attr)
+	if err != nil {
+		return 0, err
+	}
+	var p2 uintptr
+	if len(dest) > 0 {
+		p2 = uintptr(unsafe.Pointer(&dest[0]))
+	}
+	trap := uintptr(syscall.SYS_GETXATTR)
+	if nofollow {
+		trap = syscall.SYS_LGETXATTR
+	}
+	r0, _, e := syscall.Syscall6(trap, uintptr(unsafe.Pointer(p0)), uintptr(unsafe.Pointer(p1)), p2, uintptr(size), 0, 0)
+	if e != 0 {
+		return 0, e
+	}
+	return int(r0), nil
+}
+
+func rawFgetxattrFD(fd int, attr string, dest []byte, size int) (int, error) {
+	p1, err := syscall.BytePtrFromString(attr)
+	if err != nil {
+		return 0, err
+	}
+	var p2 uintptr
+	if len(dest) > 0 {
+		p2 = uintptr(unsafe.Pointer(&dest[0]))
+	}
+	r0, _, e := syscall.Syscall6(syscall.SYS_FGETXATTR, uintptr(fd), uintptr(unsafe.Pointer(p1)), p2, uintptr(size), 0, 0)
+	if e != 0 {
+		return 0, e
+	}
+	return int(r0), nil
+}
+
+func rawListxattrPath(path string, dest []byte, size int, nofollow bool) (int, error) {
+	p0, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return 0, err
+	}
+	var p1 uintptr
+	if len(dest) > 0 {
+		p1 = uintptr(unsafe.Pointer(&dest[0]))
+	}
+	trap := uintptr(syscall.SYS_LISTXATTR)
+	if nofollow {
+		trap = syscall.SYS_LLISTXATTR
+	}
+	r0, _, e := syscall.Syscall(trap, uintptr(unsafe.Pointer(p0)), p1, uintptr(size))
+	if e != 0 {
+		return 0, e
+	}
+	return int(r0), nil
+}
+
+func rawFlistxattrFD(fd int, dest []byte, size int) (int, error) {
+	var p1 uintptr
+	if len(dest) > 0 {
+		p1 = uintptr(unsafe.Pointer(&dest[0]))
+	}
+	r0, _, e := syscall.Syscall(syscall.SYS_FLISTXATTR, uintptr(fd), p1, uintptr(size))
+	if e != 0 {
+		return 0, e
+	}
+	return int(r0), nil
+}
+
+func rawRemovexattrPath(path, attr string, nofollow bool) error {
+	p0, err := syscall.BytePtrFromString(path)
+	if err != nil {
+		return err
+	}
+	p1, err := syscall.BytePtrFromString(attr)
+	if err != nil {
+		return err
+	}
+	trap := uintptr(syscall.SYS_REMOVEXATTR)
+	if nofollow {
+		trap = syscall.SYS_LREMOVEXATTR
+	}
+	_, _, e := syscall.Syscall(trap, uintptr(unsafe.Pointer(p0)), uintptr(unsafe.Pointer(p1)), 0)
+	if e != 0 {
+		return e
+	}
+	return nil
+}
+
+func rawFremovexattrFD(fd int, attr string) error {
+	p1, err := syscall.BytePtrFromString(attr)
+	if err != nil {
+		return err
+	}
+	_, _, e := syscall.Syscall(syscall.SYS_FREMOVEXATTR, uintptr(fd), uintptr(unsafe.Pointer(p1)), 0)
+	if e != 0 {
+		return e
+	}
+	return nil
+}
+
+func normalizeUserXattrList(raw []byte) string {
+	var names []string
+	for len(raw) > 0 {
+		idx := 0
+		for idx < len(raw) && raw[idx] != 0 {
+			idx++
+		}
+		name := string(raw[:idx])
+		if strings.HasPrefix(name, "user.") {
+			names = append(names, name)
+		}
+		if idx < len(raw) {
+			raw = raw[idx+1:]
+		} else {
+			break
+		}
+	}
+	sort.Strings(names)
+	return strings.Join(names, ",")
+}
+
+func fsSetxattr(rel, attr string, val []byte, flags int, nofollow bool) op {
+	fn := "setxattr"
+	if nofollow {
+		fn = "lsetxattr"
+	}
+	return op{
+		name: fmt.Sprintf("%s(%q, %q, %dB, %#x)", fn, rel, attr, len(val), flags),
+		run: func(w *world) outcome {
+			return outcome{Err: errClass(rawSetxattrPath(w.path(rel), attr, val, flags, nofollow)), N: -1}
+		},
+	}
+}
+
+func fsFsetxattr(slot int, attr string, val []byte, flags int) op {
+	return op{
+		name: fmt.Sprintf("fsetxattr(slot %d, %q, %dB, %#x)", slot, attr, len(val), flags),
+		run: func(w *world) outcome {
+			f := slotFile(w, slot)
+			if f == nil {
+				return outcome{Err: nilSlot, N: -1}
+			}
+			return outcome{Err: errClass(rawFsetxattrFD(int(f.Fd()), attr, val, flags)), N: -1}
+		},
+	}
+}
+
+func fsGetxattr(rel, attr string, bufLen int, nofollow bool) op {
+	fn := "getxattr"
+	if nofollow {
+		fn = "lgetxattr"
+	}
+	return op{
+		name: fmt.Sprintf("%s(%q, %q, buf=%d)", fn, rel, attr, bufLen),
+		run: func(w *world) outcome {
+			var buf []byte
+			if bufLen > 0 {
+				buf = make([]byte, bufLen)
+			}
+			n, err := rawGetxattrPath(w.path(rel), attr, buf, bufLen, nofollow)
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			state := ""
+			if bufLen > 0 {
+				state = contentHash(buf[:n])
+			}
+			return outcome{N: n, State: state}
+		},
+	}
+}
+
+func fsFgetxattr(slot int, attr string, bufLen int) op {
+	return op{
+		name: fmt.Sprintf("fgetxattr(slot %d, %q, buf=%d)", slot, attr, bufLen),
+		run: func(w *world) outcome {
+			f := slotFile(w, slot)
+			if f == nil {
+				return outcome{Err: nilSlot, N: -1}
+			}
+			var buf []byte
+			if bufLen > 0 {
+				buf = make([]byte, bufLen)
+			}
+			n, err := rawFgetxattrFD(int(f.Fd()), attr, buf, bufLen)
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			state := ""
+			if bufLen > 0 {
+				state = contentHash(buf[:n])
+			}
+			return outcome{N: n, State: state}
+		},
+	}
+}
+
+func fsListxattr(rel string, nofollow bool) op {
+	fn := "listxattr"
+	if nofollow {
+		fn = "llistxattr"
+	}
+	return op{
+		name: fmt.Sprintf("%s(%q)", fn, rel),
+		run: func(w *world) outcome {
+			buf := make([]byte, 4096)
+			n, err := rawListxattrPath(w.path(rel), buf, len(buf), nofollow)
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			return outcome{N: -1, State: normalizeUserXattrList(buf[:n])}
+		},
+	}
+}
+
+func fsFlistxattr(slot int) op {
+	return op{
+		name: fmt.Sprintf("flistxattr(slot %d)", slot),
+		run: func(w *world) outcome {
+			f := slotFile(w, slot)
+			if f == nil {
+				return outcome{Err: nilSlot, N: -1}
+			}
+			buf := make([]byte, 4096)
+			n, err := rawFlistxattrFD(int(f.Fd()), buf, len(buf))
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			return outcome{N: -1, State: normalizeUserXattrList(buf[:n])}
+		},
+	}
+}
+
+func fsRemovexattr(rel, attr string, nofollow bool) op {
+	fn := "removexattr"
+	if nofollow {
+		fn = "lremovexattr"
+	}
+	return op{
+		name: fmt.Sprintf("%s(%q, %q)", fn, rel, attr),
+		run: func(w *world) outcome {
+			return outcome{Err: errClass(rawRemovexattrPath(w.path(rel), attr, nofollow)), N: -1}
+		},
+	}
+}
+
+func fsFremovexattr(slot int, attr string) op {
+	return op{
+		name: fmt.Sprintf("fremovexattr(slot %d, %q)", slot, attr),
+		run: func(w *world) outcome {
+			f := slotFile(w, slot)
+			if f == nil {
+				return outcome{Err: nilSlot, N: -1}
+			}
+			return outcome{Err: errClass(rawFremovexattrFD(int(f.Fd()), attr)), N: -1}
+		},
+	}
+}
+
+func fsPosixACLGetProbe(rel string) op {
+	return op{
+		name: fmt.Sprintf("posix-acl-get(%q)", rel),
+		run: func(w *world) outcome {
+			_, err := rawGetxattrPath(w.path(rel), "system.posix_acl_access", nil, 0, false)
+			return outcome{Err: errClass(err), N: -1}
+		},
+	}
+}
+
+func fsSockUserXattrProbe(rel string) op {
+	return op{
+		name: fmt.Sprintf("sock-user-xattr(%q)", rel),
+		run: func(w *world) outcome {
+			p := w.path(rel)
+			setErr := errClass(rawSetxattrPath(p, "user.k", []byte("val"), 0, true))
+			buf := make([]byte, 16)
+			n, gerr := rawGetxattrPath(p, "user.k", buf, len(buf), true)
+			getPart := errClass(gerr)
+			if gerr == nil {
+				getPart = fmt.Sprintf("%d:%s", n, string(buf[:n]))
+			}
+			if gerr == nil {
+				// Restore state when host permitted setxattr.
+				rmErr := errClass(rawRemovexattrPath(p, "user.k", true))
+				return outcome{N: -1, State: fmt.Sprintf("set=%s get=%s rm=%s", setErr, getPart, rmErr)}
+			}
+			rmErr := errClass(rawRemovexattrPath(p, "user.k", true))
+			return outcome{N: -1, State: fmt.Sprintf("set=%s get=%s rm=%s", setErr, getPart, rmErr)}
+		},
+	}
+}
+
+func fsMknod(rel string, mode uint32, dev int) op {
+	return op{
+		name: fmt.Sprintf("mknod(%q, %#o, %#x)", rel, mode, dev),
+		run: func(w *world) outcome {
+			return outcome{Err: errClass(syscall.Mknod(w.path(rel), mode, dev)), N: -1}
+		},
+	}
+}
+
+func fsMknodat(dirSlot int, rel string, mode uint32, dev int) op {
+	return op{
+		name: fmt.Sprintf("mknodat(slot %d, %q, %#o, %#x)", dirSlot, rel, mode, dev),
+		run: func(w *world) outcome {
+			f := slotFile(w, dirSlot)
+			if f == nil {
+				return outcome{Err: nilSlot, N: -1}
+			}
+			return outcome{Err: errClass(syscall.Mknodat(int(f.Fd()), rel, mode, dev)), N: -1}
+		},
+	}
+}
+
 // ---------------------------------------------------------------------------
 // The filesystem allowlist: exactly the divergences the spec records.
 
@@ -989,6 +1354,33 @@ var chtimesOmitMissingHostSucceeds = sync.OnceValue(func() bool {
 	}
 	defer os.RemoveAll(dir)
 	return os.Chtimes(dir+"/missing", time.Time{}, time.Time{}) == nil
+})
+
+var sockUserXattrHostSupported = sync.OnceValue(func() bool {
+	dir, err := os.MkdirTemp("", "conformance-sock-xattr")
+	if err != nil {
+		return false
+	}
+	defer os.RemoveAll(dir)
+	p := dir + "/s"
+	if err := syscall.Mknod(p, syscall.S_IFSOCK|0o600, 0); err != nil {
+		return false
+	}
+	return rawSetxattrPath(p, "user.probe", []byte("ok"), 0, true) == nil
+})
+
+var posixACLHostEnabled = sync.OnceValue(func() bool {
+	dir, err := os.MkdirTemp("", "conformance-posix-acl")
+	if err != nil {
+		return false
+	}
+	defer os.RemoveAll(dir)
+	p := dir + "/f"
+	if err := os.WriteFile(p, nil, 0o600); err != nil {
+		return false
+	}
+	_, err = rawGetxattrPath(p, "system.posix_acl_access", nil, 0, false)
+	return err == syscall.ENODATA
 })
 
 func fsAllowlist() []allowEntry {
@@ -1042,8 +1434,37 @@ func fsAllowlist() []allowEntry {
 			key:  "fs-rawfd-fence-loud",
 			cite: `design.md §In-memory deterministic filesystem (the virtual-fd paragraph): "Fd() on a CLOSED simulated file reports -1 ... so a raw syscall naming that -1 meets the raw boundary's fence (the loud unsupported refusal) where the host kernel answers EBADF for a closed real descriptor: a deliberate loud-refusal divergence"`,
 			match: func(o op, host, sim outcome) bool {
-				return (strings.HasPrefix(o.name, "fdatasync-") || strings.HasPrefix(o.name, "flock(") || strings.HasPrefix(o.name, "ofdflock(")) &&
+				return (strings.HasPrefix(o.name, "fdatasync-") ||
+					strings.HasPrefix(o.name, "flock(") ||
+					strings.HasPrefix(o.name, "ofdflock(") ||
+					strings.HasPrefix(o.name, "fsetxattr(") ||
+					strings.HasPrefix(o.name, "fgetxattr(") ||
+					strings.HasPrefix(o.name, "flistxattr(") ||
+					strings.HasPrefix(o.name, "fremovexattr(") ||
+					strings.HasPrefix(o.name, "mknodat(")) &&
 					host.Err == "errno:EBADF" && sim.Err == "panic:dst-unsupported"
+			},
+		},
+		{
+			key:        "fs-sock-user-xattr",
+			cite:       `Linux >= 6.13 permits user.* xattrs on S_IFSOCK whereas simulated VFS enforces pre-6.13 / container-FS !S_ISREG && !S_ISDIR user.* EPERM/ENODATA stand-in semantics`,
+			applicable: func() bool { return sockUserXattrHostSupported() },
+			match: func(o op, host, sim outcome) bool {
+				return strings.HasPrefix(o.name, "sock-user-xattr(") &&
+					host.Err == "" && sim.Err == "" &&
+					host.State == "set= get=3:val rm=" &&
+					sim.State == "set=errno:EPERM get=errno:ENODATA rm=errno:EPERM"
+			},
+		},
+		{
+			key:        "fs-posix-acl-unmodeled",
+			cite:       `POSIX ACL xattr handlers (system.posix_acl_access / system.posix_acl_default) are not modeled: ACL-enabled host filesystems return ENODATA when absent whereas simulated VFS returns EOPNOTSUPP across system.*`,
+			applicable: func() bool { return posixACLHostEnabled() },
+			match: func(o op, host, sim outcome) bool {
+				return strings.HasPrefix(o.name, "posix-acl-get(") &&
+					host.N == -1 && sim.N == -1 &&
+					host.State == "" && sim.State == "" &&
+					host.Err == "errno:ENODATA" && sim.Err == "errno:EOPNOTSUPP"
 			},
 		},
 		{
@@ -1488,6 +1909,71 @@ func fsCoverageOps() []op {
 	add(fsRead(wo2, 1)) // EBADF ahead of the device EOF
 	add(fsClose(wo2))
 
+	// Extended-attribute and mknod/mknodat special-node ladder.
+	add(fsSetxattr("f1", "user.alpha", []byte("one"), 0x1, false))      // XATTR_CREATE
+	add(fsSetxattr("f1", "user.alpha", []byte("dup"), 0x1, false))      // EEXIST
+	add(fsSetxattr("f1", "user.missing", []byte("x"), 0x2, false))      // XATTR_REPLACE -> ENODATA
+	add(fsSetxattr("f1", "user.alpha", []byte("updated"), 0x2, false))  // XATTR_REPLACE
+	add(fsFsetxattr(f1, "user.beta", []byte{}, 0))                      // 0-byte value via fd
+	add(fsSetxattr("f1", "user.badflag", []byte("x"), 0x4, false))      // EINVAL
+	add(fsSetxattr("f1", "", []byte("x"), 0, false))                    // ERANGE
+	add(fsSetxattr("f1", "user.", []byte("x"), 0, false))               // EINVAL
+	add(fsSetxattr("f1", "system.k", []byte("x"), 0, false))            // EOPNOTSUPP
+	add(fsGetxattr("f1", "system.k", 8, false))                         // EOPNOTSUPP
+	add(fsRemovexattr("f1", "system.k", false))                         // EOPNOTSUPP
+	add(fsPosixACLGetProbe("f1"))                                       // host ENODATA (if ACL enabled) vs sim EOPNOTSUPP
+	add(fsSetxattr("f1", "other.ns", []byte("x"), 0, false))            // EOPNOTSUPP
+	add(fsGetxattr("f1", "user.alpha", 0, false))                       // size=0 length probe
+	add(fsGetxattr("f1", "user.alpha", 3, false))                       // ERANGE
+	add(fsGetxattr("f1", "user.alpha", 16, false))                      // read value
+	add(fsFgetxattr(f1, "user.beta", 8))                                // 0-byte read
+	add(fsListxattr("f1", false))
+	add(fsFlistxattr(f1))
+	add(fsRemovexattr("f1", "user.alpha", false))
+	add(fsRemovexattr("f1", "user.alpha", false)) // ENODATA
+	add(fsFremovexattr(f1, "user.beta"))
+	add(fsSymlink("f1", "sx_f1"))
+	add(fsSetxattr("sx_f1", "user.sym", []byte("v"), 0, true))  // lsetxattr on symlink -> EPERM
+	add(fsGetxattr("sx_f1", "user.sym", 8, true))               // lgetxattr on symlink -> ENODATA
+	add(fsSetxattr("sx_f1", "user.via", []byte("ok"), 0, false)) // follows symlink to f1
+	add(fsFgetxattr(f1, "user.via", 8))
+	add(fsRemovexattr("f1", "user.via", false))
+	add(fsRemove("sx_f1"))
+
+	add(fsMknod("sp_fifo", syscall.S_IFIFO|0o600, 0))
+	add(fsLstat("sp_fifo", false))
+	add(fsLstatSys("sp_fifo"))
+	add(fsSetxattr("sp_fifo", "user.k", []byte("v"), 0, true)) // EPERM on FIFO
+	add(fsGetxattr("sp_fifo", "user.k", 8, true))              // ENODATA on FIFO
+	add(fsListxattr("sp_fifo", true))
+	add(fsTruncateName("sp_fifo", 0)) // EINVAL
+
+	mknodDir := track(fsOpen("d1", os.O_RDONLY, 0, true))
+	add(fsMknodat(mknodDir, "sp_sock", syscall.S_IFSOCK|0o600, 0))
+	add(fsMknodat(mknodDir, "sp_reg", syscall.S_IFREG|0o600, 0))
+	add(fsClose(mknodDir))
+	add(fsMknodat(mknodDir, "closed_rel", syscall.S_IFIFO|0o600, 0)) // closed-fd fence
+	add(fsFsetxattr(mknodDir, "user.closed", []byte("v"), 0))        // closed-fd fence
+	add(fsLstat("d1/sp_sock", false))
+	add(fsLstatSys("d1/sp_sock"))
+	add(fsLstat("d1/sp_reg", false))
+	add(fsOpenProbe("open-sock-enxio", "d1/sp_sock", os.O_RDONLY)) // ENXIO
+	add(fsOpenProbe("open-sock-dir", "d1/sp_sock", os.O_RDONLY|syscall.O_DIRECTORY))
+	add(fsOpen("d1/sp_sock", os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600, false))
+	add(fsSockUserXattrProbe("d1/sp_sock"))
+	add(fsMknod("bad_dir_mknod", syscall.S_IFDIR|0o755, 0))     // EPERM
+	add(fsMknod("bad_ifmt_mknod", syscall.S_IFLNK|0o777, 0))    // EINVAL
+	if !hostIsRoot {
+		add(fsSetxattr("f1", "security.k", []byte("v"), 0, false)) // EPERM
+		add(fsSetxattr("f1", "trusted.k", []byte("v"), 0, false))  // EPERM
+		add(fsGetxattr("f1", "trusted.k", 8, false))               // ENODATA
+		add(fsMknod("sp_chr", syscall.S_IFCHR|0o600, 1<<8|3))      // EPERM
+		add(fsMknod("sp_blk", syscall.S_IFBLK|0o600, 8<<8|0))      // EPERM
+	}
+	add(fsRemove("sp_fifo"))
+	add(fsRemove("d1/sp_sock"))
+	add(fsRemove("d1/sp_reg"))
+
 	// Close the ladder's remaining open handles: the random grammar
 	// inherits the ladder slots as closed placeholders.
 	add(fsClose(f1))
@@ -1862,7 +2348,7 @@ func (g *fsGen) step() {
 		} else {
 			g.add(fsTruncateName(fsPathPool[idx], int64(g.rng.IntN(512))))
 		}
-	case r < 96: // sync family
+	case r < 94: // sync family
 		if len(g.slots) == 0 {
 			return
 		}
@@ -1875,6 +2361,54 @@ func (g *fsGen) step() {
 			g.add(fsFdatasync("fdatasync-dir", s))
 		} else {
 			g.add(fsFdatasync("fdatasync-file", s))
+		}
+	case r < 96: // random xattr + special-node (S_IFIFO / S_IFSOCK) burst
+		if g.rng.IntN(2) == 0 {
+			idx := g.pick()
+			rel := fsPathPool[idx]
+			attrs := []string{"user.g0", "user.g1", "user.", "system.k", "other.ns"}
+			attr := attrs[g.rng.IntN(len(attrs))]
+			flags := []int{0, 0x1, 0x2}
+			flag := flags[g.rng.IntN(len(flags))]
+			nofollow := g.rng.IntN(2) == 0
+			payload := pat(g.rng.IntN(48), byte(g.rng.IntN(256)))
+			g.add(fsSetxattr(rel, attr, payload, flag, nofollow))
+			g.add(fsGetxattr(rel, attr, g.rng.IntN(64), nofollow))
+			g.add(fsListxattr(rel, nofollow))
+			if g.rng.IntN(2) == 0 {
+				g.add(fsRemovexattr(rel, attr, nofollow))
+			}
+			if len(g.slots) > 0 && g.rng.IntN(2) == 0 {
+				s := g.rng.IntN(len(g.slots))
+				if !g.slots[s].closed {
+					g.add(fsFsetxattr(s, "user.fd0", payload, 0))
+					g.add(fsFgetxattr(s, "user.fd0", 64))
+					g.add(fsFlistxattr(s))
+					if g.rng.IntN(2) == 0 {
+						g.add(fsFremovexattr(s, "user.fd0"))
+					}
+				}
+			}
+		} else {
+			perm := fsFilePerms[g.rng.IntN(len(fsFilePerms))]
+			if g.rng.IntN(2) == 0 {
+				g.add(fsMknod("_fifo1", syscall.S_IFIFO|uint32(perm), 0))
+				g.add(fsLstat("_fifo1", true))
+				g.add(fsLstatSys("_fifo1"))
+				g.add(fsSetxattr("_fifo1", "user.k", []byte("v"), 0, true))
+				g.add(fsListxattr("_fifo1", true))
+				g.add(fsTruncateName("_fifo1", 0))
+				g.add(fsChmod("_fifo1", 0o600))
+				g.add(fsLstat("_fifo1", false))
+				g.add(fsRemove("_fifo1"))
+			} else {
+				g.add(fsMknod("_sock1", syscall.S_IFSOCK|uint32(perm), 0))
+				g.add(fsLstat("_sock1", true))
+				g.add(fsLstatSys("_sock1"))
+				g.add(fsOpenProbe("open-sock-rnd", "_sock1", os.O_RDONLY))
+				g.add(fsChownSelf("_sock1", true))
+				g.add(fsRemove("_sock1"))
+			}
 		}
 	case r < 98: // random symlink burst against live pool target
 		idx := g.pick()

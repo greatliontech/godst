@@ -62,6 +62,9 @@ import (
 //go:nosplit
 //go:nocheckptr
 func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno, handled bool) {
+	if trap == ^uintptr(0) {
+		return 0, 0, false
+	}
 	if trap == SYS_MOUNT {
 		var srcp, tgtp, fsp, datap *byte
 		if a1 != 0 {
@@ -90,6 +93,119 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 			return 0, EFAULT, true
 		}
 		return dstRawUmount2(trap, (*byte)(unsafe.Pointer(a1)), flags)
+	}
+	if trap == dstSysMknod {
+		var pathp *byte
+		if a1 != 0 {
+			pathp = (*byte)(unsafe.Pointer(a1))
+		}
+		return dstRawMknodat(trap, _AT_FDCWD, true, pathp, uint32(a2), uint64(a3))
+	}
+	if trap == SYS_MKNODAT {
+		dirfd := int(int32(a1))
+		useCwd := dirfd == _AT_FDCWD
+		inVirtRange := a1 >= dstVirtualFDBase && a1 < dstVirtualFDBase+dstVirtualFDCount
+		if !useCwd && !inVirtRange && (a2 == 0 || *(*byte)(unsafe.Pointer(a2)) != '/') {
+			return 0, 0, false
+		}
+		var pathp *byte
+		if a2 != 0 {
+			pathp = (*byte)(unsafe.Pointer(a2))
+		}
+		return dstRawMknodat(trap, dirfd, useCwd, pathp, uint32(a3), uint64(a4))
+	}
+	switch trap {
+	case SYS_SETXATTR, SYS_LSETXATTR:
+		flags := int(int32(a5))
+		if flags&^0x3 != 0 {
+			return 0, EINVAL, true
+		}
+		if a2 == 0 {
+			return 0, EFAULT, true
+		}
+		var pathp, valp *byte
+		if a1 != 0 {
+			pathp = (*byte)(unsafe.Pointer(a1))
+		}
+		if a3 != 0 {
+			valp = (*byte)(unsafe.Pointer(a3))
+		}
+		return dstRawSetxattr(trap, pathp, (*byte)(unsafe.Pointer(a2)), valp, a4, flags, trap == SYS_LSETXATTR)
+	case SYS_FSETXATTR:
+		if a1 < dstVirtualFDBase || a1 >= dstVirtualFDBase+dstVirtualFDCount {
+			return 0, 0, false
+		}
+		flags := int(int32(a5))
+		if flags&^0x3 != 0 {
+			return 0, EINVAL, true
+		}
+		if a2 == 0 {
+			return 0, EFAULT, true
+		}
+		var valp *byte
+		if a3 != 0 {
+			valp = (*byte)(unsafe.Pointer(a3))
+		}
+		return dstRawFsetxattr(int(a1), (*byte)(unsafe.Pointer(a2)), valp, a4, flags)
+	case SYS_GETXATTR, SYS_LGETXATTR:
+		if a2 == 0 {
+			return 0, EFAULT, true
+		}
+		var pathp, valp *byte
+		if a1 != 0 {
+			pathp = (*byte)(unsafe.Pointer(a1))
+		}
+		if a3 != 0 {
+			valp = (*byte)(unsafe.Pointer(a3))
+		}
+		return dstRawGetxattr(trap, pathp, (*byte)(unsafe.Pointer(a2)), valp, a4, trap == SYS_LGETXATTR)
+	case SYS_FGETXATTR:
+		if a1 < dstVirtualFDBase || a1 >= dstVirtualFDBase+dstVirtualFDCount {
+			return 0, 0, false
+		}
+		if a2 == 0 {
+			return 0, EFAULT, true
+		}
+		var valp *byte
+		if a3 != 0 {
+			valp = (*byte)(unsafe.Pointer(a3))
+		}
+		return dstRawFgetxattr(int(a1), (*byte)(unsafe.Pointer(a2)), valp, a4)
+	case SYS_LISTXATTR, SYS_LLISTXATTR:
+		if a1 == 0 {
+			return 0, EFAULT, true
+		}
+		var listp *byte
+		if a2 != 0 {
+			listp = (*byte)(unsafe.Pointer(a2))
+		}
+		return dstRawListxattr(trap, (*byte)(unsafe.Pointer(a1)), listp, a3, trap == SYS_LLISTXATTR)
+	case SYS_FLISTXATTR:
+		if a1 < dstVirtualFDBase || a1 >= dstVirtualFDBase+dstVirtualFDCount {
+			return 0, 0, false
+		}
+		var listp *byte
+		if a2 != 0 {
+			listp = (*byte)(unsafe.Pointer(a2))
+		}
+		return dstRawFlistxattr(int(a1), listp, a3)
+	case SYS_REMOVEXATTR, SYS_LREMOVEXATTR:
+		if a2 == 0 {
+			return 0, EFAULT, true
+		}
+		var pathp *byte
+		if a1 != 0 {
+			pathp = (*byte)(unsafe.Pointer(a1))
+		}
+		return dstRawRemovexattr(trap, pathp, (*byte)(unsafe.Pointer(a2)), trap == SYS_LREMOVEXATTR)
+	case SYS_FREMOVEXATTR:
+		if a1 < dstVirtualFDBase || a1 >= dstVirtualFDBase+dstVirtualFDCount {
+			return 0, 0, false
+		}
+		if a2 == 0 {
+			return 0, EFAULT, true
+		}
+		return dstRawFremovexattr(int(a1), (*byte)(unsafe.Pointer(a2)))
 	}
 	if trap == dstSysRenameat2 {
 		// renameat2(olddirfd, oldpath, newdirfd, newpath, flags): only the
@@ -635,6 +751,243 @@ func dstRawUmount2(trap uintptr, tgt *byte, flags int) (r1 uintptr, err Errno, h
 		return 0, ENAMETOOLONG, true
 	}
 	if e, ok := dstTryUmount2(target, flags); ok {
+		return 0, e, true
+	}
+	dstSyscallRefuse(trap)
+	return 0, 0, true
+}
+
+const (
+	dstXattrNameMax = 255
+	dstXattrSizeMax = 65536
+)
+
+var dstSysMknod = func() uintptr {
+	switch goarch.GOARCH {
+	case "amd64":
+		return 133
+	case "386", "arm", "ppc64", "ppc64le", "s390x":
+		return 14
+	case "arm64", "riscv64":
+		return ^uintptr(0)
+	}
+	panic("dst: mknod number unknown for " + goarch.GOARCH)
+}()
+
+func dstXattrName(p *byte) (string, Errno) {
+	for n := 0; n <= dstXattrNameMax; n++ {
+		if *(*byte)(unsafe.Add(unsafe.Pointer(p), n)) == 0 {
+			if n == 0 {
+				return "", ERANGE
+			}
+			return string(unsafe.Slice(p, n)), 0
+		}
+	}
+	return "", ERANGE
+}
+
+func dstCopyXattrOut(out []byte, dstp *byte, size uintptr) (uintptr, Errno, bool) {
+	if size > dstXattrSizeMax {
+		size = dstXattrSizeMax
+	}
+	n := uintptr(len(out))
+	if size == 0 {
+		return n, 0, true
+	}
+	if n > size {
+		if size == dstXattrSizeMax {
+			return 0, E2BIG, true
+		}
+		return 0, ERANGE, true
+	}
+	if n == 0 {
+		return 0, 0, true
+	}
+	if dstp == nil {
+		return 0, EFAULT, true
+	}
+	copy(unsafe.Slice(dstp, int(n)), out)
+	return n, 0, true
+}
+
+//go:noinline
+func dstRawSetxattr(trap uintptr, pathp, namep, valp *byte, size uintptr, flags int, nofollow bool) (r1 uintptr, err Errno, handled bool) {
+	name, errno := dstXattrName(namep)
+	if errno != 0 {
+		return 0, errno, true
+	}
+	if size > dstXattrSizeMax {
+		return 0, E2BIG, true
+	}
+	var val []byte
+	if size > 0 {
+		if valp == nil {
+			return 0, EFAULT, true
+		}
+		val = make([]byte, int(size))
+		copy(val, unsafe.Slice(valp, int(size)))
+	}
+	if pathp == nil {
+		return 0, EFAULT, true
+	}
+	path, ok := dstCString(pathp)
+	if !ok {
+		return 0, ENAMETOOLONG, true
+	}
+	if e, ok := dstTrySetxattr(path, name, val, flags, nofollow); ok {
+		return 0, e, true
+	}
+	dstSyscallRefuse(trap)
+	return 0, 0, true
+}
+
+//go:noinline
+func dstRawFsetxattr(fd int, namep, valp *byte, size uintptr, flags int) (r1 uintptr, err Errno, handled bool) {
+	name, errno := dstXattrName(namep)
+	if errno != 0 {
+		return 0, errno, true
+	}
+	if size > dstXattrSizeMax {
+		return 0, E2BIG, true
+	}
+	var val []byte
+	if size > 0 {
+		if valp == nil {
+			return 0, EFAULT, true
+		}
+		val = make([]byte, int(size))
+		copy(val, unsafe.Slice(valp, int(size)))
+	}
+	if e, ok := dstTryFsetxattr(fd, name, val, flags); ok {
+		return 0, e, true
+	}
+	dstSyscallRefuse(SYS_FSETXATTR)
+	return 0, 0, true
+}
+
+//go:noinline
+func dstRawGetxattr(trap uintptr, pathp, namep, valp *byte, size uintptr, nofollow bool) (r1 uintptr, err Errno, handled bool) {
+	name, errno := dstXattrName(namep)
+	if errno != 0 {
+		return 0, errno, true
+	}
+	if pathp == nil {
+		return 0, EFAULT, true
+	}
+	path, ok := dstCString(pathp)
+	if !ok {
+		return 0, ENAMETOOLONG, true
+	}
+	out, e, ok := dstTryGetxattr(path, name, nofollow)
+	if !ok {
+		dstSyscallRefuse(trap)
+		return 0, 0, true
+	}
+	if e != 0 {
+		return 0, e, true
+	}
+	return dstCopyXattrOut(out, valp, size)
+}
+
+//go:noinline
+func dstRawFgetxattr(fd int, namep, valp *byte, size uintptr) (r1 uintptr, err Errno, handled bool) {
+	name, errno := dstXattrName(namep)
+	if errno != 0 {
+		return 0, errno, true
+	}
+	out, e, ok := dstTryFgetxattr(fd, name)
+	if !ok {
+		dstSyscallRefuse(SYS_FGETXATTR)
+		return 0, 0, true
+	}
+	if e != 0 {
+		return 0, e, true
+	}
+	return dstCopyXattrOut(out, valp, size)
+}
+
+//go:noinline
+func dstRawListxattr(trap uintptr, pathp, listp *byte, size uintptr, nofollow bool) (r1 uintptr, err Errno, handled bool) {
+	path, ok := dstCString(pathp)
+	if !ok {
+		return 0, ENAMETOOLONG, true
+	}
+	out, e, ok := dstTryListxattr(path, nofollow)
+	if !ok {
+		dstSyscallRefuse(trap)
+		return 0, 0, true
+	}
+	if e != 0 {
+		return 0, e, true
+	}
+	return dstCopyXattrOut(out, listp, size)
+}
+
+//go:noinline
+func dstRawFlistxattr(fd int, listp *byte, size uintptr) (r1 uintptr, err Errno, handled bool) {
+	out, e, ok := dstTryFlistxattr(fd)
+	if !ok {
+		dstSyscallRefuse(SYS_FLISTXATTR)
+		return 0, 0, true
+	}
+	if e != 0 {
+		return 0, e, true
+	}
+	return dstCopyXattrOut(out, listp, size)
+}
+
+//go:noinline
+func dstRawRemovexattr(trap uintptr, pathp, namep *byte, nofollow bool) (r1 uintptr, err Errno, handled bool) {
+	name, errno := dstXattrName(namep)
+	if errno != 0 {
+		return 0, errno, true
+	}
+	if pathp == nil {
+		return 0, EFAULT, true
+	}
+	path, ok := dstCString(pathp)
+	if !ok {
+		return 0, ENAMETOOLONG, true
+	}
+	if e, ok := dstTryRemovexattr(path, name, nofollow); ok {
+		return 0, e, true
+	}
+	dstSyscallRefuse(trap)
+	return 0, 0, true
+}
+
+//go:noinline
+func dstRawFremovexattr(fd int, namep *byte) (r1 uintptr, err Errno, handled bool) {
+	name, errno := dstXattrName(namep)
+	if errno != 0 {
+		return 0, errno, true
+	}
+	if e, ok := dstTryFremovexattr(fd, name); ok {
+		return 0, e, true
+	}
+	dstSyscallRefuse(SYS_FREMOVEXATTR)
+	return 0, 0, true
+}
+
+//go:noinline
+func dstRawMknodat(trap uintptr, dirfd int, useCwd bool, pathp *byte, mode uint32, dev uint64) (r1 uintptr, err Errno, handled bool) {
+	// Linux do_mknodat runs may_mknod(mode) ahead of getname (EFAULT /
+	// ENAMETOOLONG) and dirfd resolution (EBADF).
+	switch mode & S_IFMT {
+	case 0, S_IFREG, S_IFCHR, S_IFBLK, S_IFIFO, S_IFSOCK:
+	case S_IFDIR:
+		return 0, EPERM, true
+	default:
+		return 0, EINVAL, true
+	}
+	if pathp == nil {
+		return 0, EFAULT, true
+	}
+	path, ok := dstCString(pathp)
+	if !ok {
+		return 0, ENAMETOOLONG, true
+	}
+	if e, ok := dstTryMknodat(dirfd, useCwd, path, mode, dev); ok {
 		return 0, e, true
 	}
 	dstSyscallRefuse(trap)

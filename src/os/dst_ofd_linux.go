@@ -48,7 +48,7 @@ func dstFDOFDFlock(fd int, cmd int, lk *syscall.Flock_t) (syscall.Errno, bool) {
 		peekNode := file.node
 		peekLive := !file.closed && file.epoch == dstFSEpoch()
 		file.mu.Unlock()
-		dstCoarseDep(uintptr(unsafe.Pointer(file)), false)
+		dstCoarseRecord(uintptr(unsafe.Pointer(file)), false)
 		if peekLive && peekNode != nil {
 			dstCoarseRecord(uintptr(unsafe.Pointer(peekNode)), cmd != dstFcntlOFDGetlk)
 		}

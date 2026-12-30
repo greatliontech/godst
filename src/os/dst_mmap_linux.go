@@ -206,7 +206,7 @@ func dstFDMmap(fd int, offset int64, length int, prot int, flags int) ([]byte, s
 		return nil, syscall.ENODEV, true
 	}
 
-	file.coarseOp(false, writable)
+	file.coarseRecordAfterDep(false, writable)
 	file.diskDelay()
 	if err := file.enter(); err != nil {
 		return nil, dstFDErr(err), true
@@ -443,7 +443,8 @@ func dstMMapHasMountOrFlockForProc(proc uint32) bool {
 			if entry.epoch != epoch || entry.proc != proc {
 				continue
 			}
-			if (entry.mnt != nil && (entry.fdWritable || entry.mnt.parent != nil || entry.mnt.detached)) || (entry.file != nil && entry.file.flockPending.Load() != nil) {
+			if (entry.mnt != nil && (entry.fdWritable || entry.mnt.parent != nil || entry.mnt.detached)) ||
+				(entry.file != nil && entry.file.flockPending.Load() != nil) {
 				return true
 			}
 		}

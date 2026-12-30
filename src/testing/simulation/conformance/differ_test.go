@@ -132,6 +132,24 @@ func TestDSTConformanceAllowlistMatchesOnlyRecordedShapes(t *testing.T) {
 			hostMiss: outcome{N: -1, State: "file=ok"},
 			simMiss:  outcome{Err: "OpError(file)/errno:EINVAL", N: -1},
 		},
+		{
+			name:     "sock-user-xattr",
+			key:      "fs-sock-user-xattr",
+			op:       op{name: `sock-user-xattr("s")`},
+			hostOK:   outcome{N: -1, State: "set= get=3:val rm="},
+			simOK:    outcome{N: -1, State: "set=errno:EPERM get=errno:ENODATA rm=errno:EPERM"},
+			hostMiss: outcome{N: -1, State: "set= get=3:val rm="},
+			simMiss:  outcome{N: -1, State: "set=errno:EACCES get=errno:ENODATA rm=errno:EPERM"},
+		},
+		{
+			name:     "posix-acl-unmodeled",
+			key:      "fs-posix-acl-unmodeled",
+			op:       op{name: `posix-acl-get("f1")`},
+			hostOK:   outcome{Err: "errno:ENODATA", N: -1},
+			simOK:    outcome{Err: "errno:EOPNOTSUPP", N: -1},
+			hostMiss: outcome{Err: "errno:ENODATA", N: -1},
+			simMiss:  outcome{Err: "errno:EACCES", N: -1},
+		},
 	}
 	// Host-condition-gated rows skip (not fail) where their entry is
 	// inapplicable: the umask fixture assumes 022, and the
@@ -143,6 +161,12 @@ func TestDSTConformanceAllowlistMatchesOnlyRecordedShapes(t *testing.T) {
 			}
 			if tc.key == "net-close-in-flight-fin-ordering" && !hostCloseInFlightCanFIN() {
 				t.Skip("host never produced the close-vs-arrival FIN ordering; entry inapplicable")
+			}
+			if tc.key == "fs-sock-user-xattr" && !sockUserXattrHostSupported() {
+				t.Skip("host kernel rejects user.* xattrs on S_IFSOCK; entry inapplicable")
+			}
+			if tc.key == "fs-posix-acl-unmodeled" && !posixACLHostEnabled() {
+				t.Skip("host filesystem does not enable POSIX ACL xattrs; entry inapplicable")
 			}
 			fired := map[string]int{}
 			if d := diffOutcomes([]op{tc.op}, []outcome{tc.hostOK}, []outcome{tc.simOK}, fullAllowlist(), fired); d != nil {

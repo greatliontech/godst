@@ -300,6 +300,8 @@ func formatFSOpName(op uint8) string {
 		return "mkdir"
 	case 11:
 		return "symlink"
+	case 12:
+		return "mknod"
 	default:
 		return fmt.Sprintf("op#%d", op)
 	}

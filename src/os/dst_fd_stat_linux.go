@@ -31,7 +31,13 @@ func dstFDFstat(fd int, stat *syscall.Stat_t) (syscall.Errno, bool) {
 	if stat == nil {
 		return syscall.EFAULT, true
 	}
-	info, err := entry.backend.stat()
+	var info FileInfo
+	var err error
+	if f, ok := entry.backend.(*dstFile); ok {
+		info, err = f.statOp(true)
+	} else {
+		info, err = entry.backend.(*dstProcFile).statOp(true)
+	}
 	if errno := dstFDErr(err); errno != 0 {
 		return errno, true
 	}
@@ -79,6 +85,8 @@ func dstFillStatFromInfo(stat *syscall.Stat_t, dfi *dstFileInfo) {
 		stat.Mode |= syscall.S_IFLNK
 	case dfi.mode&ModeNamedPipe != 0:
 		stat.Mode |= syscall.S_IFIFO
+	case dfi.mode&ModeSocket != 0:
+		stat.Mode |= syscall.S_IFSOCK
 	default:
 		stat.Mode |= syscall.S_IFREG
 	}
@@ -247,7 +255,7 @@ func dstFDFstatfs(fd int, buf *syscall.Statfs_t) (syscall.Errno, bool) {
 	}
 	var kbuf syscall.Statfs_t
 	if f, ok := entry.backend.(*dstFile); ok {
-		f.coarseOp(false, false)
+		f.coarseRecordAfterDep(false, false)
 		dstCoarseRecord(dstCoarseNamespaceForHost(entry.host), false)
 		errno = func() syscall.Errno {
 			if err := f.enter(); err != nil {
@@ -270,19 +278,17 @@ func dstFDFstatfs(fd int, buf *syscall.Statfs_t) (syscall.Errno, bool) {
 		*buf = kbuf
 		return 0, true
 	}
-	if _, err := entry.backend.stat(); err != nil {
+	pf := entry.backend.(*dstProcFile)
+	if _, err := pf.statOp(true); err != nil {
 		return dstFDErr(err), true
 	}
 	dstCoarseRecord(dstCoarseNamespaceForHost(entry.host), false)
 	if buf == nil {
 		return syscall.EFAULT, true
 	}
-	var mnt *dstVFSMount
-	if pf, ok := entry.backend.(*dstProcFile); ok {
-		pf.mu.Lock()
-		mnt = pf.mnt
-		pf.mu.Unlock()
-	}
+	pf.mu.Lock()
+	mnt := pf.mnt
+	pf.mu.Unlock()
 	dstFS.mu.Lock()
 	dstFillProcStatfsLocked(&kbuf, mnt)
 	dstFS.mu.Unlock()

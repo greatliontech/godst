@@ -75,6 +75,33 @@ func dstSetMountHook(func(source string, hasSrc bool, target string, fstype stri
 //go:linkname dstSetUmount2Hook syscall.dstSetUmount2Hook
 func dstSetUmount2Hook(func(target string, flags int) (err syscall.Errno, handled bool))
 
+//go:linkname dstSetSetxattrHook syscall.dstSetSetxattrHook
+func dstSetSetxattrHook(func(path, name string, val []byte, flags int, nofollow bool) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetFsetxattrHook syscall.dstSetFsetxattrHook
+func dstSetFsetxattrHook(func(fd int, name string, val []byte, flags int) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetGetxattrHook syscall.dstSetGetxattrHook
+func dstSetGetxattrHook(func(path, name string, nofollow bool) (val []byte, err syscall.Errno, handled bool))
+
+//go:linkname dstSetFgetxattrHook syscall.dstSetFgetxattrHook
+func dstSetFgetxattrHook(func(fd int, name string) (val []byte, err syscall.Errno, handled bool))
+
+//go:linkname dstSetListxattrHook syscall.dstSetListxattrHook
+func dstSetListxattrHook(func(path string, nofollow bool) (val []byte, err syscall.Errno, handled bool))
+
+//go:linkname dstSetFlistxattrHook syscall.dstSetFlistxattrHook
+func dstSetFlistxattrHook(func(fd int) (val []byte, err syscall.Errno, handled bool))
+
+//go:linkname dstSetRemovexattrHook syscall.dstSetRemovexattrHook
+func dstSetRemovexattrHook(func(path, name string, nofollow bool) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetFremovexattrHook syscall.dstSetFremovexattrHook
+func dstSetFremovexattrHook(func(fd int, name string) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetMknodatHook syscall.dstSetMknodatHook
+func dstSetMknodatHook(func(dirfd int, useCwd bool, path string, mode uint32, dev uint64) (err syscall.Errno, handled bool))
+
 func init() {
 	dstSetReadHook(dstFDRead)
 	dstSetWriteHook(dstFDWrite)
@@ -94,6 +121,15 @@ func init() {
 	dstSetFutexHook(dstFutexOp)
 	dstSetMountHook(dstSysMount)
 	dstSetUmount2Hook(dstSysUmount2)
+	dstSetSetxattrHook(dstSetxattr)
+	dstSetFsetxattrHook(dstFsetxattr)
+	dstSetGetxattrHook(dstGetxattr)
+	dstSetFgetxattrHook(dstFgetxattr)
+	dstSetListxattrHook(dstListxattr)
+	dstSetFlistxattrHook(dstFlistxattr)
+	dstSetRemovexattrHook(dstRemovexattr)
+	dstSetFremovexattrHook(dstFremovexattr)
+	dstSetMknodatHook(dstSysMknodat)
 }
 
 type dstFDEntry struct {
@@ -335,8 +371,28 @@ func dstDropClosedNodeForce(backend dstFileBackend) {
 	}
 }
 
+func dstFDInVirtualRange(fd int) bool {
+	return fd >= dstVirtualFDBase && fd < dstVirtualFDBase+dstVirtualFDCount
+}
+
+func dstFDLookupCurrent(fd int) (dstFDEntry, bool) {
+	host, proc := dstFSCurrentNode()
+	epoch := dstFSEpoch()
+	dstFDRegistry.mu.Lock()
+	dstFDRollLocked()
+	entry, ok := dstFDRegistry.fds[fd]
+	dstFDRegistry.mu.Unlock()
+	if !ok || entry.epoch != epoch || entry.host != host || entry.proc != proc {
+		return dstFDEntry{}, false
+	}
+	return entry, true
+}
+
+// dstFDLookup yields on dstCoarseFDID(fd) before reading dstFDRegistry so
+// concurrent (*os.File).Fd() minting, Close(), and virtual-FD operations
+// explore all reachable orderings regardless of goroutine spawn order.
 func dstFDLookup(fd int) (entry dstFDEntry, handled bool, errno syscall.Errno) {
-	if fd < dstVirtualFDBase || fd >= dstVirtualFDBase+dstVirtualFDCount {
+	if !dstFDInVirtualRange(fd) {
 		// Non-virtual fds fall through to the host wrappers, which bottom out in
 		// the fenced Syscall/RawSyscall trampolines — answering EBADF for
 		// SYS_CLOSE (dstSyscallHostClose) and panicking uniformly on every other
@@ -346,13 +402,9 @@ func dstFDLookup(fd int) (entry dstFDEntry, handled bool, errno syscall.Errno) {
 	if !dstFSActive() {
 		return dstFDEntry{}, true, syscall.EBADF
 	}
-	host, proc := dstFSCurrentNode()
-	dstFDRegistry.mu.Lock()
-	dstFDRollLocked()
-	entry, ok := dstFDRegistry.fds[fd]
-	dstFDRegistry.mu.Unlock()
-	if !ok || entry.epoch != dstFSEpoch() || entry.host != host || entry.proc != proc {
-		dstCoarseDep(dstCoarseFDID(fd), false)
+	dstCoarseDep(dstCoarseFDID(fd), false)
+	entry, ok := dstFDLookupCurrent(fd)
+	if !ok {
 		return dstFDEntry{}, true, syscall.EBADF
 	}
 	return entry, true, 0
@@ -384,7 +436,7 @@ func dstFDCountResult(n int, err error) (int, syscall.Errno, bool) {
 
 func dstFDZeroRead(entry dstFDEntry, op uint8) syscall.Errno {
 	if f, ok := entry.backend.(*dstFile); ok {
-		f.coarseOp(false, false)
+		f.coarseRecordAfterDep(false, false)
 		f.diskDelay()
 		if err := f.enter(); err != nil {
 			return dstFDErr(err)
@@ -404,13 +456,13 @@ func dstFDZeroRead(entry dstFDEntry, op uint8) syscall.Errno {
 		}
 		return 0
 	}
-	_, err := entry.backend.read(nil)
+	_, err := entry.backend.(*dstProcFile).readOp(nil, true)
 	return dstFDErr(err)
 }
 
 func dstFDZeroWrite(entry dstFDEntry, op uint8) syscall.Errno {
 	if f, ok := entry.backend.(*dstFile); ok {
-		f.coarseOp(false, false)
+		f.coarseRecordAfterDep(false, false)
 		f.diskDelay()
 		if err := f.enter(); err != nil {
 			return dstFDErr(err)
@@ -427,7 +479,7 @@ func dstFDZeroWrite(entry dstFDEntry, op uint8) syscall.Errno {
 		}
 		return 0
 	}
-	_, err := entry.backend.write(nil)
+	_, err := entry.backend.(*dstProcFile).writeOp(true)
 	return dstFDErr(err)
 }
 
@@ -442,7 +494,11 @@ func dstFDRead(fd int, p []byte) (int, syscall.Errno, bool) {
 		}
 		return 0, 0, true
 	}
-	read, err := entry.backend.read(p)
+	if f, ok := entry.backend.(*dstFile); ok {
+		read, err := f.readOp(p, true)
+		return dstFDCountResult(read, err)
+	}
+	read, err := entry.backend.(*dstProcFile).readOp(p, true)
 	return dstFDCountResult(read, err)
 }
 
@@ -458,10 +514,10 @@ func dstFDWrite(fd int, p []byte) (int, syscall.Errno, bool) {
 		return 0, 0, true
 	}
 	if f, ok := entry.backend.(*dstFile); ok {
-		written, err := f.writeOp(p, false)
+		written, err := f.writeOp(p, false, true)
 		return dstFDCountResult(written, err)
 	}
-	written, err := entry.backend.write(p)
+	written, err := entry.backend.(*dstProcFile).writeOp(true)
 	return dstFDCountResult(written, err)
 }
 
@@ -479,7 +535,11 @@ func dstFDPread(fd int, p []byte, off int64) (int, syscall.Errno, bool) {
 		}
 		return 0, 0, true
 	}
-	read, err := entry.backend.pread(p, off)
+	if f, ok := entry.backend.(*dstFile); ok {
+		read, err := f.preadOp(p, off, true)
+		return dstFDCountResult(read, err)
+	}
+	read, err := entry.backend.(*dstProcFile).preadOp(p, off, true)
 	return dstFDCountResult(read, err)
 }
 
@@ -497,7 +557,11 @@ func dstFDPwrite(fd int, p []byte, off int64) (int, syscall.Errno, bool) {
 		}
 		return 0, 0, true
 	}
-	written, err := entry.backend.pwrite(p, off)
+	if f, ok := entry.backend.(*dstFile); ok {
+		written, err := f.pwriteOp(p, off, true)
+		return dstFDCountResult(written, err)
+	}
+	written, err := entry.backend.(*dstProcFile).pwriteOp(true)
 	return dstFDCountResult(written, err)
 }
 
@@ -506,7 +570,13 @@ func dstFDSeek(fd int, off int64, whence int) (int64, syscall.Errno, bool) {
 	if !handled || errno != 0 {
 		return -1, errno, handled
 	}
-	newOff, err := entry.backend.seek(off, whence)
+	var newOff int64
+	var err error
+	if f, ok := entry.backend.(*dstFile); ok {
+		newOff, err = f.seekOp(off, whence, true)
+	} else {
+		newOff, err = entry.backend.(*dstProcFile).seekOp(off, whence, true)
+	}
 	if errno := dstFDErr(err); errno != 0 {
 		return -1, errno, true
 	}
@@ -518,7 +588,10 @@ func dstFDFsync(fd int) (syscall.Errno, bool) {
 	if !handled || errno != 0 {
 		return errno, handled
 	}
-	return dstFDErr(entry.backend.sync()), true
+	if f, ok := entry.backend.(*dstFile); ok {
+		return dstFDErr(f.syncOp(true)), true
+	}
+	return dstFDErr(entry.backend.(*dstProcFile).syncOp(true)), true
 }
 
 func dstFDFdatasync(fd int) (syscall.Errno, bool) {
@@ -527,9 +600,9 @@ func dstFDFdatasync(fd int) (syscall.Errno, bool) {
 		return errno, handled
 	}
 	if file, ok := entry.backend.(*dstFile); ok {
-		return dstFDErr(file.datasync()), true
+		return dstFDErr(file.datasyncOp(true)), true
 	}
-	return dstFDErr(entry.backend.sync()), true
+	return dstFDErr(entry.backend.(*dstProcFile).syncOp(true)), true
 }
 
 func dstFDClose(fd int) (syscall.Errno, bool) {
@@ -537,7 +610,7 @@ func dstFDClose(fd int) (syscall.Errno, bool) {
 	if !handled || errno != 0 {
 		return errno, handled
 	}
-	return dstFDErr(dstCloseBackend(nil, entry.backend)), true
+	return dstFDErr(dstCloseBackendAfterDep(nil, entry.backend, true)), true
 }
 
 // dstFDFallocate backs the SYS_FALLOCATE dispatch (unix.Fallocate and
@@ -564,7 +637,7 @@ func dstFDFallocate(fd int, mode int, off, length int64) (syscall.Errno, bool) {
 		}
 		return syscall.EBADF, true
 	}
-	return dstFDErr(f.fallocate(mode, off, length)), true
+	return dstFDErr(f.fallocateOp(mode, off, length, true)), true
 }
 
 // dstRenameat2 backs the raw SYS_RENAMEAT2 dispatch (the x/sys/unix

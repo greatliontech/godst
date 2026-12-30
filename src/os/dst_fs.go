@@ -200,17 +200,25 @@ func dstCloseOpenFiles(match func(dstOpenFileEntry) bool) {
 }
 
 func dstPreCloseDep(backend dstFileBackend) {
+	dstPreCloseStep(backend, false)
+}
+
+func dstPreCloseStep(backend dstFileBackend, afterDep bool) {
 	switch b := backend.(type) {
 	case *dstFile:
-		b.coarseHandleOnly(true)
+		b.coarseHandleStep(true, afterDep)
 	case *dstProcFile:
-		b.coarseDep(true)
+		b.coarseStep(true, afterDep)
 	case *dstPipeEnd:
 		b.coarseCloseDep()
 	}
 }
 
 func dstCloseBackend(file *file, backend dstFileBackend) error {
+	return dstCloseBackendAfterDep(file, backend, false)
+}
+
+func dstCloseBackendAfterDep(file *file, backend dstFileBackend, afterDep bool) error {
 	if _, ok := backend.(*dstInheritedFile); ok {
 		if err := backend.closeFile(); err != nil {
 			return err
@@ -218,7 +226,7 @@ func dstCloseBackend(file *file, backend dstFileBackend) error {
 		dstUnregisterOpenFile(backend)
 		return nil
 	}
-	dstPreCloseDep(backend)
+	dstPreCloseStep(backend, afterDep)
 	dstKernelSectionEnter()
 	defer dstKernelSectionExit()
 	if err := backend.closeFile(); err != nil {
@@ -322,6 +330,7 @@ const (
 	dstFSOpCreate    uint8 = 9
 	dstFSOpMkdir     uint8 = 10
 	dstFSOpSymlink   uint8 = 11
+	dstFSOpMknod     uint8 = 12
 )
 
 //go:linkname dstSMaxBytesOS runtime.dstSMaxBytesOS
@@ -660,8 +669,20 @@ func (node *dstFSNode) isDevice() bool {
 	return node.mode&ModeCharDevice != 0
 }
 
+func (node *dstFSNode) isNamedPipe() bool {
+	return node.mode&ModeNamedPipe != 0
+}
+
+func (node *dstFSNode) isSocket() bool {
+	return node.mode&ModeSocket != 0
+}
+
+func (node *dstFSNode) hasDiskWritePermTarget() bool {
+	return node.isRegular() || node.isDir || node.isSymlink()
+}
+
 func (node *dstFSNode) hasPermLocked(want FileMode) syscall.Errno {
-	if want&dstPermWrite != 0 && !node.isDevice() && node.sb != nil && node.sb.readonly {
+	if want&dstPermWrite != 0 && node.hasDiskWritePermTarget() && node.sb != nil && node.sb.readonly {
 		return syscall.EROFS
 	}
 	if node.mode&want != want {
@@ -671,7 +692,7 @@ func (node *dstFSNode) hasPermLocked(want FileMode) syscall.Errno {
 }
 
 func (node *dstFSNode) checkPermLocked(want FileMode) syscall.Errno {
-	if want&dstPermWrite != 0 && !node.isDevice() && node.sb != nil {
+	if want&dstPermWrite != 0 && node.hasDiskWritePermTarget() && node.sb != nil {
 		dstCoarseRecord(uintptr(unsafe.Pointer(node.sb)), false)
 	}
 	dstCoarseNodeRecord(node, false)
@@ -806,6 +827,7 @@ type dstFSNode struct {
 	gid     uint32
 	mode    FileMode
 	modTime time.Time
+	xattrs  map[string][]byte
 
 	// Durable metadata image, advanced only by sync (with the content
 	// image); a future simulated crash restores these alongside synced.
@@ -813,6 +835,7 @@ type dstFSNode struct {
 	syncedGid     uint32
 	syncedMode    FileMode
 	syncedModTime time.Time
+	syncedXattrs  map[string][]byte
 
 	// Advisory lock state (BSD flock and Linux open-file-description byte-range
 	// locks). Both are host file-node state, not durable file content, and the
@@ -1750,8 +1773,9 @@ func dstTruncateName(name string, size int64) (handled bool, err error) {
 	if node.isDir {
 		return wrap(syscall.EISDIR)
 	}
-	if node.isDevice() {
-		// truncate(2) on a character device is EINVAL (host-verified).
+	if !node.isRegular() {
+		// truncate(2) on a non-regular, non-directory VFS node (character
+		// device, FIFO, or socket) is EINVAL ahead of DAC/EROFS checks.
 		return wrap(syscall.EINVAL)
 	}
 	if errno := node.checkPermLocked(dstPermWrite); errno != 0 {
@@ -2054,11 +2078,15 @@ type dstFile struct {
 	flockPending atomic.Pointer[dstFlockPending]
 }
 
+// dstOPath is Linux O_PATH (010000000 across all supported -tags dst Linux
+// architectures; omitted from std/syscall zerrors on amd64, 386, and arm).
+const dstOPath = 0x200000
+
 // dstCheckExistingOpenLocked enforces Linux do_open / may_open flag, MNT_NODEV,
-// and owner rwx DAC precedence on an already-existing VFS target (shared by
-// dstOpenFile and dstRootOpenFile; newly O_CREATE-minted files skip may_open
-// per Linux FMODE_CREATED).
-func dstCheckExistingOpenLocked(node *dstFSNode, mnt *dstVFSMount, flag int) syscall.Errno {
+// owner rwx DAC, and special-node vfs_open precedence on an already-existing
+// VFS target (shared by dstOpenFile and dstRootOpenFile; newly O_CREATE-minted
+// files skip may_open per Linux FMODE_CREATED).
+func dstCheckExistingOpenLocked(node *dstFSNode, mnt *dstVFSMount, flag int) error {
 	accWrite := flag&(O_WRONLY|O_RDWR) != 0
 	if node.isDir {
 		if flag&(O_CREATE|O_EXCL) == O_CREATE|O_EXCL {
@@ -2067,7 +2095,10 @@ func dstCheckExistingOpenLocked(node *dstFSNode, mnt *dstVFSMount, flag int) sys
 		if accWrite || flag&(O_TRUNC|O_CREATE) != 0 {
 			return syscall.EISDIR
 		}
-		return node.checkPermLocked(dstPermRead)
+		if errno := node.checkPermLocked(dstPermRead); errno != 0 {
+			return errno
+		}
+		return nil
 	}
 	if flag&(O_CREATE|O_EXCL) == O_CREATE|O_EXCL {
 		return syscall.EEXIST
@@ -2098,12 +2129,18 @@ func dstCheckExistingOpenLocked(node *dstFSNode, mnt *dstVFSMount, flag int) sys
 	if errno := node.checkPermLocked(want); errno != 0 {
 		return errno
 	}
-	if accWrite && !node.isDevice() {
+	if accWrite && node.isRegular() {
 		if errno := mnt.checkWriteLocked(); errno != 0 {
 			return errno
 		}
 	}
-	return 0
+	if node.isSocket() {
+		return syscall.ENXIO
+	}
+	if node.isNamedPipe() {
+		return dstErrUnsupportedFS
+	}
+	return nil
 }
 
 func dstValidateOpenFlags(flag int) syscall.Errno {
@@ -2118,6 +2155,10 @@ func dstValidateOpenFlags(flag int) syscall.Errno {
 func dstOpenFile(name string, flag int, perm FileMode) (f *File, handled bool, err error) {
 	if !dstFSActive() {
 		return nil, false, nil
+	}
+	if flag&dstOPath != 0 {
+		dstCoarsePathDep(name, false)
+		return nil, true, &PathError{Op: "open", Path: name, Err: dstErrUnsupportedFS}
 	}
 	// A create-mode or O_TRUNC open can mutate the namespace/inode; a plain open
 	// only resolves it. Announced before /proc dispatch so relative paths into
@@ -2172,8 +2213,8 @@ func dstOpenFile(name string, flag int, perm FileMode) (f *File, handled bool, e
 	disk := dstFSDiskHere()
 	accWrite := flag&(O_WRONLY|O_RDWR) != 0
 	if node != nil {
-		if errno := dstCheckExistingOpenLocked(node, targetMnt, flag); errno != 0 {
-			return wrap(errno)
+		if openErr := dstCheckExistingOpenLocked(node, targetMnt, flag); openErr != nil {
+			return wrap(openErr)
 		}
 	} else {
 		if flag&O_CREATE == 0 {
@@ -2387,23 +2428,22 @@ func dstCoarseNodeRecord(node *dstFSNode, write bool) {
 	dstCoarseRecord(uintptr(unsafe.Pointer(node)), write)
 }
 
-func (d *dstFile) coarseHandleOnly(write bool) {
+func (d *dstFile) coarseHandleStep(write, afterDep bool) {
 	if !dstFSActive() {
+		return
+	}
+	if afterDep {
+		dstCoarseRecord(uintptr(unsafe.Pointer(d)), write)
 		return
 	}
 	dstCoarseDep(uintptr(unsafe.Pointer(d)), write)
 }
 
-// coarseOp announces this open file handle and, when live on a non-device
-// inode, its backing node and host disk in a single scheduling step
-// (dstCoarseDep + dstCoarseRecord). Handle-state mutators (read/write/seek/
-// readdir/close) pass handleWrite=true so concurrent cursor/close operations on
-// one *os.File conflict while independent handles (d1 != d2) and concurrent
-// pread calls on one handle still commute. Called BEFORE enter()/the tree lock.
-func (d *dstFile) coarseOp(handleWrite, nodeWrite bool) {
-	if !dstFSActive() {
-		return
-	}
+func (d *dstFile) coarseHandleOnly(write bool) {
+	d.coarseHandleStep(write, false)
+}
+
+func (d *dstFile) recordNodeAfterDep(nodeWrite bool) {
 	d.mu.Lock()
 	node := d.node
 	var sb *dstSuperblock
@@ -2414,11 +2454,37 @@ func (d *dstFile) coarseOp(handleWrite, nodeWrite bool) {
 	epochOk := d.epoch == dstFSEpoch()
 	isDevice := node != nil && node.isDevice()
 	d.mu.Unlock()
-	dstCoarseDep(uintptr(unsafe.Pointer(d)), handleWrite)
 	if !closed && epochOk && node != nil && !isDevice {
 		dstCoarseRecord(uintptr(unsafe.Pointer(node)), nodeWrite)
 		sb.recordCapDepLocked(nodeWrite)
 	}
+}
+
+func (d *dstFile) coarseRecordAfterDep(handleWrite, nodeWrite bool) {
+	dstCoarseRecord(uintptr(unsafe.Pointer(d)), handleWrite)
+	d.recordNodeAfterDep(nodeWrite)
+}
+
+func (d *dstFile) coarseStep(handleWrite, nodeWrite, afterDep bool) {
+	if !dstFSActive() {
+		return
+	}
+	if afterDep {
+		d.coarseRecordAfterDep(handleWrite, nodeWrite)
+		return
+	}
+	dstCoarseDep(uintptr(unsafe.Pointer(d)), handleWrite)
+	d.recordNodeAfterDep(nodeWrite)
+}
+
+// coarseOp announces this open file handle and, when live on a non-device
+// inode, its backing node and host disk in a single scheduling step
+// (dstCoarseDep + dstCoarseRecord). Handle-state mutators (read/write/seek/
+// readdir/close) pass handleWrite=true so concurrent cursor/close operations on
+// one *os.File conflict while independent handles (d1 != d2) and concurrent
+// pread calls on one handle still commute. Called BEFORE enter()/the tree lock.
+func (d *dstFile) coarseOp(handleWrite, nodeWrite bool) {
+	d.coarseStep(handleWrite, nodeWrite, false)
 }
 
 // dstCoarseNamespaceDep announces the calling host's NAMESPACE as a
@@ -2776,7 +2842,11 @@ func (d *dstFile) writeAllowed(off, n int64) (int64, syscall.Errno) {
 }
 
 func (d *dstFile) read(b []byte) (n int, err error) {
-	d.coarseOp(true, false)
+	return d.readOp(b, false)
+}
+
+func (d *dstFile) readOp(b []byte, afterDep bool) (n int, err error) {
+	d.coarseStep(true, false, afterDep)
 	d.diskDelay()
 	var kbuf []byte
 	err = func() error {
@@ -2822,7 +2892,11 @@ func (d *dstFile) read(b []byte) (n int, err error) {
 }
 
 func (d *dstFile) pread(b []byte, off int64) (n int, err error) {
-	d.coarseOp(false, false)
+	return d.preadOp(b, off, false)
+}
+
+func (d *dstFile) preadOp(b []byte, off int64, afterDep bool) (n int, err error) {
+	d.coarseStep(false, false, afterDep)
 	d.diskDelay()
 	var kbuf []byte
 	err = func() error {
@@ -2885,11 +2959,11 @@ func (d *dstFile) writePreflight(n int) (done bool, written int, err error) {
 }
 
 func (d *dstFile) write(b []byte) (int, error) {
-	return d.writeOp(b, true)
+	return d.writeOp(b, true, false)
 }
 
-func (d *dstFile) writeOp(b []byte, combineShortErr bool) (n int, err error) {
-	d.coarseOp(true, true)
+func (d *dstFile) writeOp(b []byte, combineShortErr, afterDep bool) (n int, err error) {
+	d.coarseStep(true, true, afterDep)
 	d.diskDelay()
 	if done, wn, preErr := d.writePreflight(len(b)); done {
 		return wn, preErr
@@ -2990,7 +3064,11 @@ func (d *dstFile) writeOp(b []byte, combineShortErr bool) (n int, err error) {
 }
 
 func (d *dstFile) pwrite(b []byte, off int64) (n int, err error) {
-	d.coarseOp(false, true)
+	return d.pwriteOp(b, off, false)
+}
+
+func (d *dstFile) pwriteOp(b []byte, off int64, afterDep bool) (n int, err error) {
+	d.coarseStep(false, true, afterDep)
 	d.diskDelay()
 	if done, wn, preErr := d.writePreflight(len(b)); done {
 		return wn, preErr
@@ -3097,13 +3175,17 @@ func (d *dstFile) writeAtLocked(b []byte, off int64) (int, error) {
 }
 
 func (d *dstFile) seek(offset int64, whence int) (int64, error) {
+	return d.seekOp(offset, whence, false)
+}
+
+func (d *dstFile) seekOp(offset int64, whence int, afterDep bool) (int64, error) {
 	if whence == io.SeekEnd {
 		// SEEK_END reads the shared file size (or directory entry count) —
 		// the seek form whose result a peer's concurrent append/truncate/create
 		// determines, while all seeks mutate this handle's cursor.
-		d.coarseOp(true, false)
+		d.coarseStep(true, false, afterDep)
 	} else {
-		d.coarseHandleOnly(true)
+		d.coarseHandleStep(true, afterDep)
 	}
 	if err := d.enter(); err != nil {
 		return 0, err
@@ -3330,7 +3412,11 @@ func (d *dstFile) truncate(size int64) error {
 const dstFallocSupportedMask = 0x7B
 
 func (d *dstFile) fallocate(mode int, off, length int64) error {
-	d.coarseOp(false, true)
+	return d.fallocateOp(mode, off, length, false)
+}
+
+func (d *dstFile) fallocateOp(mode int, off, length int64, afterDep bool) error {
+	d.coarseStep(false, true, afterDep)
 	d.diskDelay()
 	if err := d.enter(); err != nil {
 		return err
@@ -3391,7 +3477,11 @@ func (d *dstFile) fallocate(mode int, off, length int64) error {
 // other writer is the host-crash restore, which re-bases the durable image
 // to the platter's post-crash state (dstRestoreNodeLocked).
 func (d *dstFile) sync() error {
-	d.coarseOp(false, true)
+	return d.syncOp(false)
+}
+
+func (d *dstFile) syncOp(afterDep bool) error {
+	d.coarseStep(false, true, afterDep)
 	d.diskDelay()
 	if err := d.enter(); err != nil {
 		return err
@@ -3419,7 +3509,11 @@ func (d *dstFile) sync() error {
 }
 
 func (d *dstFile) datasync() error {
-	d.coarseOp(false, true)
+	return d.datasyncOp(false)
+}
+
+func (d *dstFile) datasyncOp(afterDep bool) error {
+	d.coarseStep(false, true, afterDep)
 	d.diskDelay()
 	if err := d.enter(); err != nil {
 		return err
@@ -3477,6 +3571,7 @@ func (node *dstFSNode) commitLocked() {
 	node.syncedGid = node.gid
 	node.syncedMode = node.mode
 	node.syncedModTime = node.modTime
+	node.syncedXattrs = dstCloneXattrs(node.xattrs)
 }
 
 // scanDataPagesLocked scans non-hole 4 KB pages of node.data via SEEK_DATA,
@@ -3748,10 +3843,14 @@ func dstFileInfoForNode(name string, node *dstFSNode) *dstFileInfo {
 }
 
 func (d *dstFile) stat() (FileInfo, error) {
+	return d.statOp(false)
+}
+
+func (d *dstFile) statOp(afterDep bool) (FileInfo, error) {
 	// fstat reads shared node state (size, mtime, mode) a peer's write/chmod
 	// moves — a coarse read-conflict on the node (no disk delay: fstat stays
 	// an in-core read; the announce is a dependency record, not a device op).
-	d.coarseOp(false, false)
+	d.coarseStep(false, false, afterDep)
 	if err := d.enter(); err != nil {
 		return nil, err
 	}

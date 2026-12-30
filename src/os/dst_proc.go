@@ -404,11 +404,19 @@ type dstProcFile struct {
 	closeSync uint64
 }
 
-func (f *dstProcFile) coarseDep(write bool) {
+func (f *dstProcFile) coarseStep(write, afterDep bool) {
 	if !dstFSActive() {
 		return
 	}
+	if afterDep {
+		dstCoarseRecord(uintptr(unsafe.Pointer(f)), write)
+		return
+	}
 	dstCoarseDep(uintptr(unsafe.Pointer(f)), write)
+}
+
+func (f *dstProcFile) coarseDep(write bool) {
+	f.coarseStep(write, false)
 }
 
 func (f *dstProcFile) liveLocked() bool {
@@ -422,7 +430,11 @@ func (f *dstProcFile) acquireCloseSyncLocked() {
 }
 
 func (f *dstProcFile) read(b []byte) (n int, err error) {
-	f.coarseDep(true)
+	return f.readOp(b, false)
+}
+
+func (f *dstProcFile) readOp(b []byte, afterDep bool) (n int, err error) {
+	f.coarseStep(true, afterDep)
 	var kbuf []byte
 	err = func() error {
 		f.mu.Lock()
@@ -449,7 +461,11 @@ func (f *dstProcFile) read(b []byte) (n int, err error) {
 }
 
 func (f *dstProcFile) pread(b []byte, off int64) (n int, err error) {
-	f.coarseDep(false)
+	return f.preadOp(b, off, false)
+}
+
+func (f *dstProcFile) preadOp(b []byte, off int64, afterDep bool) (n int, err error) {
+	f.coarseStep(false, afterDep)
 	var kbuf []byte
 	err = func() error {
 		f.mu.Lock()
@@ -475,14 +491,22 @@ func (f *dstProcFile) pread(b []byte, off int64) (n int, err error) {
 }
 
 func (f *dstProcFile) write([]byte) (int, error) {
-	if err := f.closedError(); err != nil {
+	return f.writeOp(false)
+}
+
+func (f *dstProcFile) writeOp(afterDep bool) (int, error) {
+	if err := f.closedErrorAfterDep(afterDep); err != nil {
 		return 0, err
 	}
 	return 0, syscall.EBADF
 }
 
 func (f *dstProcFile) pwrite([]byte, int64) (int, error) {
-	if err := f.closedError(); err != nil {
+	return f.pwriteOp(false)
+}
+
+func (f *dstProcFile) pwriteOp(afterDep bool) (int, error) {
+	if err := f.closedErrorAfterDep(afterDep); err != nil {
 		return 0, err
 	}
 	return 0, syscall.EBADF
@@ -496,7 +520,11 @@ func (f *dstProcFile) truncate(int64) error {
 }
 
 func (f *dstProcFile) sync() error {
-	if err := f.closedError(); err != nil {
+	return f.syncOp(false)
+}
+
+func (f *dstProcFile) syncOp(afterDep bool) error {
+	if err := f.closedErrorAfterDep(afterDep); err != nil {
 		return err
 	}
 	return syscall.EINVAL
@@ -534,7 +562,11 @@ func (f *dstProcFile) chownHandle(uid, gid int) error {
 }
 
 func (f *dstProcFile) closedError() error {
-	f.coarseDep(false)
+	return f.closedErrorAfterDep(false)
+}
+
+func (f *dstProcFile) closedErrorAfterDep(afterDep bool) error {
+	f.coarseStep(false, afterDep)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.liveLocked() {
@@ -545,7 +577,11 @@ func (f *dstProcFile) closedError() error {
 }
 
 func (f *dstProcFile) seek(offset int64, whence int) (int64, error) {
-	f.coarseDep(true)
+	return f.seekOp(offset, whence, false)
+}
+
+func (f *dstProcFile) seekOp(offset int64, whence int, afterDep bool) (int64, error) {
+	f.coarseStep(true, afterDep)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.liveLocked() {
@@ -571,7 +607,11 @@ func (f *dstProcFile) seek(offset int64, whence int) (int64, error) {
 }
 
 func (f *dstProcFile) stat() (FileInfo, error) {
-	f.coarseDep(false)
+	return f.statOp(false)
+}
+
+func (f *dstProcFile) statOp(afterDep bool) (FileInfo, error) {
+	f.coarseStep(false, afterDep)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !f.liveLocked() {

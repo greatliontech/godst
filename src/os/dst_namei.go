@@ -710,12 +710,13 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 		if !allowProc {
 			return failAt(procFrames[0].mnt, true, dstErrUnsupportedFS)
 		}
-		lastName := procFrames[len(procFrames)-1].name
+		lastPart := parts[len(parts)-1]
 		return dstNameiRes{
 			mnt:                procFrames[0].mnt,
 			procAbs:            dstFormatProcFrames(procFrames, endsInSlash),
 			trailingSlash:      endsInSlash,
-			lastNorm:           lastName != "." && lastName != "..",
+			finalDot:           lastPart == ".",
+			lastNorm:           lastPart != "." && lastPart != "..",
 			touchedDiskSymlink: touchedDiskSymlink,
 		}, nil
 	}

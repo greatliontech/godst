@@ -75,6 +75,10 @@ var errnoNames = map[syscall.Errno]string{
 	syscall.EOPNOTSUPP:    "EOPNOTSUPP",
 	syscall.ENETUNREACH:   "ENETUNREACH",
 	syscall.ENOPROTOOPT:   "ENOPROTOOPT",
+	syscall.ENODATA:       "ENODATA",
+	syscall.ERANGE:        "ERANGE",
+	syscall.E2BIG:         "E2BIG",
+	syscall.EFAULT:        "EFAULT",
 }
 
 // errClass normalizes an error to an identity class: the wrapping

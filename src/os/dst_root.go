@@ -472,11 +472,14 @@ func dstRootOpenRoot(root *Root, name string) (*Root, error) {
 }
 
 func dstRootOpenFile(root *Root, name string, flag int, perm FileMode) (*File, error) {
-	r, err := dstRootEnter(root, flag&(O_CREATE|O_TRUNC) != 0)
+	r, err := dstRootEnter(root, flag&(O_CREATE|O_TRUNC) != 0 && flag&dstOPath == 0)
 	if err != nil {
 		return nil, &PathError{Op: "openat", Path: name, Err: err}
 	}
 	defer r.decref(root.root)
+	if flag&dstOPath != 0 {
+		return nil, &PathError{Op: "openat", Path: name, Err: dstErrUnsupportedFS}
+	}
 	flagErrno := dstValidateOpenFlags(flag)
 	lookupFlags := dstLookupAssertFinalSlash | dstLookupAllowProc
 	if flagErrno != 0 {
@@ -516,8 +519,8 @@ func dstRootOpenFile(root *Root, name string, flag int, perm FileMode) (*File, e
 	targetMnt := res.mnt
 	accWrite := flag&(O_WRONLY|O_RDWR) != 0
 	if node != nil {
-		if errno := dstCheckExistingOpenLocked(node, targetMnt, flag); errno != 0 {
-			return wrap(errno)
+		if openErr := dstCheckExistingOpenLocked(node, targetMnt, flag); openErr != nil {
+			return wrap(openErr)
 		}
 	} else {
 		if flag&O_CREATE == 0 {

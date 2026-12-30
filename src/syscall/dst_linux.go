@@ -26,12 +26,30 @@ type dstFstatfsHook func(fd int, buf *Statfs_t) (err Errno, handled bool)
 type dstOFDFlockHook func(fd int, cmd int, lk *Flock_t) (err Errno, handled bool)
 type dstMountHook func(source string, hasSrc bool, target string, fstype string, hasFS bool, flags uintptr, data string) (err Errno, handled bool)
 type dstUmount2Hook func(target string, flags int) (err Errno, handled bool)
+type dstSetxattrHook func(path, name string, val []byte, flags int, nofollow bool) (err Errno, handled bool)
+type dstFsetxattrHook func(fd int, name string, val []byte, flags int) (err Errno, handled bool)
+type dstGetxattrHook func(path, name string, nofollow bool) (val []byte, err Errno, handled bool)
+type dstFgetxattrHook func(fd int, name string) (val []byte, err Errno, handled bool)
+type dstListxattrHook func(path string, nofollow bool) (val []byte, err Errno, handled bool)
+type dstFlistxattrHook func(fd int) (val []byte, err Errno, handled bool)
+type dstRemovexattrHook func(path, name string, nofollow bool) (err Errno, handled bool)
+type dstFremovexattrHook func(fd int, name string) (err Errno, handled bool)
+type dstMknodatHook func(dirfd int, useCwd bool, path string, mode uint32, dev uint64) (err Errno, handled bool)
 
 var dstStatfsHookFn dstStatfsHook
 var dstFstatfsHookFn dstFstatfsHook
 var dstOFDFlockHookFn dstOFDFlockHook
 var dstMountHookFn dstMountHook
 var dstUmount2HookFn dstUmount2Hook
+var dstSetxattrHookFn dstSetxattrHook
+var dstFsetxattrHookFn dstFsetxattrHook
+var dstGetxattrHookFn dstGetxattrHook
+var dstFgetxattrHookFn dstFgetxattrHook
+var dstListxattrHookFn dstListxattrHook
+var dstFlistxattrHookFn dstFlistxattrHook
+var dstRemovexattrHookFn dstRemovexattrHook
+var dstFremovexattrHookFn dstFremovexattrHook
+var dstMknodatHookFn dstMknodatHook
 
 //go:linkname dstSetStatfsHook
 func dstSetStatfsHook(fn dstStatfsHook) { dstStatfsHookFn = fn }
@@ -47,6 +65,33 @@ func dstSetMountHook(fn dstMountHook) { dstMountHookFn = fn }
 
 //go:linkname dstSetUmount2Hook
 func dstSetUmount2Hook(fn dstUmount2Hook) { dstUmount2HookFn = fn }
+
+//go:linkname dstSetSetxattrHook
+func dstSetSetxattrHook(fn dstSetxattrHook) { dstSetxattrHookFn = fn }
+
+//go:linkname dstSetFsetxattrHook
+func dstSetFsetxattrHook(fn dstFsetxattrHook) { dstFsetxattrHookFn = fn }
+
+//go:linkname dstSetGetxattrHook
+func dstSetGetxattrHook(fn dstGetxattrHook) { dstGetxattrHookFn = fn }
+
+//go:linkname dstSetFgetxattrHook
+func dstSetFgetxattrHook(fn dstFgetxattrHook) { dstFgetxattrHookFn = fn }
+
+//go:linkname dstSetListxattrHook
+func dstSetListxattrHook(fn dstListxattrHook) { dstListxattrHookFn = fn }
+
+//go:linkname dstSetFlistxattrHook
+func dstSetFlistxattrHook(fn dstFlistxattrHook) { dstFlistxattrHookFn = fn }
+
+//go:linkname dstSetRemovexattrHook
+func dstSetRemovexattrHook(fn dstRemovexattrHook) { dstRemovexattrHookFn = fn }
+
+//go:linkname dstSetFremovexattrHook
+func dstSetFremovexattrHook(fn dstFremovexattrHook) { dstFremovexattrHookFn = fn }
+
+//go:linkname dstSetMknodatHook
+func dstSetMknodatHook(fn dstMknodatHook) { dstMknodatHookFn = fn }
 
 func dstTryStatfs(path string, buf *Statfs_t) (err Errno, handled bool) {
 	if !dstHookActive() || dstStatfsHookFn == nil {
@@ -81,6 +126,69 @@ func dstTryUmount2(target string, flags int) (err Errno, handled bool) {
 		return 0, false
 	}
 	return dstUmount2HookFn(target, flags)
+}
+
+func dstTrySetxattr(path, name string, val []byte, flags int, nofollow bool) (err Errno, handled bool) {
+	if !dstHookActive() || dstSetxattrHookFn == nil {
+		return 0, false
+	}
+	return dstSetxattrHookFn(path, name, val, flags, nofollow)
+}
+
+func dstTryFsetxattr(fd int, name string, val []byte, flags int) (err Errno, handled bool) {
+	if !dstHookActive() || dstFsetxattrHookFn == nil {
+		return 0, false
+	}
+	return dstFsetxattrHookFn(fd, name, val, flags)
+}
+
+func dstTryGetxattr(path, name string, nofollow bool) (val []byte, err Errno, handled bool) {
+	if !dstHookActive() || dstGetxattrHookFn == nil {
+		return nil, 0, false
+	}
+	return dstGetxattrHookFn(path, name, nofollow)
+}
+
+func dstTryFgetxattr(fd int, name string) (val []byte, err Errno, handled bool) {
+	if !dstHookActive() || dstFgetxattrHookFn == nil {
+		return nil, 0, false
+	}
+	return dstFgetxattrHookFn(fd, name)
+}
+
+func dstTryListxattr(path string, nofollow bool) (val []byte, err Errno, handled bool) {
+	if !dstHookActive() || dstListxattrHookFn == nil {
+		return nil, 0, false
+	}
+	return dstListxattrHookFn(path, nofollow)
+}
+
+func dstTryFlistxattr(fd int) (val []byte, err Errno, handled bool) {
+	if !dstHookActive() || dstFlistxattrHookFn == nil {
+		return nil, 0, false
+	}
+	return dstFlistxattrHookFn(fd)
+}
+
+func dstTryRemovexattr(path, name string, nofollow bool) (err Errno, handled bool) {
+	if !dstHookActive() || dstRemovexattrHookFn == nil {
+		return 0, false
+	}
+	return dstRemovexattrHookFn(path, name, nofollow)
+}
+
+func dstTryFremovexattr(fd int, name string) (err Errno, handled bool) {
+	if !dstHookActive() || dstFremovexattrHookFn == nil {
+		return 0, false
+	}
+	return dstFremovexattrHookFn(fd, name)
+}
+
+func dstTryMknodat(dirfd int, useCwd bool, path string, mode uint32, dev uint64) (err Errno, handled bool) {
+	if !dstHookActive() || dstMknodatHookFn == nil {
+		return 0, false
+	}
+	return dstMknodatHookFn(dirfd, useCwd, path, mode, dev)
 }
 
 // dstSyscallHostClose reports whether a bubble goroutine is closing a real

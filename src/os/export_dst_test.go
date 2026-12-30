@@ -305,3 +305,28 @@ func DSTAttachTestBackendMount(target string, hooks DSTTestMountBackendHooks) er
 	dstNewVFSMountLocked(disk, sb, sb.rootDentry, targetPath.mnt, targetPath.dentry, "", dstCloneKernelString(src), dstMntNosuid|dstMntNodev|dstMntRelatime)
 	return nil
 }
+
+// DSTFSNodeXattrs reports fresh snapshots of a simulated VFS node's live and
+// durable extended-attribute maps for white-box durability-monotonicity and
+// zero-aliasing assertions.
+func DSTFSNodeXattrs(name string) (cur, synced map[string]string, ok bool) {
+	if !dstFSActive() {
+		return nil, nil, false
+	}
+	dstFS.mu.Lock()
+	defer dstFS.mu.Unlock()
+	dstFSRoll()
+	res, errno := dstFSNameiHereFlagsLocked(name, dstLookupNoFollow|dstLookupAssertFinalSlash|dstLookupBypassDAC|dstLookupNoDentry)
+	if errno != nil || res.node == nil {
+		return nil, nil, false
+	}
+	cur = make(map[string]string, len(res.node.xattrs))
+	for k, v := range res.node.xattrs {
+		cur[k] = string(v)
+	}
+	synced = make(map[string]string, len(res.node.syncedXattrs))
+	for k, v := range res.node.syncedXattrs {
+		synced[k] = string(v)
+	}
+	return cur, synced, true
+}

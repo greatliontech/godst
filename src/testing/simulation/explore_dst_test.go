@@ -39,11 +39,13 @@ func TestDSTExploreReplaysMappingFault(t *testing.T) {
 		// slower failure class than the mapping fault this test pins.
 		var sink atomic.Uint32
 		Host("h", func() {
-			f, err := os.OpenFile("/db", os.O_CREATE|os.O_RDWR, 0o644)
+			if err := os.WriteFile("/db", make([]byte, 4096), 0o644); err != nil {
+				panic(err)
+			}
+			f, err := os.Open("/db")
 			if err != nil {
 				panic(err)
 			}
-			f.Write(make([]byte, 4096))
 
 			readerPID := make(chan int, 1)
 			readerOK := make(chan struct{})
