@@ -1,9 +1,7 @@
 # Simulated local IPC: Unix domain sockets (`unix` / `unixpacket` / `unixgram`), named FIFO (`S_IFIFO`) stream I/O, and pipe virtual FDs
 
-**Lands:** pending feature — `godst` local-IPC track (follows the POSIX VFS
-expansion introducing per-host VFS `S_IFSOCK` and `S_IFIFO` metadata inodes,
-symlink-resolving `namei` path lookup, and raw virtual-FD dispatch; zero changes
-to `testing/simulation`'s exported API).
+**Lands:** chunks 7 and 12 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md)
+(zero changes to `testing/simulation`'s exported API).
 
 ## Context
 
@@ -30,16 +28,36 @@ requires zero changes to `api/go1-godst.txt`.
      exists.
    - Closing a listener/bound endpoint stops accepting dials/datagrams
      (`ECONNREFUSED` on stale socket inodes) while matching `net.UnixListener`'s
-     unlink-on-close semantics, and `os.Remove` unlinks the VFS entry without
-     severing already-established connections.
+     unlink-on-close semantics (gating `(*UnixListener).close()` on simulated
+     `netFD`s so VFS unlink runs only inside the active bubble on the listener's
+     creation `(epoch, host, boot)` when `ln.unlink && len(ln.path) > 0 && ln.path[0] != '@'`,
+     never calling host `syscall.Unlink` or mutating another run, boot, or host),
+     and `os.Remove` unlinks the VFS entry without severing already-established
+     connections.
    - On `CrashHost`, unsynced `S_IFSOCK` directory entries revert with parent
      directory durability, while durable `S_IFSOCK` entries survive as dead
      socket files (`ECONNREFUSED` until `os.Remove` + re-bind).
-2. **`AF_UNIX` transport and host-local isolation:**
-   - Reuse `dstWireEnd` for `"unix"` byte streams, preserve message/record
-     boundaries and `EMSGSIZE` / bounded receive queues for `"unixpacket"` and
-     `"unixgram"` (`DialUnix`, `ListenUnix`, `ListenUnixgram`), and enforce
-     strict host-local isolation (`DST-NODE-ISOLATION`, unaffected by inter-host
+2. **`AF_UNIX` transport, abstract namespace, `SO_PEERCRED`, `SCM_RIGHTS`, `socketpair`, and host-local isolation:**
+   - Return concrete `*net.UnixConn` and `*net.UnixListener` over
+     `dstNetFDStateTable` (including promoted `SetReadBuffer`/`SetWriteBuffer`
+     `SO_RCVBUF`/`SO_SNDBUF` and `(fd *netFD) writeBuffers` stream vs.
+     atomic-record/datagram dispatch), support per-`(host, boot)` Linux abstract
+     `@name` (`\x00name`) sockets, reuse `dstWireEnd` for `"unix"` byte streams,
+     preserve message/record boundaries and `EMSGSIZE` / bounded receive queues
+     for `"unixpacket"` and `"unixgram"` (`DialUnix`, `ListenUnix`,
+     `ListenUnixgram`), model `SO_PEERCRED` (`GetsockoptUcred` `{Pid, Uid: 7777, Gid: 7777}`),
+     `SCM_RIGHTS` FD passing (`WriteMsgUnix`/`ReadMsgUnix` cloning shared file,
+     `O_PATH`, pipe/FIFO, and socket open descriptions across processes on the
+     same host so sender `Process` exit or `CrashProcess` drops only the sender's
+     references while descriptions retained by the receiver remain live, and
+     round-tripping through `os.NewFile` + `net.FileConn`/`FilePacketConn`/`FileListener`
+     and `(*UnixConn).File()`), and `syscall.Socketpair(AF_UNIX, ...)` /
+     `x/sys/unix.Socketpair` via in-bubble `//sysnb` `RawSyscall6(dstSysSocketpair)`,
+     `386`/`s390x` `rawsocketcall(_SOCKETPAIR)`, and `386`/`s390x`
+     `RawSyscall6`/`Syscall` `SYS_SOCKETCALL` (`_SOCKETPAIR`, dereferencing `&args`
+     and `args[3]` -> `*[2]_C_int` in `//go:nosplit` code with zero entry-frame
+     `runtime.morestack`), and enforce strict
+     host-local isolation (`DST-NODE-ISOLATION`, unaffected by inter-host
      `Partition` or `IsolateHost`).
 3. **Named FIFO (`S_IFIFO`) stream I/O and pipe virtual FDs (`src/os/` + `src/syscall/`):**
    - Wire non-`O_PATH` opens of `S_IFIFO` VFS nodes onto a per-inode host-local
@@ -51,8 +69,8 @@ requires zero changes to `api/go1-godst.txt`.
      bytes on `CrashHost` while synced `S_IFIFO` dirents survive.
    - Mint virtual FDs in `[2^30, 2^30+2^20)` for `*dstPipeEnd` handles on
      `(*os.File).Fd()` and intercept `syscall.Pipe`/`syscall.Pipe2` as well as
-     raw `SYS_PIPE`/`SYS_PIPE2` (`O_CLOEXEC`, `O_NONBLOCK` — noting both
-     `syscall.pipe2` and `golang.org/x/sys/unix.Pipe2` are `//sysnb` wrappers
-     entering `RawSyscall` rather than `Syscall`, so interception must respect
-     the `RawSyscall` `//go:nosplit` / named-wrapper boundary), retiring
-     `pipe-fd-fenced` from `conformance`.
+     in-bubble `//sysnb` `RawSyscall6` (and `Syscall`) `dstSysPipe`/`SYS_PIPE2`
+     (`O_CLOEXEC`, `O_NONBLOCK` — converting `uintptr` -> `*[2]_C_int` in
+     `//go:nosplit` code before a `//go:noinline` helper so `RawSyscall6` retains
+     zero entry-frame `runtime.morestack`, and covering `arm64`/`riscv64` where
+     `SYS_PIPE` is absent), retiring `pipe-fd-fenced` from `conformance`.

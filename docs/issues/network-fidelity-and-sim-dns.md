@@ -1,8 +1,9 @@
 # Network fidelity and `Sim-DNS`: concrete `*net.TCPConn`, post-`FIN` delayed `RST`, `MSG_PEEK`, `x/net/quic` UDP polish, and declared-host DNS
 
-**Lands:** pending feature — `godst` network-fidelity track (zero changes to
-`api/go1-godst.txt`; retires `net-first-write-after-fin` from conformance and
-eliminates remaining downstream `//go:build ... !dst` network shims).
+**Lands:** chunks 10–11 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md)
+(zero changes to `api/go1-godst.txt`; retires `net-first-write-after-fin` from
+conformance and eliminates remaining downstream `//go:build ... !dst` network
+shims).
 
 ## Context
 
@@ -35,12 +36,29 @@ downstream consumers (`spinedns`, `dns/doq`, `tugboat`, `herald`):
 
 ## Scope
 
-1. **Concrete `*net.TCPConn` and `*net.TCPListener` over out-of-line `netFD` state:**
+1. **Concrete `*net.TCPConn` and `*net.TCPListener` over out-of-line `netFD` state and unified virtual FDs:**
    - Attach simulated TCP connection and listener state to `net.netFD` out of
-     line (mirroring `dstUDPStates` and preserving `INV-VANILLA` / `INV-TYPESHAPE`),
-     unfence `net.DialTCP`, `(*net.Dialer).DialTCP`, and `net.ListenTCP`, and
-     wire `(*TCPConn).CloseRead`, `CloseWrite`, `SetNoDelay`, `SetKeepAlive`,
-     `SetKeepAlivePeriod`, `SetKeepAliveConfig`, `SetLinger`, and `SyscallConn`.
+     line (generalizing `dstUDPStates` into `dstNetFDStateTable[S]` while
+     preserving `INV-VANILLA` / `INV-TYPESHAPE`), unify simulated socket
+     descriptors onto `os`'s per-process `[2^30, 2^30+2^20)` virtual-FD and
+     refcounted shared-description table (so `(*netFD).Close()`, `(*os.File).Close()`,
+     `SYS_CLOSE`, `Process` exit, and `CrashProcess` drop only that handle/process's
+     references while keeping the underlying socket/listener live until its last
+     `*netFD`, `*os.File`, and virtual-FD slot closes; retiring `dstVirtualSockFDBase`
+     and `udp-file-fenced`; dispatching `setsockopt`/`getsockopt` via direct
+     `dstSys*`, `socketcall`, and `386`/`s390x` `dstRawDispatch` `SYS_SOCKETCALL`
+     with `ENOTSOCK` on non-socket virtual FDs; and unfencing `(*conn).File()`,
+     `(*TCPListener).File()`, `net.FileConn`, `net.FilePacketConn`, and
+     `net.FileListener` while intercepting all in-bubble `*os.File` arguments
+     before `newFileFD` / `poll.DupCloseOnExec` / `runtime.fcntl`), unfence
+     `net.DialTCP`, `(*net.Dialer).DialTCP`, and `net.ListenTCP`, wire
+     `(*TCPConn).CloseRead`, `CloseWrite`, `SetNoDelay`, `SetKeepAlive`,
+     `SetKeepAlivePeriod`, `SetKeepAliveConfig`, `SetLinger`,
+     `SetReadBuffer`/`SetWriteBuffer` (`SO_RCVBUF`/`SO_SNDBUF`), and
+     `SyscallConn`, hook `(fd *netFD) writeBuffers` (`src/net/writev_unix.go`),
+     and gate simulated `netFD`s in Linux `sendFile` / `spliceFrom` / `spliceTo`
+     (in-memory copy fallback) and `(*TCPConn).MultipathTCP()` (`(false, nil)`
+     without touching host `mptcpOnce`).
 2. **Delayed post-`FIN` `RST` delivery (`retiring net-first-write-after-fin`):**
    - Model TCP `CLOSE_WAIT` vs. full-close peer `RST` generation on `dstStream`:
      accept writes after a peer's `Close()` into the send buffer and deliver the
@@ -48,17 +66,23 @@ downstream consumers (`spinedns`, `dns/doq`, `tugboat`, `herald`):
      same-host, `LinkConfig` delay cross-host, swallowed by return-path blackhole
      cuts), retiring `net-first-write-after-fin` from `conformance/tcp_test.go`.
 3. **Non-blocking `MSG_PEEK|MSG_DONTWAIT` and `*net.UDPConn` `x/net/quic` OOB support:**
-   - Support `RawConn.Read` + virtual-socket `recvfrom(..., MSG_PEEK|MSG_DONTWAIT)`
-     on simulated TCP descriptors (`EAGAIN` when open with empty recv buffer,
-     peeking delivered bytes without consuming when non-empty, `0` at `FIN`, or
-     pending `sk_err`) and model `IP_PKTINFO` / `IPV6_RECVPKTINFO` / ECN /
-     PMTUD sockopts + `ReadMsgUDPAddrPort` / `WriteMsgUDPAddrPort` on `*dstUDPSock`
-     so `golang.org/x/net/quic` runs directly over simulated `*net.UDPConn`.
+   - Support `RawConn.Read` + virtual-socket `dstSysRecvfrom(..., MSG_PEEK|MSG_DONTWAIT)`
+     (plus `386`/`s390x` `socketcall(_RECVFROM)` and `dstRawDispatch`
+     `SYS_SOCKETCALL` `_RECVFROM` preserving return byte count `n` and `ENOTSOCK`
+     on non-socket virtual FDs) on simulated TCP descriptors (`EAGAIN` when open
+     with empty recv buffer, peeking delivered bytes without consuming when
+     non-empty, `0` at `FIN`, or pending `sk_err`) and model
+     `IP_PKTINFO` / `IPV6_RECVPKTINFO` / ECN / PMTUD sockopts +
+     `ReadMsgUDPAddrPort` / `WriteMsgUDPAddrPort` on `*dstUDPSock` so
+     `golang.org/x/net/quic` runs directly over simulated `*net.UDPConn`.
 4. **Declared-host `Sim-DNS` resolution:**
-   - Resolve declared live/registered `Host` names and `HostConfig.Hostname`
-     aliases deterministically to their assigned `10.<a>.<b>.<c>` routable IPv4
-     addresses across `Dial`, `Listen`, `LookupHost`, `LookupIP`, `LookupNetIP`,
-     `ResolveTCPAddr`, and `ResolveUDPAddr`, returning deterministic NXDOMAIN
+   - Wire a `testing/simulation` -> `runtime` -> `net` `//go:linkname` `Sim-DNS`
+     lookup relay resolving declared live/registered `Host` names,
+     `HostConfig.Hostname` aliases, and root-host `Options.Hostname`
+     deterministically to their assigned `10.<a>.<b>.<c>` routable IPv4 addresses
+     across `Dial`, `Listen`, `ListenPacket`, `LookupHost`, `LookupIP`,
+     `LookupIPAddr`, `LookupNetIP`, `ResolveIPAddr`, `ResolveTCPAddr`, and
+     `ResolveUDPAddr`, returning deterministic NXDOMAIN
      `*net.DNSError{IsNotFound: true}` for unknown names without touching host
      `/etc/hosts` or `/etc/resolv.conf`.
 

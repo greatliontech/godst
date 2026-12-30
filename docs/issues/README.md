@@ -63,20 +63,22 @@ resolved entry is deleted.
   holding `vfsmount` refcounts across `close(fd)` under DPOR and server
   `CrashProcess -> ECONNABORTED / ENOTCONN` recovery via `MNT_DETACH`. See
   [simulated-fuse.md](simulated-fuse.md).
-- **simulated local IPC (`AF_UNIX` `unix` / `unixpacket` / `unixgram`, named FIFO `S_IFIFO` stream I/O, and pipe virtual FDs)** —
-  Lands: pending feature (`godst` local-IPC track; builds on POSIX VFS `S_IFSOCK`
-  and `S_IFIFO` inodes and virtual FDs). Models stream, seqpacket, and datagram
-  Unix domain sockets bound to per-host VFS `ModeSocket` entries, POSIX
-  reader/writer rendezvous stream I/O on `ModeNamedPipe` VFS entries, and pipe
-  virtual FDs (`(*os.File).Fd()` + `SYS_PIPE`/`SYS_PIPE2`, retiring
-  `pipe-fd-fenced`). See [unix-domain-sockets.md](unix-domain-sockets.md).
+- **simulated local IPC (`AF_UNIX` `unix` / `unixpacket` / `unixgram`, `@abstract`, `SO_PEERCRED`, `SCM_RIGHTS`, `socketpair`, named FIFO `S_IFIFO` stream I/O, and pipe virtual FDs)** —
+  Lands: chunks 7 and 12 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md).
+  Models stream, seqpacket, and datagram Unix domain sockets returning concrete
+  `*net.UnixConn`/`*net.UnixListener` over per-host VFS `ModeSocket` entries and
+  abstract `@name` namespaces (plus `SO_PEERCRED`, `SCM_RIGHTS`, and
+  `socketpair`), POSIX reader/writer rendezvous stream I/O on `ModeNamedPipe`
+  VFS entries, and pipe virtual FDs (`(*os.File).Fd()` + `SYS_PIPE`/`SYS_PIPE2`,
+  retiring `pipe-fd-fenced`). See [unix-domain-sockets.md](unix-domain-sockets.md).
 - **network fidelity and `Sim-DNS` (`*net.TCPConn`, post-`FIN` delayed `RST`, `MSG_PEEK`, `x/net/quic` UDP OOB, declared-host DNS)** —
-  Lands: pending feature (`godst` network-fidelity track). Attaches simulated TCP
-  state out-of-line on `netFD` to return concrete `*net.TCPConn`/`*net.TCPListener`
-  (`DialTCP`/`ListenTCP`), models 1-RTT post-`FIN` `RST` delivery (retiring
-  `net-first-write-after-fin`), adds `MSG_PEEK|MSG_DONTWAIT` and `*net.UDPConn`
-  `x/net/quic` OOB/dual-stack support, and resolves declared `Host` names via
-  `Sim-DNS`. See [network-fidelity-and-sim-dns.md](network-fidelity-and-sim-dns.md).
+  Lands: chunks 10–11 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md).
+  Attaches simulated TCP state out-of-line on `netFD` to return concrete
+  `*net.TCPConn`/`*net.TCPListener` (`DialTCP`/`ListenTCP`), models 1-RTT
+  post-`FIN` `RST` delivery (retiring `net-first-write-after-fin`), adds
+  `MSG_PEEK|MSG_DONTWAIT` and `*net.UDPConn` `x/net/quic` OOB/dual-stack support,
+  and resolves declared `Host` names via `Sim-DNS`. See
+  [network-fidelity-and-sim-dns.md](network-fidelity-and-sim-dns.md).
 - **raw and zoned block devices (`S_IFBLK`, `BLK*` ioctls, `O_DIRECT`, ZNS/SMR, `io_uring`)** —
   Lands: deferred until triggered by user if a v2 storage workload targets raw
   `/dev/nvme*` or ZNS block devices (`dataport` v1 standardized on buffered
