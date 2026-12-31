@@ -8,11 +8,10 @@ package simulation
 
 import "runtime"
 
-// dstRaceErrors returns the process-global count of data races the detector has
-// reported so far. Under -race this is runtime.RaceErrors(); the Explore loop reads
-// it before/after each scheduled Run and attributes a NEW race to that run's
-// schedule (D5: the happens-before detector is the deterministic oracle). The race
-// detector dedups by signature, so the delta is nonzero only on the FIRST schedule
-// exhibiting each distinct race — which yields exactly one reproducing schedule per
-// race.
+// dstRaceErrors returns the process-global count of data races reported by the
+// race detector so far via runtime.RaceErrors. The Explore loop reads it before
+// and after each scheduled run and attributes any new race report to that run's
+// schedule. Because TSan deduplicates reports by signature, the delta is
+// nonzero only on the FIRST schedule exhibiting each distinct race, yielding
+// one reproducing schedule per race.
 func dstRaceErrors() int { return runtime.RaceErrors() }

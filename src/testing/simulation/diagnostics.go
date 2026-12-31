@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// Causal event kind codes — must match runtime's dstCausal* constants.
+// Causal event kind codes must match runtime's dstCausal* constants.
 const (
 	causalHostBoot             uint8 = 1
 	causalHostClockRedecl      uint8 = 2
@@ -62,10 +62,10 @@ const (
 )
 
 // formatRunDiagnostics snapshots and renders the current run's failure-only
-// diagnostics (causal event timeline, activated Sometimes fault points, live
-// goroutines killed by normal Process exit, and ungranted bubble writes to
-// standard output/error), prefixed with the seed header. Returns "" when the
-// run recorded none.
+// diagnostics, covering the causal event timeline, activated Sometimes fault
+// points, live goroutines killed by normal Process exit, and ungranted bubble
+// writes to standard output or error, prefixed with the seed header. Returns ""
+// when the run recorded none.
 func formatRunDiagnostics(seed uint64) string {
 	body := formatRunDiagnosticsBody()
 	if body == "" {

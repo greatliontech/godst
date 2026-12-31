@@ -6,8 +6,8 @@
 
 package simulation
 
-// HostIP requires building with -tags dst (the simulated network), and is only
-// meaningful inside a simulation. This stub keeps HostIP referenceable from test
-// files that compile untagged and skip at runtime (Run panics without the tag, so
-// HostIP is never reached untagged), mirroring Host/Process being no-ops there.
+// HostIP requires building with -tags dst and is only meaningful inside a
+// simulation. This stub keeps HostIP referenceable from test files that compile
+// untagged and skip at runtime, mirroring Host and Process no-ops when Run is
+// not active.
 func HostIP(name string) string { return "" }

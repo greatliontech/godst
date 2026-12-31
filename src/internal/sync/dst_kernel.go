@@ -28,14 +28,15 @@ const (
 // KernelMutex is an uninterruptible critical-section lock for modeled OS,
 // network, environment, and simulation-topology tables under -tags dst.
 //
-// Unlike user sync.Mutex, KernelMutex enters the runtime kernel section
-// (dstKernelDepth > 0 and per-goroutine TSan sync+access suppression) before
-// touching lock state and exits only after releasing it. It therefore:
-//   - never yields at Level-2 access/atomic hooks, post-go yields, heap-limit
-//     GC triggers, or stack-shrink preemptions while held;
-//   - never emits universe-global DPOR conflicts or happens-before edges;
+// Unlike user sync.Mutex, KernelMutex enters the runtime kernel section before
+// touching lock state, raising dstKernelDepth and enabling per-goroutine TSan
+// sync and access suppression, and exits only after releasing the lock. It
+// therefore:
+//   - never yields at memory-access or atomic hooks, post-go yields, heap-limit
+//     GC triggers, or stack-shrink preemptions while held.
+//   - never emits universe-global DPOR conflicts or happens-before edges.
 //   - never publishes cross-goroutine TSan happens-before edges across
-//     simulated processes or unrelated goroutines; and
+//     simulated processes or unrelated goroutines.
 //   - never trips uninstrumented user-mutex detection when contended.
 //
 // Callers of KernelMutex must never block on channels, timers, or user locks

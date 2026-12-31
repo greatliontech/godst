@@ -12,24 +12,27 @@ import (
 //go:linkname dstInheritFile os.dstInheritFile
 func dstInheritFile(*os.File) (*os.File, error)
 
-// dstFSRunTeardown eagerly releases a completed run's filesystem host residue
-// (page-cache memfds, the mapping region); called from runLocked's teardown so
-// a run leaves the host descriptor table as it found it.
+// dstFSRunTeardown eagerly releases a completed run's filesystem host residue,
+// including page-cache memfds and the mapping region. Called from runLocked's
+// teardown so a run leaves the host descriptor table as it found it.
 //
 //go:linkname dstFSRunTeardown os.dstFSRunTeardown
 func dstFSRunTeardown()
 
 // InheritFile grants a Linux simulation explicit access to a host file. It
-// must be called from the root simulation body with a host-backed file; Host
+// must be called from the root simulation body with a host-backed file. Host
 // and Process bodies cannot grant host files because that would bypass node
 // isolation.
-// The returned file owns a hidden duplicate and must be closed; closing it
-// does not close file. Its Fd and SyscallConn methods are unavailable because
-// authority is carried by the returned File, never by a process-global numeric
-// descriptor. The capability supports Read, ReadAt, Write, WriteAt, Seek,
-// Stat, Sync, Truncate, Chmod, Readdir, deadlines, and Close; other
-// methods retain the simulated-file unsupported behavior. Other operating
-// systems return an error until they provide the same numeric-fd fence.
+//
+// The returned file owns a hidden duplicate and must be closed, while closing
+// it does not close file. Inside a simulation, its Fd method panics and its
+// SyscallConn method returns an unsupported-operation error because authority
+// is carried by the returned File capability rather than by a numeric
+// descriptor, unlike simulated VFS and /proc files which expose per-process
+// virtual FDs. The capability supports Read, ReadAt, Write, WriteAt, Seek,
+// Stat, Sync, Truncate, Chmod, Readdir, deadlines, and Close, while other
+// methods retain simulated-file unsupported behavior. Other operating systems
+// return an error until they provide the same numeric-fd fence.
 func InheritFile(file *os.File) (*os.File, error) {
 	return dstInheritFile(file)
 }

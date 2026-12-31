@@ -4,24 +4,24 @@
 
 package simulation
 
-// Network partition targeting. These imperative calls cut and restore links in the
-// simulated network during a run, so a SUT can test how it tolerates partitions.
-// They name hosts (the same names passed to Host); the call interns the name to the
-// host id the network keys connections by, and drives the partition through
-// runtime's always-linked passthrough into net (so simulation needs no direct
-// dependency on net). Partitioning is at flow granularity. The default Partition is
-// symmetric and blackholes: a cut link drops new dials' SYNs (they block until the
-// link heals or the dial's context/deadline/retransmit-horizon expires) and holds
-// established connections (reads block, writes buffer then block); a heal resumes
-// in-order delivery with no byte loss (DST-FAULT-SOUND). Two mode variants: PartitionRefuse
-// makes dials fail ECONNREFUSED fast (peer-down) instead of blackholing, and
-// PartitionOneWay cuts a single direction (from→to) while the reverse still flows.
-// Calls outside a run, or in a run whose binary does not link net, are no-ops (there
-// is no network to cut). Call them from within a Run: during an active run a call
-// from a goroutine outside the run's bubble panics (the caller-position rule,
-// docs/dst/faults.md "Fault callers fail loud too").
+// Network partition targeting. These imperative calls cut and restore links in
+// the simulated network during a run so a SUT can test how it tolerates
+// partitions. They name hosts declared with Host, resolve each name to the host
+// id used by net, and relay the partition through runtime's always-linked
+// passthrough into net without a direct package import. Partitioning acts at
+// flow granularity. The default Partition is symmetric and blackholes: a cut
+// link drops new TCP SYNs so dials block until the link heals or the dial's
+// context, deadline, or retransmit horizon expires, holds established TCP
+// connections so reads block after draining delivered bytes and writes buffer
+// up to SendBuffer then block until HealLink resumes in-order FIFO delivery,
+// and drops mid-flight and post-cut cross-host UDP datagrams. Two variants
+// refine link cuts: PartitionRefuse fails new TCP dials immediately with
+// ECONNREFUSED and pends 1-RTT connected-UDP refusals, while PartitionOneWay
+// cuts a single direction (from -> to) while the reverse direction still flows.
+// Calls outside a run or in binaries that do not link net are no-ops. During an
+// active run, calling from a goroutine outside the run's bubble panics.
 
-// Net-fault op codes — must match net's dst_partition.go.
+// Net-fault op codes must match net's dst_partition.go.
 const (
 	partOpPartition uint32 = iota + 1
 	partOpHeal
@@ -40,17 +40,17 @@ const (
 	partOpCrashProcConns
 )
 
-// Link-policy op codes — must match net's dst_partition.go.
+// Link-policy op codes must match net's dst_partition.go.
 const (
 	linkOpSetBoth uint32 = iota + 1
 	linkOpSetOneWay
 	linkOpClearBoth
 )
 
-// Partition cuts the network link between hosts a and b (symmetric). Connections
-// between them — in either direction — are blackholed and new dials across the cut
-// block, until HealLink(a, b) (or UnisolateHost on either) restores the link. Like every
-// victim-naming fault API, it panics during a run on an undeclared host or process
+// Partition cuts the network link between hosts a and b symmetrically. Traffic
+// between them in either direction is blackholed and new dials across the cut
+// block until HealLink(a, b) or UnisolateHost restores connectivity. Like every
+// victim-naming fault API, Partition panics during a run on an undeclared host
 // name and is a no-op outside a run.
 func Partition(a, b string) {
 	withBubbleFaultCaller("Partition", func() { dstNetPartitionOp(partOpPartition, lookupHost(a), lookupHost(b)) })
@@ -62,8 +62,8 @@ func HealLink(a, b string) {
 	withBubbleFaultCaller("HealLink", func() { dstNetPartitionOp(partOpHeal, lookupHost(a), lookupHost(b)) })
 }
 
-// IsolateHost cuts host from every other host at once (a full network partition of one
-// node), until UnisolateHost(host) restores it.
+// IsolateHost cuts host from every other host at once, modeling a full network
+// partition of one node until UnisolateHost(host) restores it.
 func IsolateHost(host string) {
 	withBubbleFaultCaller("IsolateHost", func() { dstNetPartitionOp(partOpIsolate, lookupHost(host), 0) })
 }
@@ -73,40 +73,40 @@ func UnisolateHost(host string) {
 	withBubbleFaultCaller("UnisolateHost", func() { dstNetPartitionOp(partOpHealHost, lookupHost(host), 0) })
 }
 
-// PartitionOneWay cuts ONLY the direction from→to (asymmetric): from's writes never
-// reach to (and to's dials of from time out), while to→from still delivers. This is a
-// real failure mode — asymmetric routing, a firewall dropping one direction — and a
-// classic distributed-systems adversary. HealLink(from, to) restores it (HealLink clears both
-// directions). Same victim-naming rules as Partition.
+// PartitionOneWay cuts ONLY the direction from -> to asymmetrically: outbound
+// traffic from from never reaches to and dials across the cut time out because
+// TCP handshakes require both directions, while to -> from traffic still
+// delivers. This models asymmetric routing or one-way firewall drops.
+// HealLink(from, to) clears cuts in both directions. Follows the same
+// victim-naming rules as Partition.
 func PartitionOneWay(from, to string) {
 	withBubbleFaultCaller("PartitionOneWay", func() { dstNetPartitionOp(partOpPartitionOneWay, lookupHost(from), lookupHost(to)) })
 }
 
-// PartitionRefuse cuts the link between hosts a and b (symmetric) in REFUSE mode: a
-// Dial across the cut fails fast with ECONNREFUSED (the peer answers RST — "peer down"
-// semantics), where Partition instead blackholes the dial (the SYN is dropped, the
-// dial blocks). Both are real TCP outcomes a SUT tests against; the choice is the
-// SUT's. Established connections behave as under Partition (reads block, writes buffer
-// then block); the mode governs only new connects. HealLink(a, b) restores it. The refuse
-// returns immediately, not after a half-RTT SYN traversal — the same recorded timing
-// simplification a direct ECONNREFUSED to a declared-but-unlistened port carries. If
-// the pair is ALSO isolated or blackhole-cut, the drop wins and the dial blackholes
-// (a dropped SYN elicits no RST), never a false ECONNREFUSED.
+// PartitionRefuse cuts the link between hosts a and b symmetrically in REFUSE
+// mode: a new TCP Dial across the cut fails immediately with ECONNREFUSED as if
+// the peer answered RST, and connected UDP sends pend a 1-RTT one-shot
+// ECONNREFUSED, whereas Partition blackholes the traffic instead. Established
+// TCP connections behave as under Partition, blocking reads after delivered
+// bytes drain and buffering writes up to SendBuffer. HealLink(a, b) restores
+// the link. If the pair is ALSO isolated or blackhole-cut, blackhole drop
+// dominates and new dials block rather than returning ECONNREFUSED.
 func PartitionRefuse(a, b string) {
 	withBubbleFaultCaller("PartitionRefuse", func() { dstNetPartitionOp(partOpPartitionRefuse, lookupHost(a), lookupHost(b)) })
 }
 
-// ConfigureLink installs cfg symmetrically on both directions (a→b and b→a)
-// between hosts a and b, overriding Options.Network.CrossHost for that pair.
-// Within cfg, 0 means 0 delay, 0 jitter, or unlimited bandwidth on those
-// directions (enabling fast intra-AZ links inside a slow WAN baseline as well
-// as slow links inside a fast baseline). Overrides take effect dynamically on
-// both new Dial handshakes and subsequent outbound segments (Write, CloseWrite,
-// graceful Close FIN) on already-established connections, and survive both
-// HealLink and CrashHost until cleared by UnconfigureLink or run end.
-// Same-host pairs (a == b) validate host names and cfg bounds while remaining
-// instant and unthrottled. Negative fields or Latency+(Jitter-1) overflow
-// panic before mutating state; outside a run, valid calls are no-ops.
+// ConfigureLink installs cfg symmetrically on both directions (a -> b and
+// b -> a) between hosts a and b, overriding Options.Network.CrossHost for that
+// pair. Within cfg, zero fields specify 0 delay, 0 jitter, unlimited bandwidth,
+// and lossless in-order delivery, enabling fast intra-AZ links inside a slow
+// WAN baseline as well as slow or lossy links inside a fast baseline. Overrides
+// take effect dynamically on new TCP Dial handshakes, subsequent outbound TCP
+// segments (Write, CloseWrite, and graceful Close FIN), and outbound cross-host
+// UDP datagrams, and survive both HealLink and CrashHost until cleared by
+// UnconfigureLink or run end. Same-host pairs (a == b) validate host names and
+// cfg bounds while remaining instant and lossless. Invalid LinkConfig fields or
+// Latency+(Jitter-1) overflow panic before mutating state, and valid calls
+// outside a run are no-ops.
 func ConfigureLink(a, b string, cfg LinkConfig) {
 	withBubbleFaultCaller("ConfigureLink", func() {
 		lat, jit, bw, loss, dup, reorder := validateLinkConfig("ConfigureLink", cfg)
@@ -137,22 +137,23 @@ func UnconfigureLink(a, b string) {
 	})
 }
 
-// ResetLinkConns injects ECONNRESET on every active connection between hosts a and b (in
-// either direction), modeling a transient that tears those flows down — a real RST
-// from a middlebox. Both ends survive and receive the RST as a real kernel would:
-// each drains the bytes already delivered to its receive queue, then reads fail
-// ECONNRESET and writes fail immediately; in-flight buffered bytes are dropped.
-// Per-link LinkConfig overrides are unaffected (use UnconfigureLink to clear link policy).
+// ResetLinkConns injects ECONNRESET on every active TCP connection between
+// hosts a and b in either direction, modeling a transient middlebox or router
+// RST that tears those flows down. Both endpoints survive and observe real
+// kernel RST behavior: each drains bytes already delivered to its receive
+// queue, then reads fail with ECONNRESET and writes fail immediately while
+// in-flight buffered bytes are dropped. Per-link LinkConfig overrides are
+// unaffected and can be cleared with UnconfigureLink.
 func ResetLinkConns(a, b string) {
 	withBubbleFaultCaller("ResetLinkConns", func() { dstNetPartitionOp(partOpResetPair, lookupHost(a), lookupHost(b)) })
 }
 
-// ResetProcessConns injects ECONNRESET on every active connection owned by any live
-// invocation of process proc on host (pass host == "" for a process declared on
-// the unnamed root host) — modeling that process's sockets being torn down as a
-// lighter-weight precursor to CrashProcess. The process itself stays alive, so
-// every end — its own included — drains its delivered bytes before failing
-// ECONNRESET; in-flight bytes are dropped.
+// ResetProcessConns injects ECONNRESET on every active TCP connection owned by
+// any live invocation of process proc on host, modeling socket teardown as a
+// lighter-weight precursor to CrashProcess. Pass host == "" for a process
+// declared on the unnamed root host. The process itself stays alive, so both
+// endpoints drain already-delivered bytes before failing with ECONNRESET while
+// in-flight bytes are dropped.
 func ResetProcessConns(host, proc string) {
 	withBubbleFaultCaller("ResetProcessConns", func() {
 		var hid uint32

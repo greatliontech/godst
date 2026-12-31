@@ -10,34 +10,30 @@ import (
 	"testing"
 )
 
-// The declarative topology layer: a World is a declared set of hosts, each
-// carrying the Boot function its machine runs at power-on — initially and
-// again at every reboot — plus one SCRIPT goroutine that drives the
-// experiment (exchanges, fault injection, assertions) through a Ctl handle.
+// Declarative topology layer: a World is a declared set of hosts, each carrying
+// the Boot function its machine runs at initial power-on and at every reboot,
+// plus one driver script goroutine that orchestrates message exchanges, fault
+// injection, and assertions through a Ctl handle.
 //
-// The layer is sugar over the imperative core and composes ONLY existing
-// primitives: each declaration is a Host call, a reboot is the same host's
-// re-declaration running the same Boot, faults are the package-level fault
-// APIs (legal from the script, a scheduled bubble goroutine), and the end of
-// the world powers every machine off (CrashHost) so long-lived SUT
-// goroutines — server accept loops, tick loops — end the run without
-// hand-rolled teardown plumbing: a crashed machine's goroutines are
-// descheduled permanently, which the run's exit accepts. Anything the layer
-// cannot express drops down to the core without friction; the two tiers
-// share every semantic.
+// This layer composes existing imperative primitives directly: each declaration
+// invokes HostWith, a reboot re-declares the host and re-runs its Boot, faults
+// use the package-level fault APIs from the scheduled script goroutine, and
+// ending the world powers every machine off via CrashHost so long-lived server
+// accept loops and ticker goroutines exit without custom shutdown channels.
+// Anything the declarative layer does not express can drop down to Host and
+// Process directly with identical semantics.
 //
-// The common entries are World (a self-contained run) and WorldTest (the
-// testing.T form). StartWorld/Ctl.End are the composition tier: boot the
-// same declared topology inside any already-running simulation — most
-// usefully an Explore SUT, so a discovery sweep and its pinned-seed
-// regression share one topology.
+// World runs a self-contained simulation and WorldTest integrates with
+// testing.T. StartWorld and Ctl.End compose the same declared topology inside
+// an already-running simulation such as an Explore SUT so discovery sweeps and
+// pinned-seed regressions can share one cluster declaration.
 
 // A HostDecl declares one host of a World: its name, its configuration, and
-// the Boot function its machine runs at power-on. Boot is the host's Host
-// body: it runs inline at declaration (declare processes and spawn
-// long-lived work, then return) and runs AGAIN at every Ctl.RestartHost —
-// a reboot boots the same software, against whatever the host's durable
-// disk image preserved.
+// the Boot function its machine runs at power-on. Boot serves as the host's
+// Host body: it runs inline at declaration to start processes and spawn
+// long-lived background work before returning, and runs AGAIN on every
+// Ctl.RestartHost so reboots start the same software against whatever the
+// host's durable disk image preserved.
 type HostDecl struct {
 	Name   string
 	Config HostConfig
@@ -50,17 +46,16 @@ type Ctl struct {
 	ended bool
 }
 
-// World runs a declared topology under seed: every host is declared and
-// booted in declaration order, script runs as the experiment's driver — the
-// single goroutine faults are injected from — and when script returns the
-// world ENDS: every machine powers off in reverse declaration order, so
-// long-lived SUT goroutines die with their machines and the run exits
-// cleanly. Assertions belong in the script (or in state it captures);
-// after World returns, the world is gone.
+// World runs a declared topology under seed. Every host is declared and booted
+// in slice order, script runs as the experiment's driver goroutine, and when
+// script returns every machine powers off in reverse declaration order so
+// long-lived SUT goroutines terminate with their machines and the run exits
+// cleanly. Place assertions inside script or in state it captures, because the
+// world is torn down before World returns.
 //
-// Faults are the package-level APIs (Partition, CrashHost, FailDisk, …),
-// called from the script; Ctl adds what only the declaration layer can
-// offer — RestartHost, the reboot that re-runs the declared Boot.
+// Package-level fault APIs such as Partition, CrashHost, and FailDisk are
+// called directly from script, while Ctl provides RestartHost to power-cycle a
+// host and re-run its declared Boot.
 func World(seed uint64, opts Options, hosts []HostDecl, script func(*Ctl)) {
 	RunWith(seed, opts, func() {
 		ctl := StartWorld(hosts)
@@ -69,8 +64,8 @@ func World(seed uint64, opts Options, hosts []HostDecl, script func(*Ctl)) {
 	})
 }
 
-// WorldTest is World with the testing integration Test provides (failures
-// report through t; the script receives it for assertions).
+// WorldTest is World integrated with testing.T: failures report through t and
+// script receives the bubble-scoped *testing.T for assertions.
 func WorldTest(t *testing.T, seed uint64, opts Options, hosts []HostDecl, script func(*testing.T, *Ctl)) {
 	TestWith(t, seed, opts, func(t *testing.T) {
 		ctl := StartWorld(hosts)
@@ -80,14 +75,12 @@ func WorldTest(t *testing.T, seed uint64, opts Options, hosts []HostDecl, script
 }
 
 // StartWorld declares and boots hosts inside an already-running simulation
-// (a Run, Test, or Explore body) and returns the world's Ctl — the
-// composition tier under World/WorldTest. The caller owns the world's end:
-// defer Ctl.End so the machines power off when the driving code returns —
-// from OUTSIDE any declared host's Host body: powering off the machine the
-// calling goroutine currently belongs to meets CrashHost's own refusal
-// (World/WorldTest cannot hit this — their deferred End runs after every
-// Host body has popped). Call it from a scheduled bubble goroutine, as the
-// fault APIs require.
+// such as a Run, Test, or Explore body and returns the world's Ctl handle. The
+// caller owns teardown: defer ctl.End() from OUTSIDE any declared host's Host
+// body so all machines power off when the driver returns. Calling End from
+// inside a declared host's own Host body panics under CrashHost's self-driver
+// refusal, whereas World and WorldTest run their deferred End after every Host
+// body has popped. Call StartWorld from a scheduled bubble goroutine.
 func StartWorld(hosts []HostDecl) *Ctl {
 	seen := make(map[string]bool, len(hosts))
 	for _, d := range hosts {
@@ -95,8 +88,8 @@ func StartWorld(hosts []HostDecl) *Ctl {
 			panic("testing/simulation: HostDecl " + d.Name + " has no Boot")
 		}
 		if seen[d.Name] {
-			// A duplicate would run its Boot on the already-up machine with
-			// no power-on edge — refuse at the declaration, loudly.
+			// A duplicate would run its Boot on an already-up machine with no
+			// power-on edge, so refuse at declaration loudly.
 			panic("testing/simulation: duplicate HostDecl " + d.Name)
 		}
 		seen[d.Name] = true
@@ -105,17 +98,16 @@ func StartWorld(hosts []HostDecl) *Ctl {
 	return &Ctl{decls: append([]HostDecl(nil), hosts...)}
 }
 
-// RestartHost reboots the named declared host: the machine comes back up
-// (dials reach its kernel again) with its filesystem torn to the durable
-// image, and runs its declared Boot — the same software booting against
-// what the disk preserved. The host need not have crashed first: restarting
-// a live host is the abrupt power-cycle. Panics on a name the world never
-// declared, like the fault APIs it composes — and, like End, must be called
-// from outside the restarted host's own Host body (CrashHost's refusal).
+// RestartHost power-cycles the named declared host via CrashHost followed by
+// HostWith(d.Name, d.Config, d.Boot). The machine comes back up with its
+// filesystem restored to its durable image and re-runs its declared Boot
+// against what disk durability preserved. The host need not have crashed first.
+// RestartHost panics on an undeclared host name and must be called from outside
+// the target host's own Host body.
 func (c *Ctl) RestartHost(name string) {
 	for _, d := range c.decls {
 		if d.Name == name {
-			CrashHost(name) // a power-cycle of a live host begins with the power loss; a no-op if already down
+			CrashHost(name) // power loss first if live, or a no-op if already down
 			HostWith(d.Name, d.Config, d.Boot)
 			return
 		}
@@ -123,10 +115,10 @@ func (c *Ctl) RestartHost(name string) {
 	panic("testing/simulation: RestartHost of undeclared host " + name)
 }
 
-// End powers off every declared machine in reverse declaration order — the
-// end of the world. Long-lived SUT goroutines die with their machines, so
-// the surrounding run exits cleanly with no per-test teardown plumbing.
-// Idempotent; World/WorldTest call it for you.
+// End powers off every declared machine in reverse declaration order so
+// long-lived SUT goroutines terminate with their machines and the surrounding
+// run exits cleanly without manual teardown plumbing. End is idempotent, and
+// World and WorldTest call it automatically.
 func (c *Ctl) End() {
 	if c.ended {
 		return
@@ -139,14 +131,13 @@ func (c *Ctl) End() {
 	}
 }
 
-// ExploreTest is the discovery sweep's test bridge: it runs sut under seed
-// exploration with opts' budgets and reports every failure as a REPLAYABLE
-// artifact through t. It skips itself under -short — exploration is
-// discovery, off the fast path; the convention (docs/README.md) is that
-// gates run pinned-seed Test/TestWith regressions and every failing seed an
-// ExploreTest surfaces is promoted to one. Truncated coverage (budgets hit,
-// overflow, foreign goroutines) reports through t.Log — visible, never a
-// silent cap.
+// ExploreTest runs sut under systematic schedule exploration with opts and
+// reports every discovered failure as a replayable Replay call through t. It
+// skips automatically under -short so fast test gates run pinned-seed Test,
+// TestWith, or Replay regressions while non-short runs perform discovery
+// sweeps. Truncated coverage from schedule budgets, trace overflow,
+// uninstrumented mutexes, or foreign goroutines is logged via t.Log so coverage
+// limits are always visible.
 func ExploreTest(t *testing.T, seed uint64, opts ExploreOptions, sut func() error) {
 	t.Helper()
 	if testing.Short() {
@@ -162,12 +153,11 @@ func ExploreTest(t *testing.T, seed uint64, opts ExploreOptions, sut func() erro
 	}
 }
 
-// formatExploreReport renders an ExploreResult as ExploreTest reports it:
-// one replayable artifact per failure (the full replay token — Schedule,
-// AccessForces, Options, AND ForeignSched, which Replay consumes to
-// diagnose prefix divergence correctly on foreign-tainted failures), and
-// one note per coverage or oracle condition — each condition independently,
-// so no cap or dropped signal is ever silent.
+// formatExploreReport renders an ExploreResult for ExploreTest: one replayable
+// Failure literal per failure carrying Schedule, AccessForces, Options, trace
+// capacities, and ForeignSched for prefix-divergence attribution, plus one note
+// per coverage or oracle condition so no budget cap or dropped signal is
+// silent.
 func formatExploreReport(seed uint64, r ExploreResult) (failures, notes []string) {
 	for i, f := range r.Failures {
 		kind := "assertion"

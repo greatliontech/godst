@@ -14,17 +14,18 @@ import (
 //go:linkname dstHostFSFor os.dstHostFSFor
 func dstHostFSFor(host uint32) fs.FS
 
-// HostFS returns a read-only view of host name's simulated filesystem, for harness
-// assertions on a node's persisted state from outside that node — "did all replicas
-// converge?", "did this host commit before it crashed?" — without running as the
-// node (idiom 2). A process reading its OWN disk uses ordinary os calls inside its
-// Host/Process body, exactly as real recovery code does (idiom 1). The view is
-// read-only by construction (it is an fs.FS), so it can never become a cross-host
-// back-channel write. It is scoped to the active simulation run (reflecting the
-// run's current tree for host name; a host with no filesystem activity reports the
-// empty baseline plus /dev and /tmp); post-run or cross-run operations on a
-// returned fs.FS fail with fs.ErrClosed, and calling HostFS during an active run
-// from outside the run's bubble panics.
+// HostFS returns a read-only fs.FS view of host name's simulated root disk,
+// also implementing fs.StatFS, fs.ReadDirFS, and fs.ReadLinkFS, so test
+// harnesses can assert on a node's persisted state from outside that node
+// without running code inside it. A process reading its OWN disk uses ordinary
+// os calls inside its Host or Process body just as real recovery code does.
+// Because the returned handle is a read-only fs.FS, it can never act as a
+// cross-host write channel. It reflects host name's live physical root-disk
+// tree during the active simulation run (bypassing /proc and dynamic
+// sub-mounts), starting from the empty baseline with /dev and /tmp when no
+// files have been written. Post-run or cross-run operations on a returned fs.FS
+// fail with fs.ErrClosed, and calling HostFS during an active run from outside
+// the run's bubble panics.
 func HostFS(name string) fs.FS {
 	var out fs.FS
 	withBubbleInspectCaller("HostFS", func() {

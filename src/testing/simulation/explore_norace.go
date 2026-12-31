@@ -6,8 +6,8 @@
 
 package simulation
 
-// dstRaceErrors returns 0 in a non-race build: the data-race oracle (D5) is only
-// available under -race. Explore still enumerates interleavings and reports SUT
-// assertion failures; it just records no data-race failures. (runtime.RaceErrors
-// exists only in race builds, so it cannot be referenced here.)
+// dstRaceErrors returns 0 in a non-race build because the happens-before
+// data-race oracle is only available under -race, where runtime.RaceErrors
+// exists. Explore still enumerates interleavings and reports SUT assertion,
+// panic, and deadlock failures, recording no data-race failures.
 func dstRaceErrors() int { return 0 }

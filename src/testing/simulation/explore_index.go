@@ -5,41 +5,39 @@
 package simulation
 
 // Indexed conflict detection for the offline DPOR access passes. The dependency
-// relation pairs only accesses whose byte intervals overlap, so the passes that
-// consume it — the concurrent-conflicting-pair enumeration (source-set race
-// analysis, replay-force promotion) and dporTraceClocks' conflict edges — need
-// only each access's PER-ADDRESS history, never the whole log. These indexes
-// bucket the log by the 256-byte pages an interval covers (mirroring the
-// runtime's live-filter page index, runtime/dst_explore.go) and consult
-// same-page histories instead of scanning all prior accesses: the all-pairs
-// scans are quadratic in the log and a store-sized SUT records ~65k accesses
-// per schedule, which put minutes inside a single pass.
+// relation pairs only accesses whose byte intervals overlap, so concurrent
+// conflicting-pair enumeration for source-set race analysis and replay-force
+// promotion, as well as dporTraceClocks conflict edges, need only each
+// access's PER-ADDRESS history rather than the whole log. These indexes bucket
+// the log by the 256-byte pages an interval covers, mirroring the runtime's
+// live-filter page index in runtime/dst_explore.go, and consult same-page
+// histories instead of scanning all prior accesses. All-pairs scans are
+// quadratic in log length and take minutes on ~65k-access schedules.
 //
-// Both indexes are EXACT, not approximate — the enumerated pair set, its
+// Both indexes are EXACT rather than approximate: the enumerated pair set, its
 // processing order, and the computed clocks are identical to the all-pairs
-// scans', so the completeness (DST-L2-3) and determinism (DST-L2-2) arguments
-// carry over unchanged:
+// scans, preserving DPOR completeness and replay determinism unchanged:
 //
-//   - Concurrency needs no per-pair clock test. In dporClocks' vector clocks an
-//     access's own component is its per-goroutine ordinal (it ticks exactly
-//     once per own access, and cross-goroutine merges cannot raise a
-//     component above its owner's tick count), and for i < j in commit order
-//     "j happens-before i" is impossible (j's tick does not exist at i's
-//     snapshot). So for cross-goroutine i < j: concurrent(i, j) iff
-//     ord(i) > clk[j][pidx(seq_i)] — a goroutine's accesses concurrent with j
-//     are a contiguous TAIL of its history, located by one ordinal comparison
-//     (binary search), never a per-pair HB test.
+//   - Concurrency needs no per-pair clock test. In dporClocks vector clocks an
+//     access's own component equals its per-goroutine ordinal because it ticks
+//     once per own access and cross-goroutine merges never raise a component
+//     above its owner's tick count. For i < j in commit order, j cannot
+//     happen-before i because j's tick did not exist at i's snapshot. Thus for
+//     cross-goroutine i < j, concurrent(i, j) holds iff
+//     ord(i) > clk[j][pidx(seq_i)]. A goroutine's accesses concurrent with j
+//     form a contiguous TAIL of its history located by binary search over
+//     ordinals without per-pair happens-before checks.
 //
-//   - dporTraceClocks' conflict edges need only the LAST conflicting access
-//     per goroutine: same-goroutine clock snapshots are monotone (cur only
-//     grows), so merging the last conflicting access's clock is merge-identical
-//     to merging every earlier same-goroutine conflicting clock.
+//   - dporTraceClocks conflict edges need only the LAST conflicting access per
+//     goroutine: same-goroutine clock snapshots grow monotonically, so merging
+//     the last conflicting access's clock is identical to merging every earlier
+//     same-goroutine conflicting clock.
 //
 // Interval handling: an access spanning more than accIdxMaxSpan pages is held
 // on a small always-consulted large list instead of being indexed under every
-// page; a QUERY spanning more than accIdxMaxQuery pages falls back to the exact
-// full scan of the prior log. Range accesses are few (the compiler emits them
-// for composite copies), so both fallbacks stay off the hot path.
+// page, and a QUERY spanning more than accIdxMaxQuery pages falls back to the
+// exact full scan of the prior log. Wide range accesses from composite copies
+// are rare, so both fallbacks stay off the hot path.
 
 import "sort"
 
@@ -53,14 +51,13 @@ func accIdxPages(addr, size uintptr) (start, end uintptr) {
 	return addr >> accIdxPageShift, (accessRangeEnd(addr, size) - 1) >> accIdxPageShift
 }
 
-// accPairEntry is one indexed access: its log index and its goroutine's
+// accPairEntry is one indexed access holding its log index and its goroutine's
 // per-goroutine ordinal (own vector-clock component), ascending in both within
-// a history. int32 log indices are sound because the access-log capacity never
-// exceeds exploreBudgetClamp (half MaxInt32 — the runtime's page-node pool
-// doubles it and chains 1-based int32 indices): the default is
-// exploreMaxAccesses (1<<16), and ExploreOptions.MaxAccesses — the arc-scale
-// override — clamps there (exploreConfigFromOptions). MaxSteps raises only
-// the decision budget.
+// a history. int32 log indices are safe because access-log capacity is clamped
+// to exploreBudgetClamp at half MaxInt32, leaving room for the runtime's
+// 2x-sized 1-based int32 page-node pool. The default capacity is
+// exploreMaxAccesses (1<<16), and ExploreOptions.MaxAccesses clamps at
+// exploreBudgetClamp while MaxSteps raises only the decision budget.
 type accPairEntry struct {
 	log int32
 	ord uint32
@@ -72,8 +69,8 @@ type accPairHist struct {
 	entries []accPairEntry
 }
 
-// accPairPage holds the per-goroutine histories of one page, in first-touch
-// order (deterministic: commit order is deterministic under a schedule).
+// accPairPage holds the per-goroutine histories of one page in deterministic
+// first-touch commit order.
 type accPairPage struct {
 	procs []*accPairHist
 }
@@ -87,7 +84,7 @@ type accPairIndex struct {
 func (ix *accPairIndex) add(tr exploreTrace, k int, ord uint32) {
 	addr := tr.accAddr[k]
 	if addr == 0 {
-		return // no conflict identity; can never pair
+		return // no conflict identity, so it can never pair
 	}
 	start, end := accIdxPages(addr, accessSize(tr, k))
 	if end-start >= accIdxMaxSpan {
@@ -118,10 +115,10 @@ func (ix *accPairIndex) add(tr exploreTrace, k int, ord uint32) {
 
 // appendConcurrentConflicting appends to dst the log indices i < j that
 // conflict with j (overlapping intervals, >=1 write, different goroutine) and
-// are concurrent with it under clk (dporClocks' sync HB) — exactly the pairs
-// the all-pairs scan `accessConflict && dporConcurrent` admits. Unsorted;
-// each index appears once (a pair spanning several shared pages is emitted
-// only at the first page both intervals cover).
+// are concurrent with j under clk, matching the all-pairs
+// `accessConflict && dporConcurrent` filter. Results are unsorted and each
+// index appears once because pairs spanning multiple shared pages are emitted
+// only at their first common page.
 func (ix *accPairIndex) appendConcurrentConflicting(dst []int, tr exploreTrace, clk [][]uint32, pidx map[uint64]int, j int) []int {
 	jAddr := tr.accAddr[j]
 	if jAddr == 0 {
@@ -150,9 +147,8 @@ func (ix *accPairIndex) appendConcurrentConflicting(dst []int, tr exploreTrace, 
 				continue
 			}
 			bound := clk[j][pidx[h.seq]]
-			// First entry with ord > bound: everything at or below the bound
-			// happens-before j (ordinal argument above); the rest is the
-			// concurrent tail.
+			// First entry with ord > bound: entries at or below bound
+			// happen-before j, and the remaining slice is the concurrent tail.
 			lo, hi := 0, len(h.entries)
 			for lo < hi {
 				mid := int(uint(lo+hi) >> 1)
@@ -167,8 +163,8 @@ func (ix *accPairIndex) appendConcurrentConflicting(dst []int, tr exploreTrace, 
 				if !accessConflict(tr, i, j) {
 					continue
 				}
-				// Emit a multi-shared-page pair only at the FIRST common page,
-				// so each pair appears exactly once (as in the all-pairs scan).
+				// Emit a multi-shared-page pair only at the FIRST common page
+				// so each pair appears exactly once, matching the all-pairs scan.
 				if fp, _ := accIdxPages(tr.accAddr[i], accessSize(tr, i)); max(fp, start) != p {
 					continue
 				}
@@ -191,21 +187,19 @@ func (ix *accPairIndex) appendConcurrentConflicting(dst []int, tr exploreTrace, 
 }
 
 // forEachConcurrentConflictingPair streams every concurrent conflicting pair
-// of access-log entries to visit, in the all-pairs scan's order: j ascending,
-// i descending within each j. clk/pidx are dporClocks' sync-HB clocks for tr.
-// Streaming, never materialized: a race-dense trace's pair set is quadratic in
-// the log, and only the per-j candidate buffer (bounded by j's concurrency
-// window) is held.
+// of access-log entries to visit in all-pairs scan order: j ascending and i
+// descending within each j. clk and pidx are dporClocks sync-HB clocks for tr.
+// Pairs are streamed rather than materialized because a race-dense trace has
+// O(n^2) pairs while the per-j candidate buffer stays bounded by j's
+// concurrency window.
 func forEachConcurrentConflictingPair(tr exploreTrace, clk [][]uint32, pidx map[uint64]int, visit func(i, j int)) {
 	ix := &accPairIndex{pages: map[uintptr]*accPairPage{}}
 	var cand []int
 	for j := range tr.accSeq {
 		cand = ix.appendConcurrentConflicting(cand[:0], tr, clk, pidx, j)
-		// Descending i, matching the scan order. O(w log w) in the window
-		// size, not O(w²): on a race-dense trace the window approaches j and
-		// a quadratic per-j sort would make the streamed enumeration cubic
-		// overall — worse than the scan it replaced. Candidates are unique
-		// ints, so sortedness alone fixes the order deterministically.
+		// Sort descending by i in O(w log w) to match the all-pairs scan order
+		// without degrading to cubic total work on wide concurrency windows.
+		// Candidate indices are unique, so sorting fixes the exact order.
 		sort.Sort(sort.Reverse(sort.IntSlice(cand)))
 		for _, i := range cand {
 			visit(i, j)
@@ -224,10 +218,10 @@ type accLastGroup struct {
 	lastWrite  int32
 }
 
-// accLastIndex indexes accesses for dporTraceClocks' conflict edges: per page,
-// per (goroutine, exact interval), the last read/write log indices. Merging
-// only these is merge-identical to merging every conflicting prior access
-// (same-goroutine snapshots are monotone; see the file comment).
+// accLastIndex indexes accesses for dporTraceClocks conflict edges, tracking
+// the last read and write log indices per page and (goroutine, exact interval).
+// Merging only these last indices is identical to merging every conflicting
+// prior access because same-goroutine clock snapshots grow monotonically.
 type accLastIndex struct {
 	pages map[uintptr][]accLastGroup
 	large []int32
@@ -266,12 +260,12 @@ func (ix *accLastIndex) add(tr exploreTrace, k int) {
 	}
 }
 
-// appendConflictDominators appends to dst, for access li, a set of earlier
-// conflicting accesses whose clocks dominate every earlier conflicting
-// access's clock — the per-(page, goroutine, interval) last matching access
-// plus every conflicting large-list access (or, for a very wide li, the exact
-// set). Deterministic order; an index may repeat (multi-page groups) — the
-// consumer's merge is idempotent.
+// appendConflictDominators appends to dst a set of earlier accesses
+// conflicting with li whose clocks dominate every earlier conflicting access's
+// clock. This consists of the per-(page, goroutine, interval) last matching
+// access plus any conflicting large-list accesses, or the exact scan set for a
+// very wide li. Order is deterministic, and duplicate indices from multi-page
+// groups are harmless because vector-clock merge is idempotent.
 func (ix *accLastIndex) appendConflictDominators(dst []int, tr exploreTrace, li int) []int {
 	addr := tr.accAddr[li]
 	if addr == 0 {

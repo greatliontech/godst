@@ -4,25 +4,24 @@
 
 package simulation
 
-// Level-2 systematic interleaving exploration. Explore drives repeated bubble
-// re-executions of a SUT, each following an explicit scheduling-decision prefix
-// (the scheduled strategy, runtime/dst_explore.go), and enumerates the sound
-// interleavings — exhaustively, or (later) pruned by DPOR. The runtime is a pure
-// schedule-follower + trace-recorder; the exploration "brain" lives here, offline
-// between Runs. See docs/dst/exploration.md "Level 2 — access-granularity interleaving
-// + DPOR".
+// Access-granularity systematic interleaving exploration. Explore drives
+// repeated bubble re-executions of a SUT, each following an explicit
+// scheduling-decision prefix via the scheduled strategy in
+// runtime/dst_explore.go, and enumerates sound interleavings exhaustively or
+// pruned by DPOR. The runtime acts as a pure schedule follower and trace
+// recorder while the exploration search runs offline here between runs.
 
 // ExploreMode selects the interleaving-exploration algorithm.
 type ExploreMode int
 
 const (
-	// Exhaustive enumerates every distinct sound interleaving by brute force over
-	// the scheduling-decision tree. Complete but exponential; the baseline DPOR
-	// must match.
+	// Exhaustive enumerates every distinct sound interleaving by brute force
+	// over the scheduling-decision tree. It is complete and exponential in
+	// choice depth, serving as the reference baseline that DPOR matches.
 	Exhaustive ExploreMode = iota
-	// DPOR (dynamic partial-order reduction) explores one interleaving per
-	// Mazurkiewicz equivalence class, pruning provably-equivalent reorderings —
-	// finding the same bugs as Exhaustive with far fewer runs.
+	// DPOR implements dynamic partial-order reduction, exploring one
+	// interleaving per Mazurkiewicz equivalence class and pruning equivalent
+	// reorderings to expose the same bugs as Exhaustive with far fewer runs.
 	DPOR
 )
 
@@ -42,51 +41,47 @@ type AccessForce struct {
 
 // Failure records an interleaving under which the SUT reported a bug.
 type Failure struct {
-	// Schedule is the decision prefix — the stable per-bubble goroutine indices
-	// (dstSeq, not goid) chosen in decision order.
+	// Schedule is the decision prefix of stable per-bubble goroutine indices
+	// (dstSeq rather than goid) chosen in decision order.
 	Schedule []uint64
 	// AccessForces are the forced access-yield watchpoints active when this failure was
 	// observed. Replaying a race first found before promotion convergence requires these
 	// in addition to Schedule, because TSan dedups race reports process-wide.
 	AccessForces []AccessForce
-	// Err is non-empty iff sut returned a non-nil error while executing this
-	// schedule (an assertion failure).
+	// Err is non-empty iff sut returned a non-nil assertion error while
+	// executing this schedule.
 	Err string
 	// Race is true iff the -race detector reported a NEW data race during this
-	// schedule's run (the D5 oracle). False means the failure is a SUT assertion
-	// (Err != ""), a SUT panic (Panic != ""), or a synctest deadlock
-	// (Deadlock != ""). In a non-race build Race is always false. The detector
-	// dedups by signature, so each distinct race yields exactly one Race failure:
-	// the first schedule that exhibits it.
+	// schedule's run. False means the failure is a SUT assertion (Err != ""), a
+	// SUT panic (Panic != ""), or a synctest deadlock (Deadlock != ""). In a
+	// non-race build Race is always false. Because TSan deduplicates reports by
+	// signature, each distinct race yields one Race failure on the first
+	// schedule that exhibits it.
 	Race bool
 	// Panic is non-empty iff the SUT panicked while executing this schedule, including
 	// from a SUT-created child goroutine or finalizer/cleanup callback. The Schedule
-	// and AccessForces replay the same interleaving; Replay panics again for panic
+	// and AccessForces replay the same interleaving, and Replay panics again for panic
 	// failures.
 	Panic string
 	// Deadlock is non-empty iff the schedule ended with a synctest deadlock. Replay
 	// panics with the same deadlock marker for deadlock failures.
 	Deadlock string
-	// ForeignSched is true iff foreign (non-simulation) goroutines were
-	// scheduled during the run that exhibited this failure —
-	// ExploreResult.ForeignSched's per-failure form. Replay of such a
-	// failure is best-effort: simulation membership is sticky, so recorded
-	// schedules are churn-invariant for the known-sensitive workload
-	// classes, but foreign work can still shift infrastructure-mediated
-	// progress (the time-advance machinery is a recorded open divergence) —
-	// a prefix divergence aborts loudly, while a divergence that keeps
-	// every prefix entry enabled remains undetected (Failure carries no
-	// enabled sets): a silently different interleaving can report
-	// Failed()==false.
+	// ForeignSched is true iff foreign non-simulation goroutines were scheduled
+	// during the run that exhibited this failure, mirroring
+	// ExploreResult.ForeignSched per failure. Replay of such a failure is
+	// best-effort: simulation membership is sticky, yet foreign work during
+	// idle time-advance windows can shift progress. A prefix divergence aborts
+	// loudly, whereas a shift that leaves every prefix entry enabled can run a
+	// different interleaving and report Failed() == false.
 	ForeignSched bool
 	// Options records the simulation environment, network, memory, wedge, and
 	// CrashTear configuration under which this failure was discovered so Replay
-	// restores the identical execution parameters (DST-FAULT-REPLAY).
+	// restores identical execution parameters.
 	Options Options
-	// MaxSteps, MaxAccesses, and MaxEdges record the ExploreOptions trace budgets
-	// under which this failure was discovered so Replay initializes the runtime's
-	// live shared-address filter and trace tables to the identical capacities
-	// (preventing filter-overflow yield-point divergence during Replay).
+	// MaxSteps, MaxAccesses, and MaxEdges record the ExploreOptions trace
+	// budgets under which this failure was discovered so Replay initializes the
+	// runtime's live shared-address filter and trace tables to matching
+	// capacities, avoiding filter-overflow yield divergence during Replay.
 	MaxSteps    int
 	MaxAccesses int
 	MaxEdges    int
@@ -112,73 +107,55 @@ func (r ReplayResult) Failed() bool {
 type ExploreResult struct {
 	// Schedules is the number of interleavings actually explored.
 	Schedules int
-	// Failures lists every explored interleaving that exhibited a bug: the SUT returned
-	// a non-nil error (Failure.Err), panicked (Failure.Panic), deadlocked
-	// (Failure.Deadlock), or the -race detector reported a new data race
-	// (Failure.Race; see D5), each with its replay metadata.
+	// Failures lists every explored interleaving that exhibited a bug where the
+	// SUT returned a non-nil error (Failure.Err), panicked (Failure.Panic),
+	// deadlocked (Failure.Deadlock), or triggered a new -race report
+	// (Failure.Race), each carrying its replay metadata.
 	Failures []Failure
-	// Exhausted is true iff the (pruned) interleaving space was fully covered. It
-	// is false when Overflow truncated coverage or ForeignSched downgraded it.
+	// Exhausted is true iff the pruned interleaving space was fully covered. It
+	// is false when BudgetHit, Overflow, ForeignSched, or Uninstrumented
+	// truncated or downgraded coverage.
 	Exhausted bool
-	// Overflow is true iff some run exceeded the per-bubble trace, edge, or access-log
-	// budget; coverage is then INCOMPLETE (reported, never silently capped).
+	// Overflow is true iff some run exceeded the per-bubble trace, edge, or
+	// access-log capacity, leaving coverage incomplete.
 	Overflow bool
-	// ForeignSched is true iff foreign (non-simulation, non-runtime)
-	// goroutines were scheduled during some explored run — executed at an
-	// infrastructure slot, or runnable at one of the simulation's own
-	// decisions (e.g. a background spinner or ticker started before the
-	// exploration). Foreign candidates never enter recorded schedules or
-	// enabled sets, and simulation membership is sticky (coverage and
-	// traces are churn-invariant for the known-sensitive workload classes),
-	// but foreign work can still shift infrastructure-mediated progress
-	// (the time-advance machinery is a recorded open divergence), so
-	// coverage is conservatively best-effort: Exhausted is false —
-	// reported, never silently capped.
+	// ForeignSched is true iff foreign non-simulation goroutines such as a
+	// pre-existing background ticker or spinner were scheduled during some
+	// explored run. Foreign candidates never enter recorded schedules or
+	// enabled sets, yet foreign work during idle time-advance windows can shift
+	// progress, so Exhausted is conservatively downgraded to false.
 	ForeignSched bool
 	// UnattributedRaces counts process-global race reports observed during runs
 	// in which foreign work was scheduled. They are not replayable SUT failures.
 	UnattributedRaces int
 	// Footprint reports the largest per-run trace demands observed across the
-	// exploration — the budget-fit measurement for arc-scale SUTs: compare the
-	// peaks against the effective budgets (the defaults, or the Max* overrides)
-	// to size MaxSteps/MaxAccesses/MaxEdges with verified headroom. Peaks from
-	// truncated runs still count; when Overflow or BudgetHit is set they are
-	// lower bounds, not the SUT's true demand.
+	// exploration so callers can compare peak consumption against effective
+	// MaxSteps, MaxAccesses, and MaxEdges capacities. Peaks from truncated runs
+	// still count and represent lower bounds when Overflow or BudgetHit is set.
 	Footprint ExploreFootprint
 	// BudgetHit is true iff exploration stopped at a caller-supplied MaxSchedules or
 	// MaxSteps budget. Coverage is then incomplete and Exhausted is false.
 	BudgetHit bool
-	// Uninstrumented is true iff a DPOR exploration in a build WITHOUT the
-	// dst-race auto-instrumentation (-tags dst -race) could not vouch for
-	// its own dependency view: either no Level-2 dependency event fired at
-	// all across a tree that held a real concurrency choice (no
-	// compiler-emitted access hook, no runtime sync-primitive hook, no
-	// manual dstAccessYield/dstSyncAcquire call — total invisibility), or
-	// a simulation goroutine PARKED on a sync.Mutex/RWMutex during the
-	// exploration (partial invisibility: mutex orderings ride HB events
-	// only the dst-race build emits, so events firing elsewhere cannot
-	// vouch for them; the uncontended fast path is an uninstrumented
-	// atomic and remains a documented residual). Independence is then
-	// indistinguishable from INVISIBILITY, so Exhausted is downgraded to
-	// false rather than claiming a completeness the build cannot
-	// establish. A genuinely SEQUENTIAL SUT — no scheduling decision
-	// ever held more than one simulation candidate — is exempt: its
-	// single-schedule exhaustion is sound at the yield-granularity tree,
-	// and there was nothing for the missing instrumentation to miss. Build
-	// with -tags dst -race (or fire manual hooks: dstAccessYield,
-	// dstSyncAcquire, dstAtomicYield, dstSyncObserve)
-	// for meaningful DPOR coverage. Exhaustive mode is unaffected: it
-	// enumerates the runtime-yield-granularity schedule tree, whose
-	// exhaustion claim does not depend on dependency visibility.
+	// Uninstrumented is true iff a DPOR exploration built without -tags dst -race
+	// could not observe outcome-relevant dependencies: either zero memory or
+	// sync dependency events fired across a schedule tree with multi-goroutine
+	// choices, or a simulation goroutine parked on a sync.Mutex or sync.RWMutex
+	// without manual sync announcements. Because unobserved dependencies are
+	// indistinguishable from true independence, Exhausted is downgraded to
+	// false. Genuinely sequential SUTs with at most one runnable candidate at
+	// every decision keep Exhausted == true, and Exhaustive mode is unaffected.
+	// Build with -tags dst -race for full memory-access and mutex DPOR
+	// visibility.
 	Uninstrumented bool
 }
 
-// ExploreOptions configures ExploreWith. It embeds Options so explored schedules
-// and their Replay runs carry the same simulated identity, PIDMax, MemoryLimit,
-// NetworkConfig, CrashTear, and wedge bounds as RunWith and TestWith (the
-// embedded Strategy/Depth/Steps fields are validated but ignored by Explore's
-// systematic scheduler). The zero value is exhaustive exploration with default
-// simulation options, internal trace budgets, and no caller-imposed cap.
+// ExploreOptions configures ExploreWith. It embeds Options so explored
+// schedules and their Replay runs carry the same simulated identity, PIDMax,
+// MemoryLimit, NetworkConfig, CrashTear, and wedge bounds as RunWith and
+// TestWith. Embedded Strategy, Depth, and Steps fields are validated and
+// ignored because Explore drives scheduling systematically. The zero value runs
+// Exhaustive exploration with default Options, default trace capacities, and no
+// schedule cap.
 type ExploreOptions struct {
 	Options
 	// Mode selects the exploration algorithm: Exhaustive or DPOR. The zero value is
@@ -191,21 +168,21 @@ type ExploreOptions struct {
 	// Hitting it reports BudgetHit rather than silently treating the truncated trace
 	// as exhausted.
 	MaxSteps int
-	// MaxAccesses, if > 0, replaces the per-bubble access-log capacity (default
-	// 1<<16). MaxSteps never raises this budget: the access log scales with the
-	// SUT's memory traffic, not its decision count, and arc-scale SUTs (full
-	// consensus arcs under exploration) overflow the default long before the
-	// decision budget. Exceeding it still reports Overflow loudly.
+	// MaxAccesses, when positive, overrides the per-bubble access-log capacity
+	// (default 1<<16). MaxSteps does not raise this limit because access volume
+	// scales with memory traffic rather than decision count, and consensus or
+	// storage SUTs can exceed 1<<16 accesses well within the decision budget.
+	// Exceeding MaxAccesses sets ExploreResult.Overflow.
 	MaxAccesses int
-	// MaxEdges, if > 0, replaces the per-bubble race/sync edge capacity (default
-	// 1<<16), on the same terms as MaxAccesses.
+	// MaxEdges, when positive, overrides the per-bubble happens-before sync-edge
+	// capacity (default 1<<16) on the same terms as MaxAccesses.
 	MaxEdges int
 }
 
-// ExploreFootprint is the largest per-run trace demand observed across an
-// exploration, axis by axis (each budget's consumption peak, not one run's).
+// ExploreFootprint records the largest per-run trace demand observed across an
+// exploration on each independent capacity axis.
 type ExploreFootprint struct {
-	// PeakDecisions is the longest recorded decision trace (MaxSteps sizes it).
+	// PeakDecisions is the longest recorded decision trace (MaxSteps).
 	PeakDecisions int
 	// PeakEnabledTotal is the largest per-run total of enabled-set entries.
 	PeakEnabledTotal int
@@ -226,8 +203,7 @@ func (f *ExploreFootprint) fold(tr *exploreTrace) {
 	f.PeakAccesses = max(f.PeakAccesses, len(tr.accSeq))
 }
 
-// foldPeaks folds another footprint's peaks in, axis by axis — the
-// cross-pass accumulator's merge.
+// foldPeaks merges another footprint's peaks axis by axis across passes.
 func (f *ExploreFootprint) foldPeaks(o ExploreFootprint) {
 	f.PeakDecisions = max(f.PeakDecisions, o.PeakDecisions)
 	f.PeakEnabledTotal = max(f.PeakEnabledTotal, o.PeakEnabledTotal)
@@ -235,14 +211,11 @@ func (f *ExploreFootprint) foldPeaks(o ExploreFootprint) {
 	f.PeakAccesses = max(f.PeakAccesses, o.PeakAccesses)
 }
 
-// exploreBudgetClamp bounds every caller-raised budget. MaxInt32 is NOT
-// the sound bound: the runtime's shared-address page-node pool allocates
-// TWICE maxAccesses entries chained by 1-based int32 indices
-// (dst_explore.go dstAccPageNode*), and the HB ordinal (int32
-// dstHBEventN) advances at both edge and sync-event records — up to
-// twice maxEdges per bubble. Half MaxInt32 keeps every derived index in
-// int32 range; it still sits four orders of magnitude above any
-// measured arc-scale footprint.
+// exploreBudgetClamp bounds every caller-raised trace capacity. MaxInt32 would
+// overflow because the runtime's shared-address page-node pool allocates twice
+// maxAccesses entries chained by 1-based int32 indices, and the int32 HB
+// ordinal advances at both edge and sync-event records up to twice maxEdges per
+// bubble. Clamping at half MaxInt32 keeps every derived index within int32.
 const exploreBudgetClamp = 1<<30 - 1
 
 type exploreRunParams struct {
@@ -329,16 +302,15 @@ func exploreConfigForAPI(api string, opts ExploreOptions) exploreConfig {
 	cfg.maxSteps = opts.MaxSteps
 	if opts.MaxSteps > 0 {
 		cfg.maxDecisions = opts.MaxSteps
-		// Keep enough enabled-set room for ordinary tests; a pathological
-		// fan-out that exceeds even this headroom reports Overflow (internal
-		// truncation), attributed distinctly from the caller's step budget.
+		// Keep generous enabled-set headroom for ordinary fan-out. Any
+		// pathological fan-out exceeding this capacity sets Overflow rather than
+		// BudgetHit so internal truncation stays distinct from MaxSteps.
 		cfg.maxEnabledTotal = opts.MaxSteps * 64
 		if cfg.maxEnabledTotal < opts.MaxSteps {
 			cfg.maxEnabledTotal = opts.MaxSteps
 		}
-		// The decision trace's step and enabled-offset fields are
-		// int32 runtime-side; the derived budgets clamp with the same
-		// bound as the explicit knobs.
+		// Runtime decision-step and enabled-offset fields are int32, so derived
+		// capacities clamp at exploreBudgetClamp too.
 		cfg.maxDecisions = min(cfg.maxDecisions, exploreBudgetClamp)
 		cfg.maxEnabledTotal = min(cfg.maxEnabledTotal, exploreBudgetClamp)
 	}
@@ -351,31 +323,28 @@ func exploreConfigForAPI(api string, opts ExploreOptions) exploreConfig {
 	return cfg
 }
 
-// Explore systematically explores the sound interleavings of sut under seed. sut
-// returns a non-nil error iff THIS interleaving exhibited a bug (a failed assertion);
-// Explore records every such schedule. The seed fixes the program's data randomness
-// (select/map/math+crypto rand); the interleaving is controlled by Explore,
-// independent of the seed. Requires building with -tags dst (and -race to also use
-// the happens-before detector as an oracle within each interleaving). Explore is a
-// process-global simulation operation: it must not overlap any other simulation
-// operation in one process, and must not be called from within a synctest bubble.
+// Explore systematically explores the sound interleavings of sut under seed.
+// sut returns a non-nil error iff the current interleaving failed an assertion,
+// and Explore records every failing, panicking, deadlocking, or racing
+// schedule. The seed fixes application randomness (select, map iteration,
+// math/rand, and crypto/rand) while Explore drives goroutine scheduling
+// systematically. Requires building with -tags dst, plus -race to enable the
+// happens-before race oracle and memory-access yield hooks. Explore is a
+// process-global simulation operation that must not overlap any other
+// simulation run or execute inside an existing synctest bubble.
 //
-// Exhaustive enumerates the whole decision tree. DPOR explores one interleaving
-// per Mazurkiewicz equivalence class, finding the same bugs with far fewer runs.
+// Exhaustive enumerates the whole decision tree, whereas DPOR explores one
+// interleaving per Mazurkiewicz equivalence class to find the same bugs with
+// far fewer runs.
 //
-// Boundary: exploration branches on recorded transitions — memory accesses,
-// channel/mutex/RWMutex decisions, sync/atomic operations (free functions and
-// the typed APIs, recorded at instrumented STATIC call sites), and len(ch)
-// reads (cap(ch) is immutable after make and carries no ordering decision).
-// Atomic call forms that record no transition: calls from inside
-// non-instrumented packages (the runtime; a norace package like sync when the
-// call is not inlined into instrumented code — the sync packages' own
-// decision hooks cover their primitives), and dynamic forms — interface
-// dispatch on an atomic value, method values (f := x.Load), and func-valued
-// free functions — plus //go:nosplit callers and embedded-promotion tail-call
-// wrappers. An outcome-determining atomic
-// reached only through those forms may under-explore even when Exhausted
-// reports true.
+// Boundary: exploration branches on recorded transitions covering memory
+// accesses, channel/mutex/RWMutex decisions, static sync/atomic calls across
+// package functions and typed atomic methods, and len(ch) reads, whereas
+// cap(ch) is immutable after make. Atomic calls reached through uninstrumented
+// runtime or norace packages without inlining, dynamic dispatch via interface
+// calls, method values like f := x.Load, or func-valued atomic pointers,
+// //go:nosplit callers, or embedded-promotion wrappers record no transition and
+// may under-explore even when Exhausted reports true.
 func Explore(seed uint64, mode ExploreMode, sut func() error) ExploreResult {
 	return ExploreWith(seed, ExploreOptions{Mode: mode}, sut)
 }
@@ -408,17 +377,17 @@ func ExploreWith(seed uint64, opts ExploreOptions, sut func() error) ExploreResu
 	return res
 }
 
-// Replay executes sut once under failure's recorded schedule, Options, and
-// access-force set. It returns sut's error verdict and whether the race detector
-// reported a new race during this replay. For race failures, run Replay in a fresh
-// process if the same process already observed that race, because TSan dedups
-// reports by signature. Replay is a process-global simulation operation and must
-// not overlap any other simulation operation in one process.
+// Replay executes sut once under failure's recorded schedule, Options, trace
+// capacities, and access-force set. It returns sut's error verdict and whether
+// the race detector reported a new data race during this replay. Because TSan
+// deduplicates race reports per process by signature, run Replay in a fresh
+// process when reproducing a race that already fired in the current process.
+// Replay is a process-global simulation operation and must not overlap any
+// other simulation operation in one process.
 //
-// ReplayResult.Raced reports whether the race detector fired during the replay;
-// it does not verify the replayed race is the SAME race the original exploration
-// found. A different (new) race also reports Raced=true — confirm specific races
-// in a fresh process, where the detector's per-process dedup cannot suppress them.
+// ReplayResult.Raced reports whether the race detector fired during the replay
+// without comparing race signatures, so running Replay in a fresh process
+// ensures TSan deduplication cannot mask the target race.
 func Replay(seed uint64, failure Failure, sut func() error) ReplayResult {
 	cfg := exploreConfigForAPI("Replay", ExploreOptions{
 		Options:     failure.Options,
@@ -441,34 +410,33 @@ func Replay(seed uint64, failure Failure, sut func() error) ReplayResult {
 	return ReplayResult{Err: r.err, Raced: r.raceCount > 0}
 }
 
-// exploreTrace is one scheduled run's recorded decision trace, copied out of the
-// runtime's per-bubble buffers (which the next run overwrites).
+// exploreTrace is one scheduled run's recorded decision trace copied out of the
+// runtime's per-bubble buffers before the next run overwrites them.
 type exploreTrace struct {
-	procs   []uint64   // [decision] chosen goroutine (stable per-bubble index, dstSeq)
-	enabled [][]uint64 // [decision] enabled goroutine set (dstSeq indices)
-	// abortStep/panicStep (-1 = unset): decision step of a prefix abort and of the
-	// first runtime-recorded SUT panic, for panic-truncation attribution — an abort
-	// BEFORE the panic step is a genuine DST-L2-2 violation, not truncation fallout.
+	procs   []uint64   // chosen goroutine dstSeq per decision
+	enabled [][]uint64 // enabled goroutine dstSeq set per decision
+	// abortStep and panicStep (-1 when unset) record the decision step of a
+	// prefix abort and of the first runtime-recorded SUT panic so an abort
+	// before the panic step is caught as a replay-determinism failure rather
+	// than excused as panic truncation.
 	abortStep int32
 	panicStep int32
-	// syncEventOverflow: the offline sync-event log dropped events; weak-initial
-	// precision is compromised for this trace, so source-backtracking degrades to
-	// the all-enabled over-approximation (sound: over-explore, never prune).
+	// syncEventOverflow records whether the offline sync-event log dropped
+	// events, causing source-backtracking to fall back to sound all-enabled
+	// backtracking over this trace.
 	syncEventOverflow bool
-	// traceTruncated: the DECISION trace itself stopped recording (step budget
-	// or fan-out capacity), so decisions beyond the truncation point are
-	// unrecorded and no child prefix may be derived past it. Edge/access-log
-	// overflows do not set this — they degrade coverage, not the trace.
+	// traceTruncated records whether the decision trace itself stopped
+	// recording at the step budget or enabled-set capacity so no child prefix
+	// is expanded beyond the truncation point. Edge and access-log overflows
+	// degrade coverage without truncating the decision trace.
 	traceTruncated bool
-	// Access log: EVERY instrumented access in execution order, decoupled from the
-	// decision trace (a single-owner access records here without yielding, so it is
-	// not a decision). DPOR's dependency/HB relation is sourced from this log, not from
-	// per-decision addrs. accStep[k] is the dstScheduleStep the access occurred under:
-	// an access with step s was performed by procs[s-1] during the interval after
-	// decision s-1, so its reversal anchors at decision s-1. accAddr+accSize is the
-	// byte interval used for range-aware conflict checks. accPC (a stable PC key) + accCount identify a
-	// filtered hook call precisely enough to force it to yield on replay if a later
-	// conflict proves that interval needed a split.
+	// Access log recording every instrumented access in execution order,
+	// decoupled from the decision trace because single-owner filtered accesses
+	// record without yielding. DPOR builds its dependency and happens-before
+	// relations from this log: accStep[k] is the dstScheduleStep under which
+	// procs[s-1] performed the access after decision s-1, accAddr and accSize
+	// define the byte interval, and accPC plus accCount identify a filtered
+	// hook call so promoteAccessForces can force a yield on replay when needed.
 	accSeq   []uint64
 	accAddr  []uintptr
 	accSize  []uintptr
@@ -476,18 +444,19 @@ type exploreTrace struct {
 	accCount []uint64
 	accWrite []bool
 	accStep  []int
-	// Happens-before edges (goready/create: edgeFrom happens-before edgeTo's resumption).
-	// edgeStep is the dstScheduleStep when the edge fired; edgeAcc is the access-log
-	// length at that moment, which orders same-step edges against inline filtered accesses.
+	// Happens-before edges from goready and goroutine creation where edgeFrom
+	// happens-before edgeTo's resumption. edgeStep records dstScheduleStep and
+	// edgeAcc records the access-log length at the edge so same-step edges are
+	// ordered accurately against inline filtered accesses.
 	edgeFrom  []uint64
 	edgeTo    []uint64
 	edgeStep  []int
 	edgeAcc   []int
 	edgeOrder []int
-	// Sync events are release/acquire operations on synchronization objects (mutex
-	// unlock/lock, buffered channel slot send/receive). They are consumed as object
-	// clocks so an acquire observes the release-time snapshot, not the releasing
-	// goroutine's later accesses.
+	// Sync events record release and acquire operations on synchronization
+	// objects such as mutex unlock/lock and buffered channel slot send/receive,
+	// tracked via object vector clocks so an acquire observes the release-time
+	// clock rather than later accesses by the releasing goroutine.
 	syncKind     []uint8
 	syncID       []uintptr
 	syncAux      []uintptr
@@ -495,10 +464,10 @@ type exploreTrace struct {
 	syncStep     []int
 	syncAcc      []int
 	syncOrd      []int
-	aborted      bool // prefix named a non-enabled goroutine (a replay-determinism bug)
-	overflow     bool // run exceeded the trace, edge, or access-log budget (coverage incomplete)
-	budgetHit    bool // run exceeded a caller-supplied per-run step budget
-	foreignSched bool // foreign goroutines scheduled this run: executed at an infra slot, or present at a recorded decision (coverage best-effort)
+	aborted      bool // prefix named a non-enabled goroutine
+	overflow     bool // run exceeded trace, edge, or access-log capacity
+	budgetHit    bool // run hit caller-supplied MaxSteps
+	foreignSched bool // foreign non-simulation goroutines ran during this schedule
 }
 
 type accessForce struct {
@@ -580,13 +549,11 @@ func installAccessForces(forces map[accessForce]bool) {
 	dstSetAccessForce(seq, count, pc)
 }
 
-// runOnce runs sut once under the scheduled strategy following prefix, with the
-// current forced access-yield watchpoints installed, and copies out the recorded
-// trace. err is sut's verdict for this interleaving; raced is true iff the -race
-// detector reported at least one NEW data race during this run (D5 oracle; always
-// false in a non-race build — dstRaceErrors returns 0). It is kept for white-box
-// tests; Explore uses runOnceResultLocked so it can report panic failures and
-// multiple new races separately.
+// runOnce executes sut once under the scheduled strategy following prefix with
+// forces installed and copies out the recorded trace. err is sut's verdict and
+// raced reports whether the -race detector observed at least one new data race
+// during the run (always false without -race). Retained for white-box unit
+// tests while Explore calls runOnceResultLocked directly.
 func runOnce(seed uint64, prefix []uint64, forces map[accessForce]bool, sut func() error) (err error, raced bool, tr exploreTrace) {
 	r := runOnceResult(seed, prefix, forces, sut, defaultExploreConfig())
 	if r.panic != "" {
@@ -650,14 +617,11 @@ func runOnceResultLocked(seed uint64, prefix []uint64, forces map[accessForce]bo
 			}
 		}
 		out.deadlock = dstExploreDeadlockFP()
-		// A recorded SUT panic legitimately truncates the run (the panicking
-		// goroutine dies, so later prefix entries naming it are not enabled) and
-		// the abort flag is then expected — but ONLY for an abort at or after the
-		// panic's decision step: a divergence BEFORE the panic point is a genuine
-		// determinism violation a coinciding panic must not mask (exploration.md,
-		// hardening clause 4). A harness-recovered panic with no runtime-recorded
-		// step (panicStep < 0, e.g. a root-goroutine panic) keeps the lenient
-		// attribution: its truncation point is unknown.
+		// A recorded SUT panic kills the panicking goroutine so later prefix
+		// entries naming it are legitimately unavailable at or after panicStep,
+		// whereas a prefix abort BEFORE panicStep indicates genuine replay
+		// divergence that a later panic must not mask. A recovered root-goroutine
+		// panic with panicStep < 0 has no runtime step and remains excused.
 		if out.tr.aborted {
 			excused := out.panic != "" &&
 				(out.tr.panicStep < 0 || out.tr.abortStep < 0 || out.tr.abortStep >= out.tr.panicStep)
@@ -696,11 +660,9 @@ func prefixDivergenceMessageForRun(originForeign, replayForeign bool) string {
 func copyExploreTrace(stepBudget bool) (tr exploreTrace) {
 	traceOverflow := dstTraceOverflowFP()
 	enabOverflow := dstTraceEnabOverflowFP()
-	// A caller-supplied MaxSteps owns only the DECISION-count leg of the trace
-	// budget: a fan-out (enabled-set capacity) overflow is internal truncation
-	// and reports Overflow, never BudgetHit — the caller's step budget is not
-	// what truncated (the fan-out headroom derives from MaxSteps, so raising
-	// it can help, but the attribution names the capacity that actually hit).
+	// MaxSteps owns only the decision-count limit: an enabled-set fan-out
+	// capacity overflow sets Overflow rather than BudgetHit so internal
+	// fan-out truncation is reported distinctly from caller MaxSteps.
 	tr.budgetHit = stepBudget && traceOverflow && !enabOverflow
 	tr.traceTruncated = traceOverflow
 	tr.syncEventOverflow = dstSyncEventOverflowFP()
@@ -709,11 +671,9 @@ func copyExploreTrace(stepBudget bool) (tr exploreTrace) {
 	tr.abortStep = dstScheduleAbortStepFP()
 	tr.panicStep = dstExplorePanicStepFP()
 	if tr.aborted {
-		// The prefix named a goroutine not enabled at its decision: this replay
-		// diverged from the run that produced the prefix. Since every prefix is
-		// derived from a recorded trace, that is a replay-determinism (DST-L2-2)
-		// violation that must never happen; runOnceResult surfaces it loudly after
-		// copying the trace.
+		// The prefix named a goroutine that was not enabled at its decision,
+		// indicating replay divergence from the run that produced the prefix.
+		// runOnceResultLocked panics on unexcused aborts after copying tr.
 	}
 	tr.overflow = tr.overflow || dstAccLogOverflowFP()
 	tr.foreignSched = dstSchedForeignSeenFP()
@@ -823,11 +783,9 @@ func exploreBudgetResult(schedules int, failures []Failure, foreign bool, unattr
 	return ExploreResult{Schedules: schedules, Failures: failures, BudgetHit: true, ForeignSched: foreign, UnattributedRaces: unattributedRaces, Footprint: fp}
 }
 
-// checkReplayPrefix verifies DST-L2-2 over a replayed schedule prefix: each frame's
-// recorded decision and enabled set must match the replay's, over the part of the
-// prefix that actually ran (a recorded panic legitimately truncates the tail; the
-// truncated part was never replayed, so there is nothing to compare there — the
-// panic-attribution check in runOnceResult covers the abort semantics).
+// checkReplayPrefix verifies prefix replay determinism across the replayed
+// decisions: each frame's recorded decision and enabled set must match tr over
+// the decisions that actually executed before any panic truncation.
 func checkReplayPrefix(stack []*dporFrame, tr exploreTrace) {
 	n := len(stack)
 	if len(tr.procs) < n {
@@ -841,10 +799,9 @@ func checkReplayPrefix(stack []*dporFrame, tr exploreTrace) {
 	}
 }
 
-// checkReplayEnabled is checkReplayPrefix's form for a prefix whose parent enabled
-// sets were carried explicitly (the exhaustive pass). The final prefix entry is the
-// forced flip g — the enabled set there must still match the parent's; the chosen
-// procs before it must equal the prefix (the runtime follows it or aborts).
+// checkReplayEnabled verifies prefix replay determinism when parent enabled
+// sets are carried explicitly in queued exploration passes: every followed
+// decision and enabled set up through the forced branch must match parentEnabled.
 func checkReplayEnabled(prefix []uint64, parentEnabled [][]uint64, tr exploreTrace) {
 	n := len(parentEnabled)
 	if len(tr.procs) < n {
@@ -885,10 +842,9 @@ func explorePassConfig(cfg exploreConfig, schedules int) (exploreConfig, bool) {
 func exhaustiveExplorePass(seed uint64, sut func() error, forces map[accessForce]bool, cfg exploreConfig) (ExploreResult, bool) {
 	var res ExploreResult
 	visited := map[string]bool{}
-	// Each queued prefix carries the parent trace's enabled sets over its length
-	// (aliasing the parent's copied slices), so the replay can be cross-checked
-	// against the recorded decisions — the divergence that keeps the named seqs
-	// enabled slips the runtime's non-enabled abort (hardening clause 4).
+	// Each queued prefix carries the parent trace's enabled sets over its
+	// length so replay cross-checks catch any SUT divergence that happens to
+	// leave the chosen sequence ids enabled.
 	type queued struct {
 		prefix        []uint64
 		parentEnabled [][]uint64
@@ -924,11 +880,9 @@ func exhaustiveExplorePass(seed uint64, sut func() error, forces map[accessForce
 		}
 		appendRunFailures(&res, prefix, forces, r, cfg.opts)
 		if tr.traceTruncated {
-			// The decision trace stopped recording (caller step budget or
-			// fan-out capacity): decisions beyond the truncation are
-			// unrecorded, children of a truncated trace typically re-truncate
-			// (the fan-out is structural), and coverage is already reported
-			// incomplete — do not expand.
+			// The decision trace stopped recording at MaxSteps or fan-out
+			// capacity, so later decisions are unrecorded and coverage is
+			// already marked incomplete. Skip child expansion past truncation.
 			continue
 		}
 		if promoteAccessForces(tr, forces) {
@@ -958,8 +912,8 @@ func appendRunFailures(res *ExploreResult, prefix []uint64, forces map[accessFor
 		}
 		diag := formatRunDiagnosticsBody()
 		for i := start; i < len(res.Failures); i++ {
-			// Stamp churn at capture: a failure found while foreign work was
-			// scheduled carries the caveat into its replay token (Failure.ForeignSched).
+			// Stamp foreign-goroutine churn onto Failure.ForeignSched when
+			// foreign work ran during the failing schedule.
 			if r.tr.foreignSched {
 				res.Failures[i].ForeignSched = true
 			}
@@ -1057,33 +1011,29 @@ func promoteAccessForces(tr exploreTrace, forces map[accessForce]bool) bool {
 	return grew
 }
 
-// dporTrans is one access's sleep-set pruning identity: its run-local byte interval
-// (addr==0 means no conflict identity) and whether it is a write.
+// dporTrans is one access's sleep-set pruning identity, holding its run-local
+// byte interval (addr == 0 means no conflict identity) and write flag.
 type dporTrans struct {
 	addr  uintptr
 	size  uintptr
 	write bool
 }
 
-// indepTrans reports the conservative independence relation used only for sleep-set
-// pruning. Sleep transitions are carried across stateless re-executions, but raw
-// access addresses are run-local: the same logical object can have different numeric
-// addresses in sibling runs after the explorer allocates. Therefore a nonzero access
-// with a write is treated as dependent on every other nonzero access. This may wake
-// extra sleepers (less pruning) but cannot keep a genuinely dependent transition
-// asleep and drop a class. Read/read and addr==0 transitions still commute.
+// indepTrans reports the conservative independence relation used for sleep-set
+// pruning across stateless re-executions. Because heap addresses can shift
+// across sibling runs after explorer allocations, any nonzero access involving
+// a write is treated as dependent on every other nonzero access, while
+// read-read pairs and addr == 0 transitions commute.
 func indepTrans(a, b dporTrans) bool {
 	return a.addr == 0 || b.addr == 0 || !(a.write || b.write)
 }
 
-// indepSets reports whether two interval access-SETS commute: no access in a conflicts
-// with any access in b. A decision's "transition" under shared-address filtering is the
-// SET of accesses the chosen goroutine performed in its interval — single-owner
-// accesses record but do not yield, so one interval can hold several accesses plus the
-// conflicting one that yielded. For sleep sets this is CONSERVATIVE: a possible
-// conflict in ANY pair wakes the sleeper, so it can only wake more goroutines, never
-// wrongly keep one asleep — it cannot drop a class (DST-L2-3) while still pruning the
-// bulk of the equivalence-class redundancy.
+// indepSets reports whether two interval access sets commute with zero
+// pairwise conflicts. Under shared-address filtering one decision interval can
+// contain several single-owner accesses before the conflicting access that
+// yielded. Waking a sleeper on any possible pair conflict is conservative: it
+// can wake extra sleepers without ever dropping a Mazurkiewicz equivalence
+// class.
 func indepSets(a, b []dporTrans) bool {
 	for _, x := range a {
 		for _, y := range b {
@@ -1095,84 +1045,62 @@ func indepSets(a, b []dporTrans) bool {
 	return true
 }
 
-// dporFrame is one decision on the DPOR DFS stack. Its "transition" is the SET of
-// accesses the chosen goroutine performed in its interval (the access-log entries with
-// accStep == this decision's index + 1).
+// dporFrame represents one decision on the DPOR DFS stack. Its transition is
+// the set of access-log entries with accStep == decisionIndex + 1 performed by
+// proc during that interval.
 type dporFrame struct {
-	proc          uint64                 // the goroutine currently chosen at this decision
-	enabled       []uint64               // enabled goroutines at this decision (deterministic order)
-	backtrack     map[uint64]bool        // goroutines that must be explored here (source set)
+	proc          uint64                 // goroutine currently chosen at this decision
+	enabled       []uint64               // enabled goroutines in deterministic order
+	backtrack     map[uint64]bool        // source-set goroutines to explore here
 	done          map[uint64]bool        // goroutines already explored here
-	doneTrans     map[uint64][]dporTrans // explored goroutines' interval access-set here (for sleep propagation)
-	sleep         map[uint64][]dporTrans // goroutines asleep here (their interval access-set): redundant to explore — skip
-	originForeign bool                   // trace that introduced this prefix frame observed foreign scheduling
+	doneTrans     map[uint64][]dporTrans // explored goroutines' interval access sets
+	sleep         map[uint64][]dporTrans // asleep goroutines whose exploration is redundant here
+	originForeign bool                   // introducing trace observed foreign goroutine scheduling
 }
 
-// dporExplore is iterative stateless SOURCE-DPOR with SLEEP SETS (Abdulla, Aronis,
-// Jonsson & Sagonas, "Optimal Dynamic Partial Order Reduction", POPL 2014). It
-// explores (at most) one interleaving per Mazurkiewicz equivalence class. Two
-// transitions are *dependent* iff they record overlapping nonzero memory byte
-// intervals (dstAccessYield/dstAccessYieldRange) or the same synchronization object's
-// identity, with at least one write, by different goroutines (dstSyncAcquire records
-// mutex/channel state decisions as write-conflicts so their order is a dependency;
-// see runtime/dst_explore.go and exploration.md "Completeness boundary"). Each run
-// re-executes from the start following the stack's
-// chosen prefix.
+// dporExplore implements iterative stateless source-DPOR with sleep sets
+// (Abdulla et al., POPL 2014), exploring at most one interleaving per
+// Mazurkiewicz equivalence class. Two transitions are dependent iff different
+// goroutines touch overlapping nonzero byte intervals or the same
+// synchronization object identity with at least one write. Each run
+// re-executes from the start following the stack's chosen prefix.
 //
-// Two cooperating mechanisms remove the redundant re-exploration that a plain
-// backtrack-set search incurs:
+// Two cooperating mechanisms prune redundant schedules:
 //
-//   - SLEEP SETS. A frame inherits, from its parent, the parent's asleep +
-//     already-explored goroutines FILTERED by independence with the transition the
-//     parent chose (indepSets). A goroutine that commutes with the chosen one would
-//     only re-derive an already-explored equivalent interleaving, so it stays asleep;
-//     a DEPENDENT one is woken. An asleep backtrack choice is skipped.
+//   - Sleep sets: each child frame inherits its parent's asleep and
+//     already-explored goroutines filtered by independence (indepSets) against
+//     the parent's chosen interval. Independent goroutines stay asleep and are
+//     skipped, while dependent ones wake.
 //
-//   - SOURCE SETS (weak-initial backtracking). When a run reveals a reversible race
-//     (a concurrent dependent pair e_i, e_j, i<j), the reverse ordering must be
-//     explored. Adding e_j's process directly to backtrack(i) is NOT enough: if that
-//     process is asleep at i, sleep-pruning skips it and the class is lost (the naive
-//     bug). Source-DPOR instead adds a WEAK-INITIAL of the race witness — a process
-//     that can run first at decision i and lead to e_j before e_i (addSourceBacktrack)
-//     — which is provably not sleep-blocked for that ordering. This is what makes the
-//     sleep-pruned search complete (DST-L2-3), enforced by TestDSTExploreSweep.
+//   - Source sets (weak-initial backtracking): when a run reveals a concurrent
+//     dependent pair (e_i, e_j) with i < j, adding e_j's goroutine directly to
+//     backtrack(i) could fail if that goroutine is asleep at i. Source-DPOR
+//     instead adds a weak-initial of the race witness via addSourceBacktrack:
+//     a goroutine enabled at decision i that can run first and lead to e_j
+//     before e_i without being sleep-blocked.
 //
-// Independence for sleep is deliberately coarser than the dependency relation because
-// sleep transitions cross stateless re-executions and raw addresses are run-local; a
-// nonzero access with a write wakes any nonzero sleeper. The race relation itself uses
-// per-run intervals plus the happens-before clocks (dporConcurrent), so mutex/channel-
-// SERIALIZED conflicts are pruned while a free sync-decision order is explored both ways.
-// addr==0 transitions (goroutine creation, WaitGroup wakeups, the isolated gcDrain
-// goroutine) record no conflict identity and are independent of everything — they
-// carry no outcome-determining order choice a recorded access/sync decision does not
-// already capture. See exploration.md "Completeness boundary (addr=0 transitions)".
+// Sleep independence is coarser than per-run conflict detection because raw
+// heap addresses can vary across re-executions, whereas per-run race detection
+// uses exact byte intervals and happens-before vector clocks (dporConcurrent).
+// Transitions with addr == 0 such as goroutine spawn, WaitGroup wakeups, and
+// gcDrain carry no direct conflict identity and commute with other transitions.
 //
-// Under race-enabled auto-instrumentation, filtered intervals and replay-promoted
-// accesses can make the minimal source-set calculation too narrow around goroutine
-// creation prefixes. Race-enabled DPOR therefore uses conservative all-enabled
-// backtracking at each observed conflict anchor and disables sleep sets; the non-race
-// sweep keeps the full source-DPOR + sleep-set algorithm and its optimality guard.
+// Under -race auto-instrumentation, filtered intervals and replay-promoted
+// accesses can narrow minimal source sets around goroutine creation prefixes,
+// so race-enabled DPOR uses conservative all-enabled backtracking at conflict
+// anchors in shallowest-anchor-first order with sleep sets disabled, while
+// non-race sweeps run full source-DPOR with sleep sets.
 func dporExplore(seed uint64, sut func() error, cfg exploreConfig) ExploreResult {
-	// Level-2 event floor for the completeness claim: if this build has no
-	// dst-race auto-instrumentation, the whole exploration fires no manual
-	// hook, AND the schedule tree held at least one real concurrency choice
-	// (a multi-candidate decision), DPOR saw zero dependencies where
-	// goroutines were genuinely co-enabled — its single class proves
-	// invisibility, not independence (ExploreResult.Uninstrumented). A
-	// sequential SUT (no multi-candidate decision anywhere) keeps its
-	// claim: there was nothing to be invisible.
-	//
-	// The second downgrade arm is PARTIAL invisibility: a simulation
-	// goroutine parking on a sync.Mutex/RWMutex during the exploration
-	// proves the SUT orders through a primitive whose dependencies only
-	// the dst-race sync hooks emit — other events (channels, the coarse
-	// FS model) firing alongside cannot vouch for the mutex orderings
-	// this build never saw, so the exhaustion claim downgrades even
-	// though the event floor was met — UNLESS the run announced sync
-	// decisions manually (dstSyncAcquire): announced-sync SUTs carry
-	// their own visibility and keep their claims. Coarse-model-only and
-	// channel-only SUTs are untouched: their dependencies are recorded
-	// build-independently and no mutex park fires.
+	// Check dependency visibility in builds without -tags dst -race:
+	//  1. If zero memory or sync dependency events fired across a schedule tree
+	//     containing at least one multi-goroutine decision, DPOR had no
+	//     visibility into concurrent operations and marks Uninstrumented.
+	//     Purely sequential SUTs with no multi-candidate choices remain
+	//     exhausted.
+	//  2. If a simulation goroutine parked on a sync.Mutex or sync.RWMutex
+	//     without manual dstSyncAcquire announcements, mutex ordering edges
+	//     emitted only under -tags dst -race were invisible, so DPOR marks
+	//     Uninstrumented and downgrades Exhausted.
 	accessEventsAtStart := dstLevel2EventsFP()
 	choicesAtStart := dstMultiChoicePointsFP()
 	blindAtStart := dstSyncBlindBlocksFP()
@@ -1181,11 +1109,7 @@ func dporExplore(seed uint64, sut func() error, cfg exploreConfig) ExploreResult
 	if !dstRaceEnabledFP() {
 		zeroEvents := dstLevel2EventsFP() == accessEventsAtStart &&
 			dstMultiChoicePointsFP() != choicesAtStart
-		// Blind only when nothing announced: a SUT wiring its sync
-		// decisions through dstSyncAcquire (the sweep's generated
-		// programs, any manually instrumented SUT) carries its own
-		// ordering visibility, and per-object correlation is not
-		// attempted (documented residual at dstSyncBlindBlocks).
+		// Mark mutex-blind only when no manual dstSyncAcquire announcements ran.
 		mutexBlind := dstSyncBlindBlocksFP() != blindAtStart &&
 			dstSyncAnnouncesFP() == announcesAtStart
 		if zeroEvents || mutexBlind {
@@ -1241,23 +1165,16 @@ func dporExploreRun(seed uint64, sut func() error, cfg exploreConfig) ExploreRes
 
 func dporExplorePass(seed uint64, sut func() error, forces map[accessForce]bool, cfg exploreConfig) (ExploreResult, bool) {
 	if dstRaceEnabledFP() {
-		// The race-enabled path runs conservative all-enabled backtracking
-		// with sleep sets disabled (see dporExplore's doc), so exploration
-		// order is free — and a BUDGETED run's usefulness hangs on it: the
-		// DFS walk below backtracks deepest-first, which spends a bounded
-		// budget entirely inside one outcome corner's deep reversal tail
-		// (observed in the field: two racers under auto-instrumentation,
-		// 1000 schedules, one outcome class — the outcome-deciding shallow
-		// reversal never reached). The queued walk explores
-		// shallowest-anchor-first instead, reaching every few-reversal
-		// class before descending — covering the DFS's explored space
-		// unbudgeted (conflict-anchored all-enabled expansion, closed
-		// under recursion, prefix-deduped), a usable spread under a
-		// budget.
+		// Under -race, conservative all-enabled backtracking disables sleep
+		// sets, so exploration order can prioritize shallowest conflict anchors
+		// first rather than deepest-first DFS. Under a finite MaxSchedules
+		// budget, shallowest-anchor-first reaches single- and few-reversal
+		// equivalence classes early instead of spending the entire budget in
+		// one deep reversal tail, while covering the same space unbudgeted.
 		return dporExploreQueuedPass(seed, sut, forces, cfg)
 	}
-	// Non-race from here: the sleep-set source-DPOR DFS, optimality-guarded
-	// by the sweep's DPOR==Exhaustive equivalence.
+	// Non-race builds run sleep-set source-DPOR DFS, verified equivalent to
+	// Exhaustive by the exploration test sweep.
 	const raceEnabled = false
 	const useSleep = true
 	var res ExploreResult
@@ -1292,36 +1209,27 @@ func dporExplorePass(seed uint64, sut func() error, forces map[accessForce]bool,
 		if promoteAccessForces(tr, forces) {
 			return res, true
 		}
-		// runOnceResult panics on a divergent (aborted) replay whose named seq was
-		// not enabled. The complementary divergence — the SUT behaving differently
-		// while the named seqs HAPPEN to stay enabled — slips that check, so verify
-		// the replayed prefix against the frames' recorded decisions and enabled
-		// sets too (exploration.md, hardening clause 4). A prefix truncated by a
-		// recorded panic is checked over the part that ran.
+		// runOnceResultLocked panics when a replayed prefix names a goroutine
+		// that is no longer enabled. Cross-checking against stack frames also
+		// catches divergences where the SUT behaved differently while leaving
+		// the chosen sequence ids enabled.
 		checkReplayPrefix(stack, tr)
 		n := len(tr.procs)
-		// Per-decision interval access-set: decision d's transition is the SET of
-		// accesses performed in its interval — the access-log entries with
-		// accStep == d+1 (performed by procs[d]). Under shared-address filtering an
-		// interval may hold several single-owner accesses plus the conflicting one that
-		// yielded; with yield-at-every-access each interval is a singleton.
+		// Collect each decision d's interval access set from entries with
+		// accStep == d+1 performed by procs[d]. Under shared-address filtering
+		// an interval can hold several single-owner accesses plus the yielding
+		// access.
 		intervalSet := make([][]dporTrans, n)
 		for k := range tr.accSeq {
 			if d := tr.accStep[k] - 1; d >= 0 && d < n {
 				intervalSet[d] = append(intervalSet[d], dporTrans{addr: tr.accAddr[k], size: accessSize(tr, k), write: tr.accWrite[k]})
 			}
 		}
-		// Extend the stack with the decisions this run newly revealed. Each new frame
-		// inherits its sleep set from its parent: the parent's asleep + already-explored
-		// goroutines, FILTERED by independence with the parent's chosen interval set. A
-		// sleeping goroutine has not executed since it was put to sleep, so the access
-		// set stored with it stays valid down the frames it sleeps through.
-		// A TRUNCATED trace extends nothing: its recorded region is a
-		// contiguous prefix (sticky truncation), but frames derived from its
-		// deepest reaches would spawn children that re-truncate, and the
-		// space beyond the budget is already reported incomplete (Overflow).
-		// The walk CONTINUES: pending backtracks seeded on earlier frames by
-		// earlier untruncated runs are sound and still explored.
+		// Extend the stack with newly revealed decisions, propagating each
+		// parent frame's asleep and already-explored goroutines filtered by
+		// indepSets against the parent's chosen interval. When traceTruncated
+		// is set, do not extend new frames past the recorded stack, while
+		// continuing to drain pending backtracks on existing earlier frames.
 		if tr.traceTruncated {
 			n = len(stack)
 		}
@@ -1351,29 +1259,22 @@ func dporExplorePass(seed uint64, sut func() error, forces map[accessForce]bool,
 				originForeign: tr.foreignSched,
 			})
 		}
-		// Source-set race analysis over the ACCESS LOG: for every reversible race (a
-		// concurrent dependent pair of log entries i<j), add a weak-initial of the
-		// witness to the backtrack of the decision BEFORE log entry i — decision
-		// accStep[i]-1, the choice point that ran i's goroutine (so a weak-initial run
-		// there reaches j before i). The REORDERABILITY gate uses the SYNC
-		// happens-before (dporClocks); the weak-initial / notdep computation uses the
-		// TRACE happens-before (dporTraceClocks), which also orders conflicting accesses
-		// so an independent access never becomes a spurious weak-initial. Both clocks
-		// are over log entries.
+		// Source-set race analysis over the access log: for every concurrent
+		// dependent pair (i, j) with i < j, add a weak-initial of the race
+		// witness to the backtrack set at decision accStep[i]-1 so running it
+		// reaches j before i. Reorderability uses sync happens-before
+		// (dporClocks), while weak-initial calculation uses trace
+		// happens-before (dporTraceClocks) so conflicting accesses are ordered
+		// and independent accesses never become spurious weak-initials.
 		clk, pidx := dporClocks(tr)
 		traceClk, tracePidx := dporTraceClocks(tr)
 		forEachConcurrentConflictingPair(tr, clk, pidx, func(i, j int) {
-			// d < len(stack): with a truncated trace the stack was
-			// not extended, and a backtrack can only seed a frame
-			// that exists.
+			// Guard d < len(stack) because truncated traces do not extend the stack.
 			if d := tr.accStep[i] - 1; d >= 0 && d < n && d < len(stack) {
 				if raceEnabled || tr.syncEventOverflow {
-					// All-enabled over-approximation. For a sync-event overflow
-					// trace the weak-initial computation is under-ordered (a
-					// spurious weak-initial can seed the WRONG backtrack and drop
-					// a class), so precision degrades to soundness: backtrack
-					// everything enabled. The overflow is still reported
-					// (Exhausted=false).
+					// Fall back to all-enabled backtracking when sync-event
+					// overflow leaves weak-initial ordering incomplete,
+					// preserving soundness while reporting Exhausted == false.
 					for _, g := range tr.enabled[d] {
 						stack[d].backtrack[g] = true
 					}
@@ -1382,21 +1283,18 @@ func dporExplorePass(seed uint64, sut func() error, forces map[accessForce]bool,
 				}
 			}
 		})
-		// Backtrack to the deepest decision with an unexplored, NON-ASLEEP backtrack
-		// choice (deterministic enabled order); discard fully-explored frames. As each
-		// chosen goroutine's subtree completes, record its interval access-set
-		// (doneTrans — the prefix matched so stack[d].proc == procs[d]) so children
-		// inherit it into their sleep set.
+		// Backtrack to the deepest decision with an unexplored non-asleep
+		// backtrack candidate in deterministic enabled order, popping finished
+		// frames and recording each completed choice's interval access set in
+		// doneTrans for sibling sleep-set propagation.
 		picked := false
 		for len(stack) > 0 {
 			d := len(stack) - 1
 			top := stack[d]
 			top.done[top.proc] = true
 			if d >= len(intervalSet) {
-				// The stack is deeper than the last replay's decision trace: only SUT
-				// nondeterminism (or state corruption) can shrink a replayed prefix's
-				// tree below frames already explored — surface the DST-L2-2 diagnostic,
-				// not a bare index panic.
+				// A replayed prefix shorter than already-explored stack frames
+				// indicates SUT nondeterminism or replay state corruption.
 				panic("testing/simulation: internal error: DPOR stack deeper than the replayed trace — DST-L2-2 violation (nondeterministic SUT?)")
 			}
 			top.doneTrans[top.proc] = intervalSet[d]
@@ -1428,21 +1326,14 @@ func dporSelectBacktrack(frame *dporFrame, proc uint64, originForeign bool) {
 	frame.originForeign = originForeign
 }
 
-// dporExploreQueuedPass is the race-enabled DPOR walk: at every concurrent
-// conflicting pair's anchor decision, every not-chosen enabled goroutine
-// becomes a child prefix (the same conservative all-enabled backtracking the
-// DFS race path applied), but pending children are explored
-// SHALLOWEST-ANCHOR-FIRST from an explicit queue instead of deepest-first
-// from the DFS stack. Unbudgeted, the explored space covers the DFS's (the
-// expansion is closed under recursion and prefix-deduped — dedup by explored
-// set here, by per-frame done sets in the DFS; truncated traces harvest
-// their whole recorded region, a superset of the DFS's existing-frame
-// seeding); budgeted, the order is the point: single- and few-reversal
-// classes anchor shallow, and a gate's budget must reach them before
-// drowning in one corner's deep outcome-equivalent tail. Sleep sets are not
-// consulted — the race path never used them (filtered intervals and replay
-// promotion make the minimal source-set calculation too narrow; see
-// dporExplore).
+// dporExploreQueuedPass implements the race-enabled DPOR walk: at every
+// concurrent conflicting pair's anchor decision, every non-chosen enabled
+// goroutine is queued as a child prefix and explored shallowest-anchor-first
+// with prefix deduplication. Unbudgeted, this covers the same conflict-anchored
+// all-enabled expansion as DFS while harvesting recorded anchors from truncated
+// traces. Under a finite MaxSchedules budget, shallow anchors run first so
+// single- and few-reversal bugs surface before deep outcome-equivalent tails.
+// Sleep sets are not used on the race-instrumented path.
 func dporExploreQueuedPass(seed uint64, sut func() error, forces map[accessForce]bool, cfg exploreConfig) (ExploreResult, bool) {
 	var res ExploreResult
 	type queued struct {
@@ -1450,10 +1341,9 @@ func dporExploreQueuedPass(seed uint64, sut func() error, forces map[accessForce
 		parentEnabled [][]uint64
 		originForeign bool
 	}
-	// seen marks prefixes ever pushed, so a re-seeded child (all-enabled
-	// backtracking re-derives anchors freely) neither queues nor runs twice.
+	// seen deduplicates prefixes so re-derived conflict anchors never run twice.
 	seen := map[string]bool{}
-	var buckets [][]queued // buckets[d]: pending children whose flip anchors at decision d
+	var buckets [][]queued // buckets[d] holds pending children flipping at decision d
 	push := func(d int, q queued) {
 		k := encodePrefix(q.prefix)
 		if seen[k] {
@@ -1486,8 +1376,7 @@ func dporExploreQueuedPass(seed uint64, sut func() error, forces map[accessForce
 		}
 		r := runOnceResultLocked(seed, q.prefix, forces, sut, cfg, q.originForeign)
 		tr := r.tr
-		// The enabled-set cross-check against the parent's recorded sets
-		// (hardening clause 4), exactly as the exhaustive pass carries it.
+		// Cross-check followed decisions and enabled sets against parentEnabled.
 		checkReplayEnabled(q.prefix, q.parentEnabled, tr)
 		res.Schedules++
 		res.Footprint.fold(&tr)
@@ -1504,13 +1393,9 @@ func dporExploreQueuedPass(seed uint64, sut func() error, forces map[accessForce
 		if promoteAccessForces(tr, forces) {
 			return res, true
 		}
-		// A truncated trace still harvests its RECORDED region's anchors —
-		// the DFS seeded backtracks on existing frames from truncated
-		// traces, and a class reachable only through such an anchor must
-		// not silently vanish here (the truncation itself is already
-		// reported: traceTruncated ⇒ budgetHit ∨ overflow, so Exhausted
-		// cannot read true). Sticky truncation makes the recorded region a
-		// contiguous prefix, so every anchor d < len(tr.procs) is sound.
+		// Harvest conflict anchors across the recorded prefix even when
+		// traceTruncated is set, while BudgetHit or Overflow already keeps
+		// Exhausted == false.
 		clk, pidx := dporClocks(tr)
 		n := len(tr.procs)
 		forEachConcurrentConflictingPair(tr, clk, pidx, func(i, j int) {
@@ -1533,46 +1418,38 @@ func dporExploreQueuedPass(seed uint64, sut func() error, forces map[accessForce
 	return res, false
 }
 
-// dporHB reports whether access a happens-before access b (a → b) per the vector
-// clocks (a, b are ACCESS-LOG indices): b's clock has seen a's goroutine up to at
-// least a's tick.
+// dporHB reports whether access-log entry a happens-before entry b under clk:
+// b's vector clock has observed a's goroutine at or past a's tick.
 func dporHB(clk [][]uint32, pidx map[uint64]int, tr exploreTrace, a, b int) bool {
 	pa := pidx[tr.accSeq[a]]
 	return clk[b][pa] >= clk[a][pa]
 }
 
-// addSourceBacktrack adds a WEAK-INITIAL of the race witness for the concurrent
-// dependent ACCESS-LOG pair (i, j), i<j, to fr.backtrack — where fr is the frame at
-// the decision BEFORE log entry i (decision accStep[i]-1) and enabled is that
-// decision's enabled set — so the reversed ordering e_i ⋖ e_j survives sleep-set
-// pruning. i and j are ACCESS-LOG indices.
+// addSourceBacktrack adds a weak-initial of the race witness for the concurrent
+// dependent access-log pair (i, j) with i < j to fr.backtrack at decision
+// accStep[i]-1 so the reversed ordering survives sleep-set pruning.
 //
-// The witness is the log entries after i, up to and including j, that e_i does NOT
-// happen-before (so they could precede e_i's reversal) — always including j. A
-// goroutine p is a WEAK-INITIAL of the witness iff its first witness entry has no
-// earlier witness entry happening-before it: p can be scheduled first at the decision
-// and lead toward e_j-before-e_i. Adding such a p (rather than e_j's goroutine
-// directly) is the source-DPOR fix: e_j's goroutine may be asleep, but a weak-initial
-// is by construction not sleep-blocked for this ordering.
+// The witness comprises log entries after i up through j that e_i does not
+// trace-happen-before, always including j. A goroutine p is a weak-initial of
+// the witness iff its first witness entry has no earlier witness entry
+// happening-before it, meaning p can run first at the anchor decision and lead
+// toward e_j before e_i without being sleep-blocked.
 //
-// If fr.backtrack already holds an enabled weak-initial, nothing is added (source-set
-// minimality). When NO weak-initial is enabled, the body skips (adds no backtrack):
-// every goroutine that could lead to e_j has an intervening access that
-// trace-happens-after e_i, so it is blocked until e_i runs, making the reversed order
-// unreachable from this state — not a missed class. The hand-annotated sweeps never
-// reach this branch; the dst-race compiler's denser auto-instrumentation does (a
-// read-modify-write whose read and write both yield), and the DPOR-vs-Exhaustive
-// equivalence checks validate that skipping there keeps DPOR complete (DST-L2-3).
+// If fr.backtrack already contains an enabled weak-initial, source-set
+// minimality adds nothing. When no weak-initial is enabled at the decision,
+// every path to e_j is blocked behind an access that trace-happens-after e_i,
+// so the reversed ordering is unreachable from this state and no backtrack is
+// added.
 func addSourceBacktrack(fr *dporFrame, enabled []uint64, tr exploreTrace, clk [][]uint32, pidx map[uint64]int, i, j int) {
-	// Witness entries: k in (i, j], with k == j or e_i does NOT happen-before e_k.
+	// Witness entries: k in (i, j], with k == j or e_i not happening-before e_k.
 	var witness []int
 	for k := i + 1; k <= j; k++ {
 		if k == j || !dporHB(clk, pidx, tr, i, k) {
 			witness = append(witness, k)
 		}
 	}
-	// Weak-initials: a goroutine whose FIRST witness entry is happens-before-minimal
-	// within the witness (no earlier witness entry happens-before it).
+	// Weak-initials: goroutines whose first witness entry has no earlier
+	// witness entry happening-before it.
 	wi := map[uint64]bool{}
 	seenProc := map[uint64]bool{}
 	for idx, k := range witness {
@@ -1592,7 +1469,7 @@ func addSourceBacktrack(fr *dporFrame, enabled []uint64, tr exploreTrace, clk []
 			wi[p] = true
 		}
 	}
-	// If an enabled weak-initial is already scheduled here, this reversal is covered.
+	// If an enabled weak-initial is already in backtrack, this reversal is covered.
 	for _, g := range enabled {
 		if wi[g] && fr.backtrack[g] {
 			return
@@ -1609,11 +1486,8 @@ func addSourceBacktrack(fr *dporFrame, enabled []uint64, tr exploreTrace, clk []
 		fr.backtrack[best] = true
 		return
 	}
-	// No weak-initial is enabled — the reversed order is UNREACHABLE from this state
-	// (every goroutine that could lead to e_j is blocked until e_i runs); not a missed
-	// Mazurkiewicz class, so add no backtrack. (Skipping, not an all-enabled add, which
-	// under sleep sets could drop a class. The denser auto-instrumentation reaches this;
-	// the DPOR-vs-Exhaustive equivalence checks validate it stays complete.)
+	// No weak-initial is enabled, so the reversed order is unreachable from
+	// this state and needs no backtrack entry.
 }
 
 const (
@@ -1702,21 +1576,18 @@ func maxHBStep(tr exploreTrace) int {
 	return maxStep
 }
 
-// dporClocks computes a SYNC happens-before vector clock per ACCESS-LOG entry from
-// program order plus the recorded goready/create edges and sync release/acquire
-// events, so dporConcurrent can test whether two accesses are causally ordered.
-// clk[k] is access k's goroutine's clock snapshot right after access k's
-// program-order tick; pidx maps a goroutine's stable index (dstSeq) to a vector
-// position.
+// dporClocks computes a sync happens-before vector clock per access-log entry
+// from program order, goready/create edges, and sync release/acquire events so
+// dporConcurrent can test causal ordering. clk[k] snapshots access k's
+// goroutine clock right after k's program-order tick, and pidx maps dstSeq to
+// vector-clock positions.
 //
-// Processing is in execution order, grouped by step (the access log is sorted by
-// accStep, which is non-decreasing in execution order): within each step s, each
-// HB event's access-log length places it before the first access whose log index is
-// >= that length. This is load-bearing for filtered inline accesses after a wake: a
-// wake edge must not make later same-step parent accesses happen-before the readied
-// goroutine. A step with no accesses (a coarse-point-only interval) still applies its
-// events; step 0 accesses are modeled too, so replay-promotion can detect conflicts
-// before the first decision.
+// Entries are processed in execution order grouped by non-decreasing accStep:
+// within step s, each HB event's recorded access-log length places it before
+// the first access at or past that length so wake edges do not order later
+// same-step parent accesses before the readied goroutine. Steps with zero
+// accesses still apply their HB events, and step 0 accesses are included so
+// promoteAccessForces sees conflicts before decision 0.
 func dporClocks(tr exploreTrace) (clk [][]uint32, pidx map[uint64]int) {
 	pidx = make(map[uint64]int)
 	addProc := func(p uint64) {
@@ -1790,18 +1661,15 @@ func dporClocks(tr exploreTrace) (clk [][]uint32, pidx map[uint64]int) {
 	return clk, pidx
 }
 
-// dporTraceClocks computes the TRACE happens-before over ACCESS-LOG entries — the
-// Mazurkiewicz partial order = the transitive closure of the DEPENDENCY relation in
-// trace order, plus program order and the recorded sync HB events. Unlike
-// dporClocks (sync HB + program order only), it ALSO orders every pair of
-// conflicting accesses (overlapping nonzero byte intervals, >=1 write) by their log order: a later
-// conflicting access causally depends on the earlier one in THIS execution. This is
-// the relation source-DPOR's notdep / weak-initials need — "which accesses can move
-// before e_i" = those NOT trace-happening-after e_i — so that an independent access
-// (e.g. a concurrent read of a variable e_i wrote) does not become a spurious
-// weak-initial. dporConcurrent deliberately still uses dporClocks: reorderability is a
-// SYNC question, and under the trace order every conflicting pair is ordered, which is
-// the wrong test for the race gate.
+// dporTraceClocks computes trace happens-before vector clocks over access-log
+// entries, forming the Mazurkiewicz partial order from program order, sync HB
+// events, and conflict edges in trace order. Unlike dporClocks, it also orders
+// every pair of conflicting accesses touching overlapping nonzero byte
+// intervals with at least one write by log order because the later access
+// causally depends on the earlier one in this execution. Source-DPOR
+// weak-initial calculation uses this relation so independent accesses never
+// become spurious weak-initials, while dporConcurrent uses dporClocks to test
+// sync reorderability.
 func dporTraceClocks(tr exploreTrace) (clk [][]uint32, pidx map[uint64]int) {
 	pidx = make(map[uint64]int)
 	addProc := func(p uint64) {
@@ -1867,11 +1735,10 @@ func dporTraceClocks(tr exploreTrace) (clk [][]uint32, pidx map[uint64]int) {
 		for li < nLog && tr.accStep[li] == s {
 			applyEvents(s, li)
 			pi := pidx[tr.accSeq[li]]
-			// Conflict edges: a later access to an overlapping interval with >=1 write causally
-			// depends on every earlier conflicting access — merge their clocks in, so e_i
-			// trace-happens-before every later conflicting access. The index yields a
-			// dominating subset (per-goroutine last conflicting access), which is
-			// merge-identical: same-goroutine snapshots are monotone.
+			// Conflict edges: a later access to an overlapping interval with at
+			// least one write depends on every earlier conflicting access.
+			// Merging the per-goroutine last conflicting access dominates all
+			// earlier same-goroutine snapshots.
 			doms = ix.appendConflictDominators(doms[:0], tr, li)
 			for _, m := range doms {
 				mergeInto(cur[pi], clk[m])
@@ -1887,10 +1754,9 @@ func dporTraceClocks(tr exploreTrace) (clk [][]uint32, pidx map[uint64]int) {
 	return clk, pidx
 }
 
-// dporConcurrent reports whether accesses i and j (i<j ACCESS-LOG indices, different
-// goroutines) are concurrent — neither sync-happens-before the other. Access a
-// happens-before b iff b's clock has seen a's goroutine up to at least a's tick; the
-// pair is concurrent iff neither direction holds.
+// dporConcurrent reports whether access-log entries i and j from distinct
+// goroutines are concurrent, meaning neither sync-happens-before the other
+// under clk.
 func dporConcurrent(clk [][]uint32, pidx map[uint64]int, tr exploreTrace, i, j int) bool {
 	pi := pidx[tr.accSeq[i]]
 	pj := pidx[tr.accSeq[j]]
@@ -1899,8 +1765,8 @@ func dporConcurrent(clk [][]uint32, pidx map[uint64]int, tr exploreTrace, i, j i
 	return !iBeforeJ && !jBeforeI
 }
 
-// encodePrefix packs a decision prefix into a string key for the visited set
-// (no fmt dependency: 8 little-endian bytes per goid).
+// encodePrefix packs a decision prefix into a string key for visited sets using
+// 8 little-endian bytes per dstSeq without importing fmt.
 func encodePrefix(p []uint64) string {
 	b := make([]byte, len(p)*8)
 	for i, v := range p {

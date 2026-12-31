@@ -6,34 +6,33 @@ package simulation
 
 import "time"
 
-// Clock faults over the per-host clock seam (docs/dst/faults.md "Clock faults"). A
-// step is a sudden wall-clock jump — an NTP slew/correction — injected during a run,
-// the clock-axis counterpart to the network targeting API (Partition / Reset): it
-// names a host (the same name passed to Host), interns it to the host id the per-host
-// clock table is keyed by, and drives the step through runtime (always linked, so
-// simulation needs no extra dependency). A step shifts only what time.Now reads on the
-// host — its whole subtree (every process and goroutine) moves together; timer
-// deadlines (time.After, time.NewTimer, context deadlines) read the base clock and are
-// untouched, so they still fire at the same base time. Calls outside a run are no-ops.
+// Clock faults over the per-host clock seam. A step is a sudden wall-clock jump
+// modeling an NTP slew or correction injected during a run, serving as the
+// clock-axis counterpart to network fault targeting. It names a host declared
+// with Host, resolves it to the host id used by the per-host clock table, and
+// drives the step through the always-linked runtime package without extra
+// dependencies. A step shifts only what time.Now reads across every process and
+// goroutine on that host. Relative timer deadlines (time.After, time.NewTimer,
+// and context deadlines) read the base clock and still fire at the same base
+// time. Calls outside a run are no-ops.
 
 // StepClock applies an instantaneous wall-clock step to the named host's clock,
-// modeling an NTP slew/correction during the run. A positive delta jumps the host's
-// time.Now forward, a negative delta backward; a backward step makes wall-time
-// arithmetic on the host go backward — exactly the adversary a hybrid logical clock is
-// built to tolerate. The step shifts only what time.Now reads on the host (across all
-// its processes and goroutines), not the rate of time: monotonic durations measured by
-// timers and relative deadlines (time.After, context.WithTimeout) are unaffected,
-// because an NTP step corrects the wall clock, not the oscillator (drift — a clock
-// running fast or slow — is the separate fault that perturbs the rate). Note that a
-// duration computed by subtracting two wall readings (time.Since across the step)
-// reflects the step, as it would for code that reads the wall clock on real hardware;
-// for step-immune deadlines use a timer or context, which the step does not move.
-// Steps accumulate. Panics during a run on a host name no Host declaration has
-// established (a typo'd victim must fail loud, never silently test nothing).
-// Calls outside a run are no-ops. Call from within a Run.
-// A step that would take the host's wall before the epoch panics: settimeofday
-// rejects a pre-epoch wall clock, so no real machine can hold one (the
-// wall-representability boundary, docs/dst/faults.md "Clock faults").
+// modeling an NTP slew or correction during the run. A positive delta jumps the
+// host's time.Now forward and a negative delta jumps it backward, making
+// wall-time arithmetic on the host move backward to test hybrid logical clocks
+// and wall-time callers. The step shifts only what time.Now reads across all
+// processes and goroutines on the host, not the rate of time: relative timers
+// and deadlines such as time.After and context.WithTimeout are unaffected
+// because an NTP step corrects the wall clock rather than the oscillator,
+// whereas Drift and DriftClock perturb the rate. Subtracting two wall readings
+// via time.Since across the step reflects the wall jump just as on real
+// hardware, so step-immune deadlines should use a timer or context.
+//
+// Steps accumulate. StepClock panics during a run if host has not been
+// established by a Host declaration, ensuring a typo'd victim fails loudly, and
+// panics if the step would move the host's wall clock before the Unix epoch,
+// matching settimeofday's rejection of pre-epoch wall times. Calls outside a
+// run are no-ops. Call from within a Run.
 func StepClock(host string, delta time.Duration) {
 	withBubbleFaultCaller("StepClock", func() {
 		if !dstStepHostClock(lookupHost(host), int64(delta)) {
@@ -42,17 +41,18 @@ func StepClock(host string, delta time.Duration) {
 	})
 }
 
-// DriftClock changes the named host's clock rate to a departure of ppb parts-per-billion
-// (rate 1 + ppb/1e9) mid-run — the dynamic complement of the declared Drift: a host can
-// start drifting at one point and re-sync (DriftClock(host, 0)) at another, modeling a
-// crystal whose error appears over a window or an NTP discipline that corrects the rate.
-// From the change instant the host's wall advances at the new rate and its relative
-// timers convert at the new rate; the wall stays continuous across the change (no jump),
-// and every timer already pending on the host is re-mapped so it still fires after the
-// host-perceived time it was set for. ppb must be in (-1e9, 1e9] (rate in (0, 2]);
-// DriftClock panics otherwise (a non-positive or reversed rate is a step, not drift).
-// Affects exactly the named host, panicking during a run on an undeclared host name.
-// Calls outside a run are no-ops. Call from within a Run.
+// DriftClock changes the named host's clock rate to a departure of ppb
+// parts-per-billion (rate 1 + ppb/1e9) mid-run, complementing declared Drift.
+// A host can start drifting at one point and re-sync via DriftClock(host, 0) at
+// another, modeling crystal error over a window or NTP rate discipline. From
+// the change instant the host's wall advances at the new rate and its relative
+// timers convert at the new rate. The wall clock stays continuous across the
+// change with no jump, and every pending timer on the host is re-mapped so it
+// still fires after the host-perceived duration it was set for. ppb must be in
+// (-1e9, 1e9], keeping the rate in (0, 2], and DriftClock panics otherwise
+// because a non-positive rate is not valid oscillator drift. DriftClock affects
+// only the named host and panics during a run on an undeclared host name. Calls
+// outside a run are no-ops. Call from within a Run.
 func DriftClock(host string, ppb int64) {
 	withBubbleFaultCaller("DriftClock", func() {
 		if ppb <= -driftPPBBase || ppb > maxDriftPPB {
