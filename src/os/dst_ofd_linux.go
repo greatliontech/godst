@@ -165,10 +165,10 @@ func dstFDOFDFlock(fd int, cmd int, lk *syscall.Flock_t) (syscall.Errno, bool) {
 		return syscall.EAGAIN, true
 	}
 
-	file.refs++
+	file.pinOpenLocked(entry.proc)
 	wait := node.ofd.waiter()
 	file.leave()
-	defer file.unpinOpen()
+	defer file.unpinOpen(entry.proc)
 	for {
 		<-wait
 		if dstFSActive() {
@@ -195,7 +195,7 @@ func dstFDOFDFlock(fd int, cmd int, lk *syscall.Flock_t) (syscall.Errno, bool) {
 			if _, conflict := node.ofd.firstConflict(file, start, end, exclusive); !conflict {
 				node.ofd.apply(node, file, openSeq, start, end, req.Type)
 				dstMMapRegistry.mu.Lock()
-				dstStorePendingLocksLocked(file, node, false, dstFlockOwner{}, false, true, node.ofd.hasOwner(file))
+				dstStorePendingLocksLocked(file, node, false, false, true, node.ofd.hasOwner(file))
 				dstMMapRegistry.mu.Unlock()
 				dstKernelRaceAcquire(unsafe.Pointer(&node.ofd.raceSync))
 				dstFS.mu.Unlock()

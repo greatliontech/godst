@@ -15,11 +15,23 @@ import (
 	"runtime"
 	"slices"
 	"syscall"
+	"time"
 	"unsafe" // go:linkname + coarse sync
 )
 
 const dstVirtualFDBase = 1 << 30
 const dstVirtualFDCount = 1 << 20
+
+// dstKernelOLargefile is the architecture's Linux kernel O_LARGEFILE flag bit
+// reported by F_GETFL on non-O_PATH descriptors (0x8000 on amd64/386/riscv64/
+// s390x, 0x10000 on ppc64/ppc64le, 0x20000 on arm/arm64).
+const dstKernelOLargefile = (syscall.O_DIRECTORY/0x10000)*0x8000 +
+	(1-syscall.O_DIRECTORY/0x10000)*((syscall.MCL_CURRENT/0x2000)*0x10000+(1-syscall.MCL_CURRENT/0x2000)*0x20000)
+
+var dstErrWaitUnsupported = errors.New("waiting for unsupported file type")
+
+//go:linkname dstHostLivePIDs runtime.dstHostLivePIDs
+func dstHostLivePIDs(host uint32) []int
 
 //go:linkname dstSetReadHook syscall.dstSetReadHook
 func dstSetReadHook(func(fd int, p []byte) (n int, err syscall.Errno, handled bool))
@@ -100,7 +112,25 @@ func dstSetRemovexattrHook(func(path, name string, nofollow bool) (err syscall.E
 func dstSetFremovexattrHook(func(fd int, name string) (err syscall.Errno, handled bool))
 
 //go:linkname dstSetMknodatHook syscall.dstSetMknodatHook
-func dstSetMknodatHook(func(dirfd int, useCwd bool, path string, mode uint32, dev uint64) (err syscall.Errno, handled bool))
+func dstSetMknodatHook(func(dirfd int, useCwd, inVirtRange bool, path string, pathErr syscall.Errno, mode uint32, dev uint64) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetOpenatHook syscall.dstSetOpenatHook
+func dstSetOpenatHook(func(dirfd int, useCwd, inVirtRange bool, path string, pathErr syscall.Errno, flags int, mode uint32) (fd int, err syscall.Errno, handled bool))
+
+//go:linkname dstSetOpenat2Hook syscall.dstSetOpenat2Hook
+func dstSetOpenat2Hook(func(dirfd int, useCwd, inVirtRange bool, path string, pathErr syscall.Errno, flags, mode, resolve uint64) (fd int, err syscall.Errno, handled bool))
+
+//go:linkname dstSetDupHook syscall.dstSetDupHook
+func dstSetDupHook(func(oldfd int) (fd int, err syscall.Errno, handled bool))
+
+//go:linkname dstSetDup2Hook syscall.dstSetDup2Hook
+func dstSetDup2Hook(func(oldfd, newfd int) (fd int, err syscall.Errno, handled bool))
+
+//go:linkname dstSetDup3Hook syscall.dstSetDup3Hook
+func dstSetDup3Hook(func(oldfd, newfd, flags int) (fd int, err syscall.Errno, handled bool))
+
+//go:linkname dstSetFcntlHook syscall.dstSetFcntlHook
+func dstSetFcntlHook(func(fd, cmd, arg int) (val int, err syscall.Errno, handled bool))
 
 func init() {
 	dstSetReadHook(dstFDRead)
@@ -130,28 +160,486 @@ func init() {
 	dstSetRemovexattrHook(dstRemovexattr)
 	dstSetFremovexattrHook(dstFremovexattr)
 	dstSetMknodatHook(dstSysMknodat)
+	dstSetOpenatHook(dstSysOpenat)
+	dstSetOpenat2Hook(dstSysOpenat2)
+	dstSetDupHook(dstSysDup)
+	dstSetDup2Hook(dstSysDup2)
+	dstSetDup3Hook(dstSysDup3)
+	dstSetFcntlHook(dstSysFcntl)
 }
 
 type dstFDEntry struct {
-	backend dstFileBackend
+	backend dstOpenDesc
 	epoch   uint64
 	host    uint32
 	proc    uint32
 }
 
+type dstFDSlot struct {
+	desc     dstOpenDesc
+	cloexec  bool
+	bound    []*dstFileState
+	auxOwner *dstFileState
+	reserved bool
+}
+
+type dstRawPin struct {
+	state *dstFileState
+	count int
+}
+
+type dstProcFDTable struct {
+	pid        int
+	slots      map[int]*dstFDSlot
+	lowestFree int
+	rawPins    []dstRawPin
+}
+
+func (t *dstProcFDTable) empty() bool {
+	return len(t.slots) == 0 && len(t.rawPins) == 0
+}
+
+// dstFDRegistry is the per-(epoch, host, proc) virtual file descriptor table.
+// dstFDRegistry.mu is a leaf lock: callers never acquire d.mu, dstFS.mu,
+// dstMMapRegistry.mu, or dstOpenFiles.mu while holding dstFDRegistry.mu.
 var dstFDRegistry struct {
 	mu    isync.KernelMutex
 	epoch uint64
-	next  int
-	fds   map[int]dstFDEntry
+	procs map[dstFDKey]*dstProcFDTable
+}
+
+func dstFDCurrentEpochLocked() bool {
+	return dstFDRegistry.procs != nil && dstFDRegistry.epoch == dstFSEpoch()
 }
 
 func dstFDRollLocked() {
-	if e := dstFSEpoch(); e != dstFDRegistry.epoch || dstFDRegistry.fds == nil {
+	if e := dstFSEpoch(); e != dstFDRegistry.epoch || dstFDRegistry.procs == nil {
 		dstFDRegistry.epoch = e
-		dstFDRegistry.next = dstVirtualFDBase
-		dstFDRegistry.fds = make(map[int]dstFDEntry)
+		dstFDRegistry.procs = make(map[dstFDKey]*dstProcFDTable)
 	}
+}
+
+func dstProcFDTableLocked(key dstFDKey, create bool) *dstProcFDTable {
+	tbl := dstFDRegistry.procs[key]
+	if tbl == nil && create {
+		pid, _ := dstSimGetpid()
+		tbl = &dstProcFDTable{
+			pid:        pid,
+			slots:      make(map[int]*dstFDSlot),
+			lowestFree: dstVirtualFDBase,
+		}
+		dstFDRegistry.procs[key] = tbl
+	}
+	return tbl
+}
+
+func dstAddProcRawPinLocked(key dstFDKey, state *dstFileState) {
+	dstFDRollLocked()
+	tbl := dstProcFDTableLocked(key, true)
+	state.rawRefs++
+	for i := range tbl.rawPins {
+		if tbl.rawPins[i].state == state {
+			tbl.rawPins[i].count++
+			return
+		}
+	}
+	tbl.rawPins = append(tbl.rawPins, dstRawPin{state: state, count: 1})
+}
+
+func dstDropProcRawPinLocked(key dstFDKey, state *dstFileState) {
+	if state.rawRefs > 0 {
+		state.rawRefs--
+	}
+	tbl := dstFDRegistry.procs[key]
+	if tbl == nil {
+		return
+	}
+	for i := range tbl.rawPins {
+		if tbl.rawPins[i].state == state {
+			tbl.rawPins[i].count--
+			if tbl.rawPins[i].count <= 0 {
+				tbl.rawPins = slices.Delete(tbl.rawPins, i, i+1)
+				if tbl.empty() {
+					delete(dstFDRegistry.procs, key)
+				}
+			}
+			return
+		}
+	}
+}
+
+func dstAllocSlotLocked(tbl *dstProcFDTable, minFD int, slot *dstFDSlot) (int, syscall.Errno) {
+	start := max(minFD, dstVirtualFDBase)
+	if start <= tbl.lowestFree {
+		start = tbl.lowestFree
+	}
+	const limit = dstVirtualFDBase + dstVirtualFDCount
+	for fd := start; fd < limit; fd++ {
+		if tbl.slots[fd] == nil {
+			tbl.slots[fd] = slot
+			if start == tbl.lowestFree {
+				tbl.lowestFree = fd + 1
+			}
+			return fd, 0
+		}
+	}
+	return -1, syscall.EMFILE
+}
+
+func dstDescAddOpenRefLocked(desc dstOpenDesc) {
+	if b, ok := desc.(*dstFile); ok {
+		b.openRefs++
+		return
+	}
+	pf := desc.(*dstProcFile)
+	pf.openRefs++
+	if pf.fdDirProc != 0 {
+		dstNoteSlotObserved(pf.fdDirProc)
+	}
+}
+
+func dstDescDropOpenRefLocked(desc dstOpenDesc) bool {
+	if b, ok := desc.(*dstFile); ok {
+		b.openRefs--
+		return b.openRefs == 0
+	}
+	pf := desc.(*dstProcFile)
+	pf.openRefs--
+	return pf.openRefs == 0
+}
+
+func dstDescOpenRefsLocked(desc dstOpenDesc) int {
+	if b, ok := desc.(*dstFile); ok {
+		return b.openRefs
+	}
+	return desc.(*dstProcFile).openRefs
+}
+
+func dstDescIsOPath(desc dstOpenDesc) bool {
+	if b, ok := desc.(*dstFile); ok {
+		return b.opath
+	}
+	return desc.(*dstProcFile).opath
+}
+
+// dstProcFDFull reports whether the calling process's existing virtual FD table
+// has exhausted [dstVirtualFDBase, dstVirtualFDBase+dstVirtualFDCount) without
+// allocating a table or map when none exists yet.
+func dstProcFDFull() bool {
+	host, proc := dstFSCurrentNode()
+	if dstFSActive() {
+		dstCoarseRecord(dstCoarseProcFDTableIDFor(host, proc), false)
+	}
+	epoch := dstFSEpoch()
+	dstFDRegistry.mu.Lock()
+	defer dstFDRegistry.mu.Unlock()
+	if dstFDRegistry.procs == nil || dstFDRegistry.epoch != epoch {
+		return false
+	}
+	tbl := dstFDRegistry.procs[dstFDKey{epoch: epoch, host: host, proc: proc}]
+	if tbl == nil {
+		return false
+	}
+	const limit = dstVirtualFDBase + dstVirtualFDCount
+	for fd := max(tbl.lowestFree, dstVirtualFDBase); fd < limit; fd++ {
+		if tbl.slots[fd] == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// dstReserveProcFD reserves the lowest free virtual FD slot in the calling
+// process's FD table before an open mutates VFS state.
+func dstReserveProcFD(cloexec bool) (int, syscall.Errno) {
+	host, proc := dstFSCurrentNode()
+	key := dstFDKey{epoch: dstFSEpoch(), host: host, proc: proc}
+	dstFDRegistry.mu.Lock()
+	dstFDRollLocked()
+	tbl := dstProcFDTableLocked(key, true)
+	vfd, errno := dstAllocSlotLocked(tbl, dstVirtualFDBase, &dstFDSlot{cloexec: cloexec, reserved: true})
+	dstFDRegistry.mu.Unlock()
+	if errno != 0 {
+		dstCoarseRecord(dstCoarseProcFDTableIDFor(host, proc), false)
+		return -1, errno
+	}
+	dstCoarseRecord(dstCoarseFDIDFor(host, proc, vfd), true)
+	dstCoarseRecord(dstCoarseProcFDTableIDFor(host, proc), true)
+	return vfd, 0
+}
+
+func dstAbortReservedProcFD(vfd int) {
+	host, proc := dstFSCurrentNode()
+	key := dstFDKey{epoch: dstFSEpoch(), host: host, proc: proc}
+	var aborted bool
+	dstFDRegistry.mu.Lock()
+	if dstFDCurrentEpochLocked() {
+		if tbl := dstFDRegistry.procs[key]; tbl != nil {
+			if slot := tbl.slots[vfd]; slot != nil && slot.reserved {
+				delete(tbl.slots, vfd)
+				aborted = true
+				if vfd < tbl.lowestFree {
+					tbl.lowestFree = vfd
+				}
+				if tbl.empty() {
+					delete(dstFDRegistry.procs, key)
+				}
+			}
+		}
+	}
+	dstFDRegistry.mu.Unlock()
+	if aborted && dstFSActive() {
+		dstCoarseRecord(dstCoarseFDIDFor(host, proc, vfd), true)
+		dstCoarseRecord(dstCoarseProcFDTableIDFor(host, proc), true)
+	}
+}
+
+func dstCommitReservedDesc(vfd int, desc dstOpenDesc, state *dstFileState) {
+	host, proc := dstFSCurrentNode()
+	key := dstFDKey{epoch: dstFSEpoch(), host: host, proc: proc}
+	dstFDRegistry.mu.Lock()
+	dstFDRollLocked()
+	tbl := dstProcFDTableLocked(key, true)
+	slot := tbl.slots[vfd]
+	slot.desc = desc
+	slot.reserved = false
+	if state != nil {
+		slot.bound = append(slot.bound, state)
+	}
+	dstDescAddOpenRefLocked(desc)
+	dstFDRegistry.mu.Unlock()
+	dstCoarseRecord(dstCoarseFDIDFor(host, proc, vfd), true)
+	dstCoarseRecord(dstCoarseProcFDTableIDFor(host, proc), true)
+}
+
+type dstClosedFDOp struct {
+	host uint32
+	proc uint32
+	fd   int
+	desc dstOpenDesc
+}
+
+func (s *dstFileState) invalidLocked(active bool, epoch uint64) bool {
+	return s.closeCalled || s.rawInvalidated || !active || s.epoch == 0 || s.epoch != epoch
+}
+
+func (s *dstFileState) hasPendingTeardownLocked() bool {
+	if _, isBad := s.backend.(*dstBadFDFile); isBad {
+		return s.closeCalled && !s.badFinalized
+	}
+	return s.primaryFD >= dstVirtualFDBase || len(s.auxFDs) > 0
+}
+
+func dstDrainStateAuxFDsLocked(state *dstFileState, ops *[]dstClosedFDOp, finalizes *[]dstOpenDesc) {
+	if len(state.auxFDs) == 0 {
+		return
+	}
+	type auxPair struct {
+		proc uint32
+		fd   int
+	}
+	pairs := make([]auxPair, 0, len(state.auxFDs))
+	for p, fd := range state.auxFDs {
+		pairs = append(pairs, auxPair{proc: p, fd: fd})
+	}
+	state.auxFDs = nil
+	slices.SortFunc(pairs, func(a, b auxPair) int {
+		return cmp.Compare(a.proc, b.proc)
+	})
+	for _, ap := range pairs {
+		key := dstFDKey{epoch: state.epoch, host: state.openerHost, proc: ap.proc}
+		if tbl := dstFDRegistry.procs[key]; tbl != nil {
+			if slot := tbl.slots[ap.fd]; slot != nil && !slot.reserved && slot.auxOwner == state {
+				dstCloseSlotAndCollectLocked(state.openerHost, ap.proc, tbl, ap.fd, false, false, ops, finalizes)
+				if tbl.empty() {
+					delete(dstFDRegistry.procs, key)
+				}
+			}
+		}
+	}
+}
+
+func dstDrainStateTeardownLocked(state *dstFileState, ops *[]dstClosedFDOp, finalizes *[]dstOpenDesc) {
+	active := dstFSActive()
+	curEpoch := dstFSEpoch()
+	if bad, isBad := state.backend.(*dstBadFDFile); isBad {
+		if !state.badFinalized {
+			state.badFinalized = true
+			if active && state.epoch == curEpoch {
+				dstKernelRaceReleaseMerge(unsafe.Pointer(&state.closeSync))
+			}
+			if finalizes != nil {
+				*finalizes = append(*finalizes, bad)
+			}
+		}
+		return
+	}
+	if active && state.epoch == curEpoch {
+		dstKernelRaceReleaseMerge(unsafe.Pointer(&state.closeSync))
+	}
+	if state.primaryFD >= dstVirtualFDBase {
+		fd := state.primaryFD
+		state.primaryFD = -1
+		key := dstFDKey{epoch: state.epoch, host: state.openerHost, proc: state.openerProc}
+		if tbl := dstFDRegistry.procs[key]; tbl != nil {
+			if slot := tbl.slots[fd]; slot != nil && !slot.reserved && slot.desc == state.backend && slices.Contains(slot.bound, state) {
+				dstCloseSlotAndCollectLocked(state.openerHost, state.openerProc, tbl, fd, true, false, ops, finalizes)
+				if tbl.empty() {
+					delete(dstFDRegistry.procs, key)
+				}
+			}
+		}
+	}
+	dstDrainStateAuxFDsLocked(state, ops, finalizes)
+}
+
+func dstCloseSlotAndCollectLocked(host, proc uint32, tbl *dstProcFDTable, fd int, invalidateBound, clearAux bool, ops *[]dstClosedFDOp, finalizes *[]dstOpenDesc) bool {
+	slot := tbl.slots[fd]
+	if slot == nil || slot.reserved || slot.desc == nil {
+		return false
+	}
+	delete(tbl.slots, fd)
+	if fd < tbl.lowestFree {
+		tbl.lowestFree = fd
+	}
+	if slot.auxOwner != nil && slot.auxOwner.auxFDs != nil && slot.auxOwner.auxFDs[proc] == fd {
+		delete(slot.auxOwner.auxFDs, proc)
+	}
+	if ops != nil {
+		*ops = append(*ops, dstClosedFDOp{host: host, proc: proc, fd: fd, desc: slot.desc})
+	}
+	if dstDescDropOpenRefLocked(slot.desc) && finalizes != nil {
+		*finalizes = append(*finalizes, slot.desc)
+	}
+	if invalidateBound {
+		active := dstFSActive()
+		curEpoch := dstFSEpoch()
+		for _, st := range slot.bound {
+			if st.primaryFD == fd {
+				st.primaryFD = -1
+			}
+			if !st.rawInvalidated {
+				st.rawInvalidated = true
+				if active && st.epoch == curEpoch {
+					dstKernelRaceReleaseMerge(unsafe.Pointer(&st.closeSync))
+				}
+			}
+			if clearAux {
+				st.auxFDs = nil
+			} else if st.rawRefs == 0 && len(st.auxFDs) > 0 {
+				dstDrainStateAuxFDsLocked(st, ops, finalizes)
+			}
+		}
+	}
+	return true
+}
+
+func dstCloseOpenDesc(desc dstOpenDesc) error {
+	switch b := desc.(type) {
+	case *dstFile:
+		return b.closeFile()
+	case *dstProcFile:
+		return b.closeFile()
+	case *dstBadFDFile:
+		b.forceClose()
+		return nil
+	case *dstPipeEnd:
+		return b.closeFile()
+	default:
+		return b.(*dstInheritedFile).closeFile()
+	}
+}
+
+func dstFinalizeDescClose(desc dstOpenDesc) {
+	if bad, isBad := desc.(*dstBadFDFile); isBad {
+		dstUnregisterOpenFile(bad)
+		return
+	}
+	_ = dstCloseOpenDesc(desc)
+	if dstDropClosedNode(desc) {
+		dstUnregisterOpenFile(desc)
+	}
+}
+
+func dstFinishClosedFDOps(ops []dstClosedFDOp, finalizes []dstOpenDesc) {
+	for _, op := range ops {
+		dstCoarseRecord(dstCoarseFDIDFor(op.host, op.proc, op.fd), true)
+		dstCoarseRecord(dstCoarseProcFDTableIDFor(op.host, op.proc), true)
+		if op.desc != nil {
+			dstPreCloseStep(op.desc, true)
+		}
+	}
+	for _, desc := range finalizes {
+		dstFinalizeDescClose(desc)
+	}
+}
+
+func (s *dstFileState) closedErr() error {
+	if s == nil {
+		return nil
+	}
+	active := dstFSActive()
+	epoch := dstFSEpoch()
+	dstFDRegistry.mu.Lock()
+	closed := s.invalidLocked(active, epoch)
+	if (s.closeCalled || s.rawInvalidated) && active && s.epoch == epoch {
+		dstKernelRaceAcquire(unsafe.Pointer(&s.closeSync))
+	}
+	dstFDRegistry.mu.Unlock()
+	if closed {
+		return poll.ErrFileClosing
+	}
+	return nil
+}
+
+func dstResolveStateFDLocked(state *dstFileState, host, proc uint32) (fd int, minted bool, errno syscall.Errno) {
+	active := dstFSActive()
+	epoch := dstFSEpoch()
+	if state.invalidLocked(active, epoch) {
+		if (state.closeCalled || state.rawInvalidated) && active && state.epoch == epoch {
+			dstKernelRaceAcquire(unsafe.Pointer(&state.closeSync))
+		}
+		return -1, false, syscall.EBADF
+	}
+	if host != state.openerHost {
+		return -1, false, syscall.EBADF
+	}
+	dstFDRollLocked()
+	if proc == state.openerProc {
+		vfd := state.primaryFD
+		if vfd < dstVirtualFDBase {
+			return -1, false, syscall.EBADF
+		}
+		key := dstFDKey{epoch: state.epoch, host: host, proc: proc}
+		tbl := dstFDRegistry.procs[key]
+		if tbl == nil {
+			return -1, false, syscall.EBADF
+		}
+		slot := tbl.slots[vfd]
+		if slot == nil || slot.reserved || slot.desc != state.backend {
+			return -1, false, syscall.EBADF
+		}
+		return vfd, false, 0
+	}
+	key := dstFDKey{epoch: state.epoch, host: host, proc: proc}
+	if vfd, ok := state.auxFDs[proc]; ok {
+		return vfd, false, 0
+	}
+	tbl := dstProcFDTableLocked(key, true)
+	vfd, allocErr := dstAllocSlotLocked(tbl, dstVirtualFDBase, &dstFDSlot{
+		desc:     state.backend,
+		cloexec:  true,
+		auxOwner: state,
+	})
+	if allocErr != 0 {
+		return -1, false, allocErr
+	}
+	if state.auxFDs == nil {
+		state.auxFDs = make(map[uint32]int)
+	}
+	state.auxFDs[proc] = vfd
+	dstDescAddOpenRefLocked(state.backend)
+	return vfd, true, 0
 }
 
 func dstFD(file *file) int {
@@ -159,170 +647,80 @@ func dstFD(file *file) int {
 	if state == nil {
 		panic("os: Fd on a simulated file: " + dstErrUnsupportedFS.Error())
 	}
-	// Tree files and proc-overlay files both mint virtual fds — the
-	// proc-overlay contract (zero (st_dev, st_ino) through fstat) is only
-	// reachable through here. Leaked handles from a finished run return -1
-	// (^uintptr(0) at File.Fd) like closed handles, both between runs and in
-	// later runs, without minting state. Other backends (pipes, inherited
-	// capabilities) keep the fence.
 	active := dstFSActive()
 	epoch := dstFSEpoch()
-	var closed bool
 	switch b := state.backend.(type) {
 	case *dstFile:
-		if active && b.epoch == epoch {
+		if active && state.epoch == epoch {
 			dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
 		}
-		b.mu.Lock()
-		closed = b.closed || !active || b.epoch == 0 || b.epoch != epoch
-		if b.closed && active && b.epoch == epoch {
-			dstKernelRaceAcquire(unsafe.Pointer(&b.closeSync))
-		}
-		b.mu.Unlock()
 	case *dstProcFile:
-		if active && b.epoch == epoch {
+		if active && state.epoch == epoch {
 			dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
 		}
-		b.mu.Lock()
-		closed = b.closed || !active || b.epoch == 0 || b.epoch != epoch
-		if b.closed && active && b.epoch == epoch {
-			dstKernelRaceAcquire(unsafe.Pointer(&b.closeSync))
+	case *dstBadFDFile:
+		if active && state.epoch == epoch {
+			dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
 		}
-		b.mu.Unlock()
+		host, _ := dstFSCurrentNode()
+		dstFDRegistry.mu.Lock()
+		closed := state.invalidLocked(active, epoch) || host != state.openerHost
+		if (state.closeCalled || state.rawInvalidated) && active && state.epoch == epoch {
+			dstKernelRaceAcquire(unsafe.Pointer(&state.closeSync))
+		}
+		dstFDRegistry.mu.Unlock()
+		runtime.KeepAlive(file)
+		if closed {
+			return -1
+		}
+		return b.fd
 	default:
 		panic("os: Fd on a simulated file: " + dstErrUnsupportedFS.Error())
 	}
-	if closed {
+
+	host, proc := dstFSCurrentNode()
+	dstFDRegistry.mu.Lock()
+	vfd, minted, errno := dstResolveStateFDLocked(state, host, proc)
+	dstFDRegistry.mu.Unlock()
+	if errno != 0 {
+		if errno == syscall.EMFILE && active {
+			dstCoarseRecord(dstCoarseProcFDTableIDFor(host, proc), false)
+		}
 		runtime.KeepAlive(file)
 		return -1
 	}
-	host, proc := dstFSCurrentNode()
-	key := dstFDKey{epoch: epoch, host: host, proc: proc}
+	dstCoarseRecord(dstCoarseFDIDFor(host, proc, vfd), minted)
+	if minted {
+		dstCoarseRecord(dstCoarseProcFDTableIDFor(host, proc), true)
+	}
+	runtime.KeepAlive(file)
+	return vfd
+}
+
+func dstHasProcFDs(proc uint32) bool {
 	dstFDRegistry.mu.Lock()
 	defer dstFDRegistry.mu.Unlock()
-	dstFDRollLocked()
-	if fd := state.fds[key]; fd != 0 {
-		entry, ok := dstFDRegistry.fds[fd]
-		if ok && entry.backend == state.backend && entry.epoch == epoch && entry.host == host && entry.proc == proc {
-			return fd
-		}
-		delete(state.fds, key)
+	if !dstFDCurrentEpochLocked() {
+		return false
 	}
-	if dstFDRegistry.next >= dstVirtualFDBase+dstVirtualFDCount {
-		panic("os: too many simulated file descriptors")
-	}
-	fd := dstFDRegistry.next
-	dstFDRegistry.next++
-	if state.fds == nil {
-		state.fds = make(map[dstFDKey]int)
-	}
-	state.fds[key] = fd
-	dstFDRegistry.fds[fd] = dstFDEntry{backend: state.backend, epoch: epoch, host: host, proc: proc}
-	dstCoarseRecord(dstCoarseFDID(fd), true)
-	// The file, not the derived state pointer, anchors the row across
-	// this whole function (see dstFileStateOf).
-	runtime.KeepAlive(file)
-	return fd
-}
-
-func dstReleaseFD(file *file) {
-	dstReleaseFDState(dstFileStateOf(file))
-	runtime.KeepAlive(file)
-}
-
-// dstReleaseFDState is dstReleaseFD on the file's out-of-line state
-// directly: the row's cleanup releases fds after the *file is already
-// unreachable (dst_filestate.go).
-func dstReleaseFDState(state *dstFileState) {
-	if state == nil || state.fds == nil {
-		return
-	}
-	type release struct {
-		fd    int
-		entry dstFDEntry
-	}
-	var releases []release
-	dstFDRegistry.mu.Lock()
-	dstFDRollLocked()
-	for key, fd := range state.fds {
-		entry, ok := dstFDRegistry.fds[fd]
-		if ok && entry.backend == state.backend && entry.epoch == key.epoch && entry.host == key.host && entry.proc == key.proc {
-			delete(dstFDRegistry.fds, fd)
-			releases = append(releases, release{fd: fd, entry: entry})
-		}
-		delete(state.fds, key)
-	}
-	dstFDRegistry.mu.Unlock()
-	slices.SortFunc(releases, func(a, b release) int { return cmp.Compare(a.fd, b.fd) })
-	for _, rel := range releases {
-		dstCoarseRecord(dstCoarseFDID(rel.fd), true)
-		dstFlockReleaseFD(rel.entry, rel.fd)
-	}
-}
-
-func dstReleaseBackendFDs(backend dstFileBackend) {
-	type release struct {
-		fd    int
-		entry dstFDEntry
-	}
-	var releases []release
-	dstFDRegistry.mu.Lock()
-	dstFDRollLocked()
-	for fd, entry := range dstFDRegistry.fds {
-		if entry.backend == backend {
-			delete(dstFDRegistry.fds, fd)
-			releases = append(releases, release{fd: fd, entry: entry})
-		}
-	}
-	dstFDRegistry.mu.Unlock()
-	slices.SortFunc(releases, func(a, b release) int { return cmp.Compare(a.fd, b.fd) })
-	for _, rel := range releases {
-		dstCoarseRecord(dstCoarseFDID(rel.fd), true)
-		dstFlockReleaseFD(rel.entry, rel.fd)
-	}
-}
-
-// dstReleaseProcFDs sweeps the fd registry for entries ATTRIBUTED to proc.
-// dstCloseProcFiles already released the fds of every file proc opened; what
-// remains is the out-of-model residue of a *File shared across processes — an
-// fd minted by proc on a file some OTHER process opened (fd entries key by the
-// minting goroutine's node, open-file entries by the opener's). Sweeping those
-// keeps the attribution invariant: no fd of a dead process survives teardown.
-func dstReleaseProcFDs(proc uint32) {
-	dstReleaseFDs(func(e dstFDEntry) bool { return e.proc == proc })
-}
-
-func dstFDHasFlockForProc(proc uint32) bool {
-	type cand struct {
-		fd    int
-		entry dstFDEntry
-	}
-	var cands []cand
-	dstFDRegistry.mu.Lock()
-	dstFDRollLocked()
-	for fd, entry := range dstFDRegistry.fds {
-		if entry.proc == proc {
-			cands = append(cands, cand{fd: fd, entry: entry})
-		}
-	}
-	dstFDRegistry.mu.Unlock()
-	for _, c := range cands {
-		file, ok := c.entry.backend.(*dstFile)
-		if !ok {
+	for key, tbl := range dstFDRegistry.procs {
+		if key.proc != proc || tbl == nil {
 			continue
 		}
-		owner := dstFlockOwner{host: c.entry.host, proc: c.entry.proc, fd: c.fd}
-		file.mu.Lock()
-		node := file.node
-		file.mu.Unlock()
-		if node != nil {
-			dstFS.mu.Lock()
-			_, held := node.flock.holders[owner]
-			if !held {
-				held = node.ofd.hasOwner(file)
+		if len(tbl.rawPins) > 0 {
+			return true
+		}
+		for _, slot := range tbl.slots {
+			if slot == nil {
+				continue
 			}
-			dstFS.mu.Unlock()
-			if held {
+			if slot.reserved {
+				return true
+			}
+			if slot.desc == nil {
+				continue
+			}
+			if slot.auxOwner == nil || dstDescOpenRefsLocked(slot.desc) <= 1 {
 				return true
 			}
 		}
@@ -330,29 +728,172 @@ func dstFDHasFlockForProc(proc uint32) bool {
 	return false
 }
 
-func dstReleaseFDs(match func(dstFDEntry) bool) {
-	type release struct {
-		fd    int
-		entry dstFDEntry
+// dstReleaseProcFDs closes all virtual FD slots and active RawConn pins owned
+// by proc in deterministic order, finalizing only descriptions whose last open
+// reference across all processes just dropped.
+func dstReleaseProcFDs(proc uint32) {
+	type taskRef struct {
+		host uint32
+		pid  int
 	}
-	var releases []release
+	var ops []dstClosedFDOp
+	var finalizes []dstOpenDesc
+	var tasks []taskRef
+	addTask := func(host uint32, pid int) {
+		if pid <= 0 {
+			return
+		}
+		for i := range tasks {
+			if tasks[i].host == host && tasks[i].pid == pid {
+				return
+			}
+		}
+		tasks = append(tasks, taskRef{host: host, pid: pid})
+	}
+
 	dstFDRegistry.mu.Lock()
-	dstFDRollLocked()
-	for fd, entry := range dstFDRegistry.fds {
-		if match(entry) {
-			delete(dstFDRegistry.fds, fd)
-			releases = append(releases, release{fd: fd, entry: entry})
+	if dstFDCurrentEpochLocked() {
+		var keys []dstFDKey
+		for key := range dstFDRegistry.procs {
+			if key.proc == proc {
+				keys = append(keys, key)
+			}
+		}
+		slices.SortFunc(keys, func(a, b dstFDKey) int {
+			return cmp.Compare(a.host, b.host)
+		})
+		for _, key := range keys {
+			tbl := dstFDRegistry.procs[key]
+			if tbl == nil {
+				continue
+			}
+			addTask(key.host, tbl.pid)
+			fds := make([]int, 0, len(tbl.slots))
+			for fd := range tbl.slots {
+				fds = append(fds, fd)
+			}
+			slices.Sort(fds)
+			for _, fd := range fds {
+				if slot := tbl.slots[fd]; slot != nil && slot.reserved {
+					delete(tbl.slots, fd)
+					ops = append(ops, dstClosedFDOp{host: key.host, proc: proc, fd: fd})
+					continue
+				}
+				dstCloseSlotAndCollectLocked(key.host, proc, tbl, fd, true, false, &ops, &finalizes)
+			}
+			pins := tbl.rawPins
+			tbl.rawPins = nil
+			delete(dstFDRegistry.procs, key)
+			for _, pin := range pins {
+				st := pin.state
+				st.rawRefs -= pin.count
+				if st.rawRefs <= 0 {
+					st.rawRefs = 0
+					if st.closeCalled || st.rawInvalidated {
+						dstDrainStateTeardownLocked(st, &ops, &finalizes)
+					}
+				}
+			}
 		}
 	}
 	dstFDRegistry.mu.Unlock()
-	slices.SortFunc(releases, func(a, b release) int { return cmp.Compare(a.fd, b.fd) })
-	for _, rel := range releases {
-		dstCoarseRecord(dstCoarseFDID(rel.fd), true)
-		dstFlockReleaseFD(rel.entry, rel.fd)
+
+	slices.SortFunc(tasks, func(a, b taskRef) int {
+		if c := cmp.Compare(a.host, b.host); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.pid, b.pid)
+	})
+	for _, tr := range tasks {
+		dstCoarseRecord(dstCoarseProcTaskFDIDFor(tr.host, tr.pid), true)
+	}
+	dstFinishClosedFDOps(ops, finalizes)
+}
+
+// dstReleaseHostFDs tears down all virtual FD tables and RawConn pins belonging
+// to host on CrashHost power loss. dstCloseHostFiles force-closes the host's
+// open descriptions separately in deterministic openSeq order.
+func dstReleaseHostFDs(host uint32) {
+	type taskRef struct {
+		host uint32
+		pid  int
+	}
+	var ops []dstClosedFDOp
+	var tasks []taskRef
+	addTask := func(h uint32, pid int) {
+		if pid <= 0 {
+			return
+		}
+		for i := range tasks {
+			if tasks[i].host == h && tasks[i].pid == pid {
+				return
+			}
+		}
+		tasks = append(tasks, taskRef{host: h, pid: pid})
+	}
+	for _, pid := range dstHostLivePIDs(host) {
+		addTask(host, pid)
+	}
+
+	dstFDRegistry.mu.Lock()
+	if dstFDCurrentEpochLocked() {
+		var keys []dstFDKey
+		for key := range dstFDRegistry.procs {
+			if key.host == host {
+				keys = append(keys, key)
+			}
+		}
+		slices.SortFunc(keys, func(a, b dstFDKey) int {
+			return cmp.Compare(a.proc, b.proc)
+		})
+		for _, key := range keys {
+			tbl := dstFDRegistry.procs[key]
+			if tbl == nil {
+				continue
+			}
+			addTask(key.host, tbl.pid)
+			fds := make([]int, 0, len(tbl.slots))
+			for fd := range tbl.slots {
+				fds = append(fds, fd)
+			}
+			slices.Sort(fds)
+			for _, fd := range fds {
+				if slot := tbl.slots[fd]; slot != nil && slot.reserved {
+					delete(tbl.slots, fd)
+					ops = append(ops, dstClosedFDOp{host: key.host, proc: key.proc, fd: fd})
+					continue
+				}
+				dstCloseSlotAndCollectLocked(key.host, key.proc, tbl, fd, true, true, &ops, nil)
+			}
+			for _, pin := range tbl.rawPins {
+				pin.state.rawRefs -= pin.count
+				if pin.state.rawRefs < 0 {
+					pin.state.rawRefs = 0
+				}
+				pin.state.rawInvalidated = true
+			}
+			tbl.rawPins = nil
+			delete(dstFDRegistry.procs, key)
+		}
+	}
+	dstFDRegistry.mu.Unlock()
+
+	slices.SortFunc(tasks, func(a, b taskRef) int {
+		if c := cmp.Compare(a.host, b.host); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.pid, b.pid)
+	})
+	for _, tr := range tasks {
+		dstCoarseRecord(dstCoarseProcTaskFDIDFor(tr.host, tr.pid), true)
+	}
+	for _, op := range ops {
+		dstCoarseRecord(dstCoarseFDIDFor(op.host, op.proc, op.fd), true)
+		dstCoarseRecord(dstCoarseProcFDTableIDFor(op.host, op.proc), true)
 	}
 }
 
-func dstDropClosedNode(backend dstFileBackend) bool {
+func dstDropClosedNode(backend dstOpenDesc) bool {
 	switch b := backend.(type) {
 	case *dstFile:
 		return b.releaseResources(false)
@@ -362,7 +903,7 @@ func dstDropClosedNode(backend dstFileBackend) bool {
 	return true
 }
 
-func dstDropClosedNodeForce(backend dstFileBackend) {
+func dstDropClosedNodeForce(backend dstOpenDesc) {
 	switch b := backend.(type) {
 	case *dstFile:
 		b.releaseResources(true)
@@ -375,40 +916,806 @@ func dstFDInVirtualRange(fd int) bool {
 	return fd >= dstVirtualFDBase && fd < dstVirtualFDBase+dstVirtualFDCount
 }
 
-func dstFDLookupCurrent(fd int) (dstFDEntry, bool) {
-	host, proc := dstFSCurrentNode()
-	epoch := dstFSEpoch()
+func dstFDLookupProcSlot(host, proc uint32, fd int) (dstOpenDesc, bool) {
+	curHost, curProc := dstFSCurrentNode()
+	sameProc := curHost == host && curProc == proc
+	key := dstFDKey{epoch: dstFSEpoch(), host: host, proc: proc}
 	dstFDRegistry.mu.Lock()
-	dstFDRollLocked()
-	entry, ok := dstFDRegistry.fds[fd]
-	dstFDRegistry.mu.Unlock()
-	if !ok || entry.epoch != epoch || entry.host != host || entry.proc != proc {
-		return dstFDEntry{}, false
+	var desc dstOpenDesc
+	if dstFDCurrentEpochLocked() {
+		if tbl := dstFDRegistry.procs[key]; tbl != nil {
+			if slot := tbl.slots[fd]; slot != nil && !slot.reserved && slot.desc != nil && (sameProc || slot.auxOwner == nil) {
+				desc = slot.desc
+			}
+		}
 	}
-	return entry, true
+	dstFDRegistry.mu.Unlock()
+	return desc, desc != nil
 }
 
-// dstFDLookup yields on dstCoarseFDID(fd) before reading dstFDRegistry so
-// concurrent (*os.File).Fd() minting, Close(), and virtual-FD operations
-// explore all reachable orderings regardless of goroutine spawn order.
-func dstFDLookup(fd int) (entry dstFDEntry, handled bool, errno syscall.Errno) {
+type dstProcFDInfo struct {
+	fd   int
+	desc dstOpenDesc
+}
+
+func dstFDListProc(host, proc uint32) []dstProcFDInfo {
+	curHost, curProc := dstFSCurrentNode()
+	sameProc := curHost == host && curProc == proc
+	key := dstFDKey{epoch: dstFSEpoch(), host: host, proc: proc}
+	dstFDRegistry.mu.Lock()
+	var out []dstProcFDInfo
+	if dstFDCurrentEpochLocked() {
+		if tbl := dstFDRegistry.procs[key]; tbl != nil {
+			out = make([]dstProcFDInfo, 0, len(tbl.slots))
+			for fd, slot := range tbl.slots {
+				if slot != nil && !slot.reserved && slot.desc != nil && (sameProc || slot.auxOwner == nil) {
+					out = append(out, dstProcFDInfo{fd: fd, desc: slot.desc})
+				}
+			}
+		}
+	}
+	dstFDRegistry.mu.Unlock()
+	slices.SortFunc(out, func(a, b dstProcFDInfo) int {
+		return cmp.Compare(a.fd, b.fd)
+	})
+	return out
+}
+
+func dstFDLookupCurrentMode(fd int, allowOPath bool) (dstFDEntry, syscall.Errno) {
+	host, proc := dstFSCurrentNode()
+	epoch := dstFSEpoch()
+	key := dstFDKey{epoch: epoch, host: host, proc: proc}
+	dstFDRegistry.mu.Lock()
+	var desc dstOpenDesc
+	if dstFDCurrentEpochLocked() {
+		if tbl := dstFDRegistry.procs[key]; tbl != nil {
+			if slot := tbl.slots[fd]; slot != nil && !slot.reserved && slot.desc != nil {
+				desc = slot.desc
+			}
+		}
+	}
+	dstFDRegistry.mu.Unlock()
+	if desc == nil {
+		return dstFDEntry{}, syscall.EBADF
+	}
+	if !allowOPath && dstDescIsOPath(desc) {
+		return dstFDEntry{}, syscall.EBADF
+	}
+	return dstFDEntry{backend: desc, epoch: epoch, host: host, proc: proc}, 0
+}
+
+func dstFDLookupCurrent(fd int) (dstFDEntry, bool) {
+	entry, errno := dstFDLookupCurrentMode(fd, true)
+	return entry, errno == 0
+}
+
+// dstFDLookupMode yields on dstCoarseFDID(fd) before reading dstFDRegistry so
+// concurrent open/dup, Close(), and virtual-FD operations explore all
+// reachable orderings regardless of goroutine spawn order. When allowOPath is
+// false (Linux fdget vs fdget_raw), O_PATH descriptors return EBADF.
+func dstFDLookupMode(fd int, allowOPath bool) (entry dstFDEntry, handled bool, errno syscall.Errno) {
 	if !dstFDInVirtualRange(fd) {
-		// Non-virtual fds fall through to the host wrappers, which bottom out in
-		// the fenced Syscall/RawSyscall trampolines — answering EBADF for
-		// SYS_CLOSE (dstSyscallHostClose) and panicking uniformly on every other
-		// raw host-fd operation (dstSyscallRefuse).
 		return dstFDEntry{}, false, 0
 	}
 	if !dstFSActive() {
 		return dstFDEntry{}, true, syscall.EBADF
 	}
 	dstCoarseDep(dstCoarseFDID(fd), false)
-	entry, ok := dstFDLookupCurrent(fd)
-	if !ok {
-		return dstFDEntry{}, true, syscall.EBADF
-	}
-	return entry, true, 0
+	entry, errno = dstFDLookupCurrentMode(fd, allowOPath)
+	return entry, true, errno
 }
+
+func dstFDLookup(fd int) (entry dstFDEntry, handled bool, errno syscall.Errno) {
+	return dstFDLookupMode(fd, false)
+}
+
+// ---------------------------------------------------------------------------
+// In-bubble os.NewFile(uintptr(fd), name) & *dstBadFDFile.
+
+var _ dstFileBackend = (*dstBadFDFile)(nil)
+
+type dstBadFDFile struct {
+	fd    int
+	epoch uint64
+	state *dstFileState
+}
+
+func (b *dstBadFDFile) coarseDep(write bool) {
+	if dstFSActive() {
+		dstCoarseDep(uintptr(unsafe.Pointer(b)), write)
+	}
+}
+
+func (b *dstBadFDFile) check(write bool) error {
+	b.coarseDep(write)
+	return b.state.closedErr()
+}
+
+func (b *dstBadFDFile) closeFile() error {
+	b.coarseDep(true)
+	dstKernelSectionEnter()
+	defer dstKernelSectionExit()
+	err, finalized := dstCloseBadFDState(b.state)
+	if finalized {
+		dstUnregisterOpenFile(b)
+	}
+	return err
+}
+
+func (b *dstBadFDFile) forceClose() {
+	state := b.state
+	active := dstFSActive()
+	epoch := dstFSEpoch()
+	dstFDRegistry.mu.Lock()
+	state.rawInvalidated = true
+	if !state.badFinalized && state.rawRefs == 0 {
+		state.badFinalized = true
+	}
+	if active && state.epoch == epoch {
+		dstKernelRaceReleaseMerge(unsafe.Pointer(&state.closeSync))
+	}
+	dstFDRegistry.mu.Unlock()
+}
+
+func (b *dstBadFDFile) read(p []byte) (int, error) {
+	if err := b.check(true); err != nil {
+		return 0, err
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return 0, syscall.EBADF
+}
+
+func (b *dstBadFDFile) pread(_ []byte, _ int64) (int, error) {
+	if err := b.check(false); err != nil {
+		return 0, err
+	}
+	return 0, syscall.EBADF
+}
+
+func (b *dstBadFDFile) write(_ []byte) (int, error) {
+	if err := b.check(true); err != nil {
+		return 0, err
+	}
+	return 0, syscall.EBADF
+}
+
+func (b *dstBadFDFile) pwrite(_ []byte, _ int64) (int, error) {
+	if err := b.check(false); err != nil {
+		return 0, err
+	}
+	return 0, syscall.EBADF
+}
+
+func (b *dstBadFDFile) seek(_ int64, _ int) (int64, error) {
+	if err := b.check(true); err != nil {
+		return 0, err
+	}
+	return 0, syscall.EBADF
+}
+
+func (b *dstBadFDFile) truncate(size int64) error {
+	if err := b.check(false); err != nil {
+		return err
+	}
+	if size < 0 {
+		return syscall.EINVAL
+	}
+	return syscall.EBADF
+}
+
+func (b *dstBadFDFile) sync() error {
+	if err := b.check(false); err != nil {
+		return err
+	}
+	return syscall.EBADF
+}
+
+func (b *dstBadFDFile) chdirHandle() error {
+	if err := b.check(false); err != nil {
+		return err
+	}
+	return syscall.EBADF
+}
+
+func (b *dstBadFDFile) stat() (FileInfo, error) {
+	if err := b.check(false); err != nil {
+		return nil, err
+	}
+	return nil, syscall.EBADF
+}
+
+func (b *dstBadFDFile) readdir(_ int, _ readdirMode, _ bool) ([]string, []DirEntry, []FileInfo, error) {
+	if err := b.check(true); err != nil {
+		return nil, nil, nil, err
+	}
+	return nil, nil, nil, syscall.EBADF
+}
+
+func (b *dstBadFDFile) chmodHandle(_ FileMode) error {
+	if err := b.check(false); err != nil {
+		return err
+	}
+	return syscall.EBADF
+}
+
+func (b *dstBadFDFile) chownHandle(_, _ int) error {
+	if err := b.check(false); err != nil {
+		return err
+	}
+	return syscall.EBADF
+}
+
+func (b *dstBadFDFile) setDeadline(_, _ bool, _ time.Time) error {
+	if err := b.check(false); err != nil {
+		return err
+	}
+	return poll.ErrNoDeadline
+}
+
+func dstCloseBadFDState(state *dstFileState) (err error, finalized bool) {
+	active := dstFSActive()
+	epoch := dstFSEpoch()
+	dstFDRegistry.mu.Lock()
+	defer dstFDRegistry.mu.Unlock()
+	if state.closeCalled || state.rawInvalidated {
+		if active && state.epoch == epoch {
+			dstKernelRaceAcquire(unsafe.Pointer(&state.closeSync))
+		}
+		return ErrClosed, false
+	}
+	state.closeCalled = true
+	if !active || state.epoch == 0 || state.epoch != epoch {
+		state.badFinalized = true
+		return nil, true
+	}
+	if state.rawRefs > 0 {
+		dstKernelRaceReleaseMerge(unsafe.Pointer(&state.closeSync))
+		return nil, false
+	}
+	state.badFinalized = true
+	dstKernelRaceReleaseMerge(unsafe.Pointer(&state.closeSync))
+	return syscall.EBADF, true
+}
+
+func dstDescIsAppend(desc dstOpenDesc) bool {
+	if b, ok := desc.(*dstFile); ok {
+		dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
+		b.mu.Lock()
+		app := b.app
+		b.mu.Unlock()
+		return app
+	}
+	pf := desc.(*dstProcFile)
+	dstCoarseRecord(uintptr(unsafe.Pointer(pf)), false)
+	pf.mu.Lock()
+	app := pf.app
+	pf.mu.Unlock()
+	return app
+}
+
+func dstNewFileFromFD(fdi int, name string) (*File, bool) {
+	if !dstFenceActive() || dstHostIOActive() {
+		return nil, false
+	}
+	if dstFSActive() && dstFDInVirtualRange(fdi) {
+		dstCoarseDep(dstCoarseFDID(fdi), false)
+	}
+	dstKernelSectionEnter()
+	defer dstKernelSectionExit()
+	name = dstCloneKernelString(name)
+	epoch := dstFSEpoch()
+	host, proc := dstFSCurrentNode()
+
+	if dstFSActive() && dstFDInVirtualRange(fdi) {
+		key := dstFDKey{epoch: epoch, host: host, proc: proc}
+		var adopted dstOpenDesc
+		var wasAux bool
+		var state *dstFileState
+		f := &File{&file{name: name}}
+		dstFDRegistry.mu.Lock()
+		if dstFDCurrentEpochLocked() {
+			if tbl := dstFDRegistry.procs[key]; tbl != nil {
+				if slot := tbl.slots[fdi]; slot != nil && !slot.reserved && slot.desc != nil {
+					adopted = slot.desc
+					if slot.auxOwner != nil {
+						wasAux = true
+						if slot.auxOwner.auxFDs != nil && slot.auxOwner.auxFDs[proc] == fdi {
+							delete(slot.auxOwner.auxFDs, proc)
+						}
+						slot.auxOwner = nil
+					}
+					state = dstRegisterFileState(f.file, dstFileState{
+						backend:    adopted,
+						epoch:      epoch,
+						openerHost: host,
+						openerProc: proc,
+						primaryFD:  fdi,
+					})
+					slot.bound = append(slot.bound, state)
+				}
+			}
+		}
+		dstFDRegistry.mu.Unlock()
+		if adopted != nil {
+			if wasAux {
+				dstCoarseRecord(dstCoarseFDIDFor(host, proc, fdi), true)
+				dstCoarseRecord(dstCoarseProcFDTableIDFor(host, proc), true)
+			}
+			f.appendMode = dstDescIsAppend(adopted)
+			return f, true
+		}
+	}
+
+	bad := &dstBadFDFile{fd: fdi, epoch: epoch}
+	if dstFSActive() {
+		dstRegisterOpenFile(bad, host, proc)
+	}
+	f := &File{&file{name: name}}
+	bad.state = dstRegisterFileState(f.file, dstFileState{
+		backend:    bad,
+		epoch:      epoch,
+		openerHost: host,
+		openerProc: proc,
+		primaryFD:  -1,
+	})
+	return f, true
+}
+
+// ---------------------------------------------------------------------------
+// (*os.File).SyscallConn() & dstRawConn.
+
+type dstRawConn struct {
+	file *File
+}
+
+func dstSyscallConn(f *File) (syscall.RawConn, bool, error) {
+	state := dstFileStateOf(f.file)
+	if state == nil {
+		if dstFenceActive() {
+			return nil, true, f.wrapErr("syscallconn", dstErrUnsupportedFS)
+		}
+		return nil, false, nil
+	}
+	switch state.backend.(type) {
+	case *dstFile, *dstProcFile, *dstBadFDFile:
+		return &dstRawConn{file: f}, true, nil
+	default:
+		return nil, true, f.wrapErr("syscallconn", dstErrUnsupportedFS)
+	}
+}
+
+func dstPinRawConn(file *file) (uintptr, error) {
+	state := dstFileStateOf(file)
+	if state == nil {
+		return 0, poll.ErrFileClosing
+	}
+	switch b := state.backend.(type) {
+	case *dstFile:
+		b.coarseHandleOnly(false)
+	case *dstProcFile:
+		b.coarseDep(false)
+	case *dstBadFDFile:
+		b.coarseDep(false)
+	default:
+		return 0, poll.ErrFileClosing
+	}
+
+	host, proc := dstFSCurrentNode()
+	dstFDRegistry.mu.Lock()
+	active := dstFSActive()
+	epoch := dstFSEpoch()
+	if state.invalidLocked(active, epoch) {
+		if (state.closeCalled || state.rawInvalidated) && active && state.epoch == epoch {
+			dstKernelRaceAcquire(unsafe.Pointer(&state.closeSync))
+		}
+		dstFDRegistry.mu.Unlock()
+		runtime.KeepAlive(file)
+		return 0, poll.ErrFileClosing
+	}
+	key := dstFDKey{epoch: epoch, host: host, proc: proc}
+	if bad, ok := state.backend.(*dstBadFDFile); ok {
+		if host != state.openerHost {
+			dstFDRegistry.mu.Unlock()
+			runtime.KeepAlive(file)
+			return 0, poll.ErrFileClosing
+		}
+		dstAddProcRawPinLocked(key, state)
+		rawFD := uintptr(bad.fd)
+		dstFDRegistry.mu.Unlock()
+		runtime.KeepAlive(file)
+		return rawFD, nil
+	}
+	vfd, minted, errno := dstResolveStateFDLocked(state, host, proc)
+	if errno != 0 {
+		dstFDRegistry.mu.Unlock()
+		runtime.KeepAlive(file)
+		if errno == syscall.EMFILE {
+			if active {
+				dstCoarseRecord(dstCoarseProcFDTableIDFor(host, proc), false)
+			}
+			return 0, errno
+		}
+		return 0, poll.ErrFileClosing
+	}
+	dstAddProcRawPinLocked(key, state)
+	dstFDRegistry.mu.Unlock()
+	if dstFSActive() {
+		dstCoarseRecord(dstCoarseFDIDFor(host, proc, vfd), minted)
+		if minted {
+			dstCoarseRecord(dstCoarseProcFDTableIDFor(host, proc), true)
+		}
+	}
+	runtime.KeepAlive(file)
+	return uintptr(vfd), nil
+}
+
+func dstUnpinRawConn(file *file) {
+	state := dstFileStateOf(file)
+	if state == nil {
+		return
+	}
+	dstFDRegistry.mu.Lock()
+	needCloseYield := dstFSActive() && state.epoch == dstFSEpoch() &&
+		state.rawRefs == 1 && (state.closeCalled || state.rawInvalidated) &&
+		state.hasPendingTeardownLocked()
+	dstFDRegistry.mu.Unlock()
+	if needCloseYield {
+		if bad, isBad := state.backend.(*dstBadFDFile); isBad {
+			bad.coarseDep(true)
+		} else {
+			dstPreCloseStep(state.backend, false)
+		}
+	}
+
+	dstKernelSectionEnter()
+	defer dstKernelSectionExit()
+	host, proc := dstFSCurrentNode()
+	var ops []dstClosedFDOp
+	var finalizes []dstOpenDesc
+	dstFDRegistry.mu.Lock()
+	if dstFSActive() && state.epoch == dstFSEpoch() && dstFDCurrentEpochLocked() {
+		dstDropProcRawPinLocked(dstFDKey{epoch: state.epoch, host: host, proc: proc}, state)
+	} else if state.rawRefs > 0 {
+		state.rawRefs--
+	}
+	if state.rawRefs == 0 && (state.closeCalled || state.rawInvalidated) {
+		dstDrainStateTeardownLocked(state, &ops, &finalizes)
+	}
+	dstFDRegistry.mu.Unlock()
+
+	dstFinishClosedFDOps(ops, finalizes)
+	runtime.KeepAlive(file)
+}
+
+func (c *dstRawConn) Control(fn func(uintptr)) error {
+	rawFD, err := dstPinRawConn(c.file.file)
+	if err != nil {
+		return err
+	}
+	defer dstUnpinRawConn(c.file.file)
+	fn(rawFD)
+	runtime.KeepAlive(c.file)
+	return nil
+}
+
+func (c *dstRawConn) Read(fn func(uintptr) bool) error {
+	rawFD, err := dstPinRawConn(c.file.file)
+	if err != nil {
+		return err
+	}
+	defer dstUnpinRawConn(c.file.file)
+	ok := fn(rawFD)
+	runtime.KeepAlive(c.file)
+	if ok {
+		return nil
+	}
+	return dstErrWaitUnsupported
+}
+
+func (c *dstRawConn) Write(fn func(uintptr) bool) error {
+	rawFD, err := dstPinRawConn(c.file.file)
+	if err != nil {
+		return err
+	}
+	defer dstUnpinRawConn(c.file.file)
+	ok := fn(rawFD)
+	runtime.KeepAlive(c.file)
+	if ok {
+		return nil
+	}
+	return dstErrWaitUnsupported
+}
+
+// ---------------------------------------------------------------------------
+// DUP / DUP2 / DUP3 and FCNTL on virtual FDs.
+
+func dstDupMinFD(oldfd, minFD int, cloexec bool) (int, syscall.Errno, bool) {
+	dstCoarseDep(dstCoarseFDID(oldfd), false)
+	dstKernelSectionEnter()
+	defer dstKernelSectionExit()
+
+	host, proc := dstFSCurrentNode()
+	key := dstFDKey{epoch: dstFSEpoch(), host: host, proc: proc}
+	dstFDRegistry.mu.Lock()
+	var tbl *dstProcFDTable
+	var oldSlot *dstFDSlot
+	if dstFDCurrentEpochLocked() {
+		tbl = dstFDRegistry.procs[key]
+		if tbl != nil {
+			oldSlot = tbl.slots[oldfd]
+		}
+	}
+	if oldSlot == nil || oldSlot.reserved || oldSlot.desc == nil {
+		dstFDRegistry.mu.Unlock()
+		return -1, syscall.EBADF, true
+	}
+	if minFD < 0 || minFD >= dstVirtualFDBase+dstVirtualFDCount {
+		dstFDRegistry.mu.Unlock()
+		return -1, syscall.EINVAL, true
+	}
+	newfd, errno := dstAllocSlotLocked(tbl, minFD, &dstFDSlot{
+		desc:    oldSlot.desc,
+		cloexec: cloexec,
+	})
+	if errno != 0 {
+		dstFDRegistry.mu.Unlock()
+		dstCoarseRecord(dstCoarseProcFDTableIDFor(host, proc), false)
+		return -1, errno, true
+	}
+	dstDescAddOpenRefLocked(oldSlot.desc)
+	dstFDRegistry.mu.Unlock()
+	dstCoarseRecord(dstCoarseFDID(newfd), true)
+	dstCoarseRecord(dstCoarseProcFDTableIDFor(host, proc), true)
+	return newfd, 0, true
+}
+
+func dstSysDup(oldfd int) (int, syscall.Errno, bool) {
+	return dstDupMinFD(oldfd, dstVirtualFDBase, false)
+}
+
+func dstDupToTarget(oldfd, newfd int, cloexec, isDup3 bool) (int, syscall.Errno, bool) {
+	if newfd < 0 || newfd >= dstVirtualFDBase+dstVirtualFDCount {
+		return -1, syscall.EBADF, true
+	}
+	if newfd < dstVirtualFDBase {
+		return 0, 0, false
+	}
+	dstCoarseDep(dstCoarseFDID(oldfd), false)
+	host, proc := dstFSCurrentNode()
+	if newfd != oldfd {
+		dstCoarseRecord(dstCoarseFDID(newfd), true)
+		dstCoarseRecord(dstCoarseProcFDTableIDFor(host, proc), true)
+	}
+	dstKernelSectionEnter()
+	defer dstKernelSectionExit()
+
+	key := dstFDKey{epoch: dstFSEpoch(), host: host, proc: proc}
+	var ops []dstClosedFDOp
+	var finalizes []dstOpenDesc
+
+	dstFDRegistry.mu.Lock()
+	var tbl *dstProcFDTable
+	var oldSlot *dstFDSlot
+	if dstFDCurrentEpochLocked() {
+		tbl = dstFDRegistry.procs[key]
+		if tbl != nil {
+			oldSlot = tbl.slots[oldfd]
+		}
+	}
+	if oldSlot == nil || oldSlot.reserved || oldSlot.desc == nil {
+		dstFDRegistry.mu.Unlock()
+		return -1, syscall.EBADF, true
+	}
+	if !isDup3 && oldfd == newfd {
+		dstFDRegistry.mu.Unlock()
+		return newfd, 0, true
+	}
+	if prev := tbl.slots[newfd]; prev != nil {
+		if prev.reserved {
+			dstFDRegistry.mu.Unlock()
+			return -1, syscall.EBUSY, true
+		}
+		dstCloseSlotAndCollectLocked(host, proc, tbl, newfd, true, false, &ops, &finalizes)
+	}
+	tbl.slots[newfd] = &dstFDSlot{
+		desc:    oldSlot.desc,
+		cloexec: cloexec,
+	}
+	if newfd == tbl.lowestFree {
+		tbl.lowestFree = newfd + 1
+	}
+	dstDescAddOpenRefLocked(oldSlot.desc)
+	dstFDRegistry.mu.Unlock()
+
+	dstFinishClosedFDOps(ops, finalizes)
+	return newfd, 0, true
+}
+
+func dstSysDup2(oldfd, newfd int) (int, syscall.Errno, bool) {
+	return dstDupToTarget(oldfd, newfd, false, false)
+}
+
+func dstSysDup3(oldfd, newfd, flags int) (int, syscall.Errno, bool) {
+	if flags&^syscall.O_CLOEXEC != 0 {
+		return -1, syscall.EINVAL, true
+	}
+	if oldfd == newfd {
+		return -1, syscall.EINVAL, true
+	}
+	return dstDupToTarget(oldfd, newfd, flags&syscall.O_CLOEXEC != 0, true)
+}
+
+func dstDescGetStatusFlags(desc dstOpenDesc) int {
+	const keptMask = 0x3 | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_SYNC | syscall.O_DSYNC | dstKernelOSync | dstKernelOLargefile
+	if b, ok := desc.(*dstFile); ok {
+		dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
+		b.mu.Lock()
+		opath := b.opath
+		openFlags := b.openFlags
+		app := b.app
+		nonblock := b.nonblock
+		noatime := b.noatime
+		direct := b.direct
+		b.mu.Unlock()
+		if opath {
+			return dstOPath | (openFlags & (syscall.O_DIRECTORY | syscall.O_NOFOLLOW))
+		}
+		fl := openFlags & keptMask
+		if app {
+			fl |= syscall.O_APPEND
+		}
+		if nonblock {
+			fl |= syscall.O_NONBLOCK
+		}
+		if noatime {
+			fl |= syscall.O_NOATIME
+		}
+		if direct {
+			fl |= syscall.O_DIRECT
+		}
+		return fl
+	}
+	b := desc.(*dstProcFile)
+	dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
+	b.mu.Lock()
+	opath := b.opath
+	openFlags := b.openFlags
+	app := b.app
+	nonblock := b.nonblock
+	noatime := b.noatime
+	b.mu.Unlock()
+	if opath {
+		return dstOPath | (openFlags & (syscall.O_DIRECTORY | syscall.O_NOFOLLOW))
+	}
+	fl := openFlags & keptMask
+	if app {
+		fl |= syscall.O_APPEND
+	}
+	if nonblock {
+		fl |= syscall.O_NONBLOCK
+	}
+	if noatime {
+		fl |= syscall.O_NOATIME
+	}
+	return fl
+}
+
+func dstDescSetStatusFlags(desc dstOpenDesc, arg int) (syscall.Errno, bool) {
+	if arg&syscall.O_ASYNC != 0 {
+		return 0, false
+	}
+	app := arg&syscall.O_APPEND != 0
+	nonblock := arg&syscall.O_NONBLOCK != 0
+	noatime := arg&syscall.O_NOATIME != 0
+	direct := arg&syscall.O_DIRECT != 0
+	if b, ok := desc.(*dstFile); ok {
+		dstCoarseRecord(uintptr(unsafe.Pointer(b)), true)
+		if err := b.enter(); err != nil {
+			return dstFDErr(err), true
+		}
+		defer b.leave()
+		if direct && !b.node.isRegular() {
+			return syscall.EINVAL, true
+		}
+		b.app = app
+		b.nonblock = nonblock
+		b.noatime = noatime
+		b.direct = direct
+		return 0, true
+	}
+	b := desc.(*dstProcFile)
+	dstCoarseRecord(uintptr(unsafe.Pointer(b)), true)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.liveLocked() {
+		b.acquireCloseSyncLocked()
+		return syscall.EBADF, true
+	}
+	if noatime && !b.noatime && b.ownerUID != dstSimUID {
+		return syscall.EPERM, true
+	}
+	if direct {
+		return syscall.EINVAL, true
+	}
+	b.app = app
+	b.nonblock = nonblock
+	b.noatime = noatime
+	return 0, true
+}
+
+func dstSysFcntl(fd, cmd, arg int) (int, syscall.Errno, bool) {
+	switch cmd {
+	case syscall.F_DUPFD:
+		return dstDupMinFD(fd, arg, false)
+	case syscall.F_DUPFD_CLOEXEC:
+		return dstDupMinFD(fd, arg, true)
+	case syscall.F_GETFD:
+		dstCoarseDep(dstCoarseFDID(fd), false)
+		host, proc := dstFSCurrentNode()
+		key := dstFDKey{epoch: dstFSEpoch(), host: host, proc: proc}
+		dstFDRegistry.mu.Lock()
+		var cloexec, ok bool
+		if dstFDCurrentEpochLocked() {
+			if tbl := dstFDRegistry.procs[key]; tbl != nil {
+				if slot := tbl.slots[fd]; slot != nil && !slot.reserved && slot.desc != nil {
+					ok = true
+					cloexec = slot.cloexec
+				}
+			}
+		}
+		dstFDRegistry.mu.Unlock()
+		if !ok {
+			return -1, syscall.EBADF, true
+		}
+		if cloexec {
+			return syscall.FD_CLOEXEC, 0, true
+		}
+		return 0, 0, true
+	case syscall.F_SETFD:
+		dstCoarseDep(dstCoarseFDID(fd), true)
+		host, proc := dstFSCurrentNode()
+		key := dstFDKey{epoch: dstFSEpoch(), host: host, proc: proc}
+		dstFDRegistry.mu.Lock()
+		var ok bool
+		if dstFDCurrentEpochLocked() {
+			if tbl := dstFDRegistry.procs[key]; tbl != nil {
+				if slot := tbl.slots[fd]; slot != nil && !slot.reserved && slot.desc != nil {
+					ok = true
+					slot.cloexec = arg&syscall.FD_CLOEXEC != 0
+				}
+			}
+		}
+		dstFDRegistry.mu.Unlock()
+		if !ok {
+			return -1, syscall.EBADF, true
+		}
+		return 0, 0, true
+	case syscall.F_GETFL:
+		entry, handled, errno := dstFDLookupMode(fd, true)
+		if !handled || errno != 0 {
+			return -1, errno, handled
+		}
+		return dstDescGetStatusFlags(entry.backend), 0, true
+	default:
+		entry, handled, errno := dstFDLookupMode(fd, false)
+		if !handled || errno != 0 {
+			return -1, errno, handled
+		}
+		setErr, setOK := dstDescSetStatusFlags(entry.backend, arg)
+		if !setOK {
+			return 0, 0, false
+		}
+		if setErr != 0 {
+			return -1, setErr, true
+		}
+		return 0, 0, true
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Virtual-FD I/O, sync, close, fallocate, and renameat2 hooks.
 
 func dstFDErr(err error) syscall.Errno {
 	if err == nil || errors.Is(err, io.EOF) {
@@ -456,7 +1763,7 @@ func dstFDZeroRead(entry dstFDEntry, op uint8) syscall.Errno {
 		}
 		return 0
 	}
-	_, err := entry.backend.(*dstProcFile).readOp(nil, true)
+	_, err := entry.backend.(*dstProcFile).readForState(nil, nil, true)
 	return dstFDErr(err)
 }
 
@@ -479,7 +1786,7 @@ func dstFDZeroWrite(entry dstFDEntry, op uint8) syscall.Errno {
 		}
 		return 0
 	}
-	_, err := entry.backend.(*dstProcFile).writeOp(true)
+	_, err := entry.backend.(*dstProcFile).writeForState(nil, true)
 	return dstFDErr(err)
 }
 
@@ -495,10 +1802,10 @@ func dstFDRead(fd int, p []byte) (int, syscall.Errno, bool) {
 		return 0, 0, true
 	}
 	if f, ok := entry.backend.(*dstFile); ok {
-		read, err := f.readOp(p, true)
+		read, err := f.readForState(nil, p, true)
 		return dstFDCountResult(read, err)
 	}
-	read, err := entry.backend.(*dstProcFile).readOp(p, true)
+	read, err := entry.backend.(*dstProcFile).readForState(nil, p, true)
 	return dstFDCountResult(read, err)
 }
 
@@ -514,20 +1821,23 @@ func dstFDWrite(fd int, p []byte) (int, syscall.Errno, bool) {
 		return 0, 0, true
 	}
 	if f, ok := entry.backend.(*dstFile); ok {
-		written, err := f.writeOp(p, false, true)
+		written, err := f.writeForState(nil, p, false, true)
 		return dstFDCountResult(written, err)
 	}
-	written, err := entry.backend.(*dstProcFile).writeOp(true)
+	written, err := entry.backend.(*dstProcFile).writeForState(nil, true)
 	return dstFDCountResult(written, err)
 }
 
 func dstFDPread(fd int, p []byte, off int64) (int, syscall.Errno, bool) {
-	entry, handled, errno := dstFDLookup(fd)
+	entry, handled, errno := dstFDLookupMode(fd, true)
 	if !handled || errno != 0 {
 		return -1, errno, handled
 	}
 	if off < 0 {
 		return -1, syscall.EINVAL, true
+	}
+	if dstDescIsOPath(entry.backend) {
+		return -1, syscall.EBADF, true
 	}
 	if len(p) == 0 {
 		if errno := dstFDZeroRead(entry, dstFSOpPread); errno != 0 {
@@ -536,20 +1846,23 @@ func dstFDPread(fd int, p []byte, off int64) (int, syscall.Errno, bool) {
 		return 0, 0, true
 	}
 	if f, ok := entry.backend.(*dstFile); ok {
-		read, err := f.preadOp(p, off, true)
+		read, err := f.preadForState(nil, p, off, true)
 		return dstFDCountResult(read, err)
 	}
-	read, err := entry.backend.(*dstProcFile).preadOp(p, off, true)
+	read, err := entry.backend.(*dstProcFile).preadForState(nil, p, off, true)
 	return dstFDCountResult(read, err)
 }
 
 func dstFDPwrite(fd int, p []byte, off int64) (int, syscall.Errno, bool) {
-	entry, handled, errno := dstFDLookup(fd)
+	entry, handled, errno := dstFDLookupMode(fd, true)
 	if !handled || errno != 0 {
 		return -1, errno, handled
 	}
 	if off < 0 {
 		return -1, syscall.EINVAL, true
+	}
+	if dstDescIsOPath(entry.backend) {
+		return -1, syscall.EBADF, true
 	}
 	if len(p) == 0 {
 		if errno := dstFDZeroWrite(entry, dstFSOpPwrite); errno != 0 {
@@ -558,10 +1871,10 @@ func dstFDPwrite(fd int, p []byte, off int64) (int, syscall.Errno, bool) {
 		return 0, 0, true
 	}
 	if f, ok := entry.backend.(*dstFile); ok {
-		written, err := f.pwriteOp(p, off, true)
+		written, err := f.pwriteForState(nil, p, off, true)
 		return dstFDCountResult(written, err)
 	}
-	written, err := entry.backend.(*dstProcFile).pwriteOp(true)
+	written, err := entry.backend.(*dstProcFile).pwriteForState(nil, off, true)
 	return dstFDCountResult(written, err)
 }
 
@@ -573,9 +1886,9 @@ func dstFDSeek(fd int, off int64, whence int) (int64, syscall.Errno, bool) {
 	var newOff int64
 	var err error
 	if f, ok := entry.backend.(*dstFile); ok {
-		newOff, err = f.seekOp(off, whence, true)
+		newOff, err = f.seekForState(nil, off, whence, true)
 	} else {
-		newOff, err = entry.backend.(*dstProcFile).seekOp(off, whence, true)
+		newOff, err = entry.backend.(*dstProcFile).seekForState(nil, off, whence, true)
 	}
 	if errno := dstFDErr(err); errno != 0 {
 		return -1, errno, true
@@ -589,9 +1902,9 @@ func dstFDFsync(fd int) (syscall.Errno, bool) {
 		return errno, handled
 	}
 	if f, ok := entry.backend.(*dstFile); ok {
-		return dstFDErr(f.syncOp(true)), true
+		return dstFDErr(f.syncForState(nil, true)), true
 	}
-	return dstFDErr(entry.backend.(*dstProcFile).syncOp(true)), true
+	return dstFDErr(entry.backend.(*dstProcFile).syncForState(nil, true)), true
 }
 
 func dstFDFdatasync(fd int) (syscall.Errno, bool) {
@@ -602,22 +1915,46 @@ func dstFDFdatasync(fd int) (syscall.Errno, bool) {
 	if file, ok := entry.backend.(*dstFile); ok {
 		return dstFDErr(file.datasyncOp(true)), true
 	}
-	return dstFDErr(entry.backend.(*dstProcFile).syncOp(true)), true
+	return dstFDErr(entry.backend.(*dstProcFile).syncForState(nil, true)), true
 }
 
 func dstFDClose(fd int) (syscall.Errno, bool) {
-	entry, handled, errno := dstFDLookup(fd)
-	if !handled || errno != 0 {
-		return errno, handled
+	if !dstFDInVirtualRange(fd) {
+		return 0, false
 	}
-	return dstFDErr(dstCloseBackendAfterDep(nil, entry.backend, true)), true
+	if !dstFSActive() {
+		return syscall.EBADF, true
+	}
+	host, proc := dstFSCurrentNode()
+	dstCoarseDep(dstCoarseFDID(fd), true)
+	dstCoarseRecord(dstCoarseProcFDTableIDFor(host, proc), false)
+	dstKernelSectionEnter()
+	defer dstKernelSectionExit()
+
+	key := dstFDKey{epoch: dstFSEpoch(), host: host, proc: proc}
+	var ops []dstClosedFDOp
+	var finalizes []dstOpenDesc
+	var ok bool
+
+	dstFDRegistry.mu.Lock()
+	if dstFDCurrentEpochLocked() {
+		if tbl := dstFDRegistry.procs[key]; tbl != nil {
+			ok = dstCloseSlotAndCollectLocked(host, proc, tbl, fd, true, false, &ops, &finalizes)
+			if tbl.empty() {
+				delete(dstFDRegistry.procs, key)
+			}
+		}
+	}
+	dstFDRegistry.mu.Unlock()
+	if !ok {
+		return syscall.EBADF, true
+	}
+	dstFinishClosedFDOps(ops, finalizes)
+	return 0, true
 }
 
-// dstFDFallocate backs the SYS_FALLOCATE dispatch (unix.Fallocate and
-// syscall.Fallocate — one operation through the trampolines). vfs_fallocate's
-// gate order: write access first (EBADF), then the file-type checks; a
-// procfs-overlay fd answers EOPNOTSUPP (a filesystem without an ->fallocate
-// op), and the mode allowlist lives with the tree backend.
+// dstFDFallocate backs the SYS_FALLOCATE dispatch for unix.Fallocate and
+// syscall.Fallocate through the raw syscall trampolines.
 func dstFDFallocate(fd int, mode int, off, length int64) (syscall.Errno, bool) {
 	entry, handled, errno := dstFDLookup(fd)
 	if !handled || errno != 0 {
@@ -625,10 +1962,6 @@ func dstFDFallocate(fd int, mode int, off, length int64) (syscall.Errno, bool) {
 	}
 	f, ok := entry.backend.(*dstFile)
 	if !ok {
-		// The proc overlay is the only other fd-minting backend, and it is
-		// read-only: FMODE_WRITE loses before procfs's missing ->fallocate
-		// could answer, so every reachable proc fd is EBADF (argument gates
-		// still come first, as in the tree backend).
 		if off < 0 || length <= 0 {
 			return syscall.EINVAL, true
 		}
@@ -640,21 +1973,9 @@ func dstFDFallocate(fd int, mode int, off, length int64) (syscall.Errno, bool) {
 	return dstFDErr(f.fallocateOp(mode, off, length, true)), true
 }
 
-// dstRenameat2 backs the raw SYS_RENAMEAT2 dispatch (the x/sys/unix
-// Renameat2 path databases use for an atomic no-clobber publish). Flags
-// allowlist per the partially-supported-syscall convention: 0 and
-// RENAME_NOREPLACE are modeled; RENAME_EXCHANGE / RENAME_WHITEOUT (and any
-// unknown bit) answer EINVAL — the kernel's own shape for a filesystem
-// without the capability, so a caller's degradation path sees the errno it
-// was written against. handled=false (inactive FS) sends the caller to the
-// fence, mirroring every other hook.
 func dstRenameat2(oldpath, newpath string, flags int) (syscall.Errno, bool) {
 	const dstRenameNoreplace = 0x1
 	if flags&^dstRenameNoreplace != 0 {
-		// Answered before path resolution; a kernel filesystem lacking the
-		// capability resolves paths first (missing source → ENOENT before
-		// the capability EINVAL). Degradation ladders probe with existing
-		// files, so the pre-lookup shape is indistinguishable there.
 		return syscall.EINVAL, true
 	}
 	handled, err := dstRenameFlags(oldpath, newpath, flags&dstRenameNoreplace != 0)
@@ -670,7 +1991,5 @@ func dstRenameat2(oldpath, newpath string, flags int) (syscall.Errno, bool) {
 	if e, ok := err.(syscall.Errno); ok {
 		return e, true
 	}
-	// The one non-errno shape is the reserved-/proc refusal; the kernel
-	// answers EPERM for a procfs rename.
 	return syscall.EPERM, true
 }

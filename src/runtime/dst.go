@@ -209,6 +209,7 @@ func dstActivate(seed uint64) {
 	getg().dstProc = 0
 	getg().dstProcSlot = 0
 	getg().dstPid = int32(dstSimPID) // root pid; dstSetSimEnv ran before activation
+	getg().dstPidExitBits = 0
 	dstSchedRand = dstSchedRoot(seed)
 	dstSchedPrevSys = false
 	dstFaultRand.Store(dstFaultRoot(seed))
@@ -343,8 +344,25 @@ func dstCurrentNode() (host, proc uint32) {
 func dstSetProcSlot(slot uint32) (old uint32) {
 	gp := getg()
 	old = gp.dstProcSlot
+	if old != slot {
+		dstFlushProcSlotDirtyStep(gp, slot)
+	}
 	gp.dstProcSlot = slot
 	return old
+}
+
+func dstFlushProcSlotDirtyStep(gp *g, nextSlot uint32) {
+	prevSlot := gp.dstProcSlot
+	bits := gp.dstPidExitBits
+	gp.dstPidExitBits = 0
+	if gp.dstSimG && bits&dstPidBitDirtyStep != 0 && dstActive() && dstSchedKind == dstSchedScheduled {
+		if prevSlot != 0 {
+			dstUpdateSlotExitFlags(prevSlot, dstSlotFlagChildPublished, 0, dstSlotFlagPidQueried)
+		}
+		if nextSlot != 0 && nextSlot != prevSlot {
+			dstUpdateSlotExitFlags(nextSlot, dstSlotFlagChildPublished, 0, dstSlotFlagPidQueried)
+		}
+	}
 }
 
 // dstCurrentSlot returns the calling goroutine's DST host and per-invocation
@@ -2056,7 +2074,176 @@ func dstPidLiveLoadRace() {
 	}
 }
 
+const (
+	dstSlotFlagObserved       uint8 = 1 << 0
+	dstSlotFlagPidQueried     uint8 = 1 << 1
+	dstSlotFlagChildPublished uint8 = 1 << 2
+
+	dstPidBitDirtyStep uint8 = 1 << 0
+)
+
+type dstSlotExitEntry struct {
+	slot  uint32
+	flags uint8
+}
+
+// dstObservedSlots tracks per-invocation slot PID observation and export state
+// for pre-exit scheduling yields. Overflow beyond buf uses off-heap sysAlloc
+// storage (ext stored as uintptr with zero Go pointers) so updates under leaf
+// dstObservedSlots.lock never enter mallocgc, never violate runtime lock
+// ordering, and never perturb bubble GC heap accounting.
+var dstObservedSlots struct {
+	lock     mutex
+	epoch    uint64
+	count    int
+	ext      uintptr
+	extCap   int
+	childPub atomic.Uint32
+	buf      [64]dstSlotExitEntry
+}
+
+//go:nosplit
+func dstObservedSlotsSliceLocked() []dstSlotExitEntry {
+	if dstObservedSlots.ext != 0 {
+		return unsafe.Slice((*dstSlotExitEntry)(unsafe.Pointer(dstObservedSlots.ext)), dstObservedSlots.extCap)
+	}
+	return dstObservedSlots.buf[:]
+}
+
+//go:nosplit
+func dstUpdateSlotExitFlags(slot uint32, addFlags, clearFlags uint8, requireExistingMask uint8) {
+	epoch := dstRunEpoch.Load()
+	lock(&dstObservedSlots.lock)
+	if dstObservedSlots.epoch != epoch {
+		dstObservedSlots.epoch = epoch
+		dstObservedSlots.count = 0
+		dstObservedSlots.childPub.Store(0)
+	}
+	entries := dstObservedSlotsSliceLocked()
+	for i := 0; i < dstObservedSlots.count; i++ {
+		if entries[i].slot == slot {
+			if requireExistingMask != 0 && entries[i].flags&requireExistingMask == 0 {
+				unlock(&dstObservedSlots.lock)
+				return
+			}
+			prev := entries[i].flags
+			next := (prev &^ clearFlags) | addFlags
+			entries[i].flags = next
+			if prev&dstSlotFlagChildPublished == 0 && next&dstSlotFlagChildPublished != 0 {
+				dstObservedSlots.childPub.Add(1)
+			} else if prev&dstSlotFlagChildPublished != 0 && next&dstSlotFlagChildPublished == 0 {
+				dstObservedSlots.childPub.Add(-1)
+			}
+			unlock(&dstObservedSlots.lock)
+			return
+		}
+	}
+	if addFlags == 0 || requireExistingMask != 0 {
+		unlock(&dstObservedSlots.lock)
+		return
+	}
+	if dstObservedSlots.count == len(entries) {
+		newCap := max(len(entries)*4, 256)
+		elemSize := unsafe.Sizeof(dstSlotExitEntry{})
+		p := sysAlloc(uintptr(newCap)*elemSize, &memstats.other_sys, "dst slot exit table")
+		if p == nil {
+			unlock(&dstObservedSlots.lock)
+			throw("dst: slot exit table allocation failed")
+		}
+		memmove(p, unsafe.Pointer(&entries[0]), uintptr(dstObservedSlots.count)*elemSize)
+		if dstObservedSlots.ext != 0 {
+			sysFree(unsafe.Pointer(dstObservedSlots.ext), uintptr(dstObservedSlots.extCap)*elemSize, &memstats.other_sys)
+		}
+		dstObservedSlots.ext = uintptr(p)
+		dstObservedSlots.extCap = newCap
+		entries = unsafe.Slice((*dstSlotExitEntry)(p), newCap)
+	}
+	entries[dstObservedSlots.count] = dstSlotExitEntry{slot: slot, flags: addFlags}
+	dstObservedSlots.count++
+	if addFlags&dstSlotFlagChildPublished != 0 {
+		dstObservedSlots.childPub.Add(1)
+	}
+	unlock(&dstObservedSlots.lock)
+}
+
+func dstCoarsePidID(host uint32, pid int32) uintptr {
+	return 3073 + (uintptr(host)*131+uintptr(uint32(pid))*31+^uintptr(1))%512
+}
+
+// dstNoteSlotObserved records that a peer goroutine outside slot observed
+// slot's PID or task-scoped /proc state during the current run, so normal
+// Process exit executes a pre-teardown scheduling yield before unregistering
+// slot's PID.
+//
+//go:linkname dstNoteSlotObserved
+func dstNoteSlotObserved(slot uint32) {
+	if slot == 0 || !dstSimIdentityActive() {
+		return
+	}
+	if getg().dstProcSlot == slot {
+		dstNoteSelfPidQueried()
+		return
+	}
+	dstUpdateSlotExitFlags(slot, dstSlotFlagObserved, 0, 0)
+}
+
+func dstClearSlotObserved(slot uint32) {
+	if slot == 0 {
+		return
+	}
+	epoch := dstRunEpoch.Load()
+	lock(&dstObservedSlots.lock)
+	if dstObservedSlots.epoch != epoch {
+		unlock(&dstObservedSlots.lock)
+		return
+	}
+	entries := dstObservedSlotsSliceLocked()
+	for i := 0; i < dstObservedSlots.count; i++ {
+		if entries[i].slot == slot {
+			if entries[i].flags&dstSlotFlagChildPublished != 0 {
+				dstObservedSlots.childPub.Add(-1)
+			}
+			last := dstObservedSlots.count - 1
+			entries[i] = entries[last]
+			entries[last] = dstSlotExitEntry{}
+			dstObservedSlots.count = last
+			break
+		}
+	}
+	unlock(&dstObservedSlots.lock)
+}
+
+func dstSlotNeedsExitYield(slot uint32, dirtyStep bool) bool {
+	if slot == 0 || !dstActive() {
+		return false
+	}
+	epoch := dstRunEpoch.Load()
+	lock(&dstObservedSlots.lock)
+	if dstObservedSlots.epoch != epoch {
+		unlock(&dstObservedSlots.lock)
+		return false
+	}
+	entries := dstObservedSlotsSliceLocked()
+	var flags uint8
+	for i := 0; i < dstObservedSlots.count; i++ {
+		if entries[i].slot == slot {
+			flags = entries[i].flags
+			break
+		}
+	}
+	unlock(&dstObservedSlots.lock)
+	if flags&dstSlotFlagObserved != 0 {
+		return true
+	}
+	return flags&dstSlotFlagPidQueried != 0 && (dirtyStep || flags&dstSlotFlagChildPublished != 0)
+}
+
 func dstPidLiveReset(root int32) {
+	lock(&dstObservedSlots.lock)
+	dstObservedSlots.epoch = 0
+	dstObservedSlots.count = 0
+	dstObservedSlots.childPub.Store(0)
+	unlock(&dstObservedSlots.lock)
 	dstPidLivePublishRace()
 	if root > 0 {
 		// The root process is in the root namespace and started at its
@@ -2334,6 +2521,7 @@ func dstRegisterPid(pid int32, ns uint32) {
 		ns = dstRootPidNS
 	}
 	gp := getg()
+	gp.dstPidExitBits = 0
 	host := gp.dstHost
 	e := dstPidEntry{
 		host: host,
@@ -2394,6 +2582,12 @@ func dstPidLiveMutate(key dstPidKey, e *dstPidEntry) {
 		}
 		dstPidLivePublishRace()
 		if dstPidLive.CompareAndSwap(old, &dstPidLiveTable{live: nextLive, bySlot: nextBySlot}) {
+			if e == nil && had && cur.slot != 0 {
+				dstClearSlotObserved(cur.slot)
+			}
+			if key.pid > 0 {
+				dstCoarseRecord(dstCoarsePidID(key.host, key.pid), true)
+			}
 			return
 		}
 	}
@@ -2429,6 +2623,25 @@ func dstPidLookupBySlot(slot uint32) (dstPidKey, dstPidEntry, bool) {
 	}
 	e, ok := t.live[key]
 	return key, e, ok
+}
+
+//go:linkname dstHostLivePIDs
+func dstHostLivePIDs(host uint32) []int {
+	if !dstSimEnvSet {
+		return nil
+	}
+	t := dstPidLive.Load()
+	if t == nil {
+		return nil
+	}
+	dstPidLiveLoadRace()
+	var out []int
+	for k := range t.live {
+		if k.host == host && k.pid > 0 {
+			out = append(out, int(k.pid))
+		}
+	}
+	return out
 }
 
 // dstPidAlive reports whether (host, pid) is live in the current simulated pid
@@ -2484,7 +2697,7 @@ func dstSimIdentityActive() bool {
 // simulated machine, current boot, and PID namespace. Every host's root/init
 // process (dstSimPID) is live at starttime 0 in that host's root namespace;
 // Process pids are visible only on their owning (host, boot) and namespace.
-func dstPidVisibleToCaller(pid int32) (dstPidEntry, bool) {
+func dstPidVisibleToCaller(pid int32, observe bool) (dstPidEntry, bool) {
 	if pid <= 0 || !dstSimIdentityActive() {
 		return dstPidEntry{}, false
 	}
@@ -2506,6 +2719,9 @@ func dstPidVisibleToCaller(pid int32) (dstPidEntry, bool) {
 	if !ok || e.host != callerHost || e.boot != callerBoot || e.ns != callerNS {
 		return dstPidEntry{}, false
 	}
+	if observe && e.slot != 0 {
+		dstNoteSlotObserved(e.slot)
+	}
 	return e, true
 }
 
@@ -2517,20 +2733,37 @@ func dstPidVisibleToCaller(pid int32) (dstPidEntry, bool) {
 //
 //go:linkname dstPidKillAlive
 func dstPidKillAlive(pid int32) bool {
-	_, ok := dstPidVisibleToCaller(pid)
+	if pid > 0 && dstSimIdentityActive() {
+		dstCoarseDep(dstCoarsePidID(getg().dstHost, pid), false)
+	}
+	_, ok := dstPidVisibleToCaller(pid, true)
 	return ok
 }
 
-// dstSelfPidNS reports the calling goroutine's pid-namespace identity for the
-// /proc/self/ns/pid readlink. ok mirrors the simulated-pid gate: no simulated
-// identity, no namespace to report. Reached from os by //go:linkname.
+// dstTaskPidNS reports the pid-namespace identity of a resolved simulated task
+// incarnation (slot != 0 for Process invocations, slot == 0 for the host's root
+// process dstSimPID). Reached from os's synthetic /proc/<pid>/ns/pid support by
+// //go:linkname.
 //
-//go:linkname dstSelfPidNS
-func dstSelfPidNS() (ns uint32, ok bool) {
-	if !dstSimIdentityActive() {
+//go:linkname dstTaskPidNS
+func dstTaskPidNS(host uint32, pid int32, slot uint32, observe bool) (ns uint32, ok bool) {
+	if pid <= 0 || !dstSimIdentityActive() {
 		return 0, false
 	}
-	return dstCallerPidNS(), true
+	if slot != 0 {
+		key, e, found := dstPidLookupBySlot(slot)
+		if !found || key.host != host || e.boot != dstCurrentHostBootCount(host) {
+			return 0, false
+		}
+		if observe {
+			dstNoteSlotObserved(slot)
+		}
+		return e.ns, true
+	}
+	if !dstPidAlive(host, pid) {
+		return 0, false
+	}
+	return dstRootPidNS, true
 }
 
 func dstCallbackOwnerHost(st dstCallbackStamp) (uint32, bool) {
@@ -2566,8 +2799,8 @@ func dstCallbacksPendingFP() bool {
 // invisible. Reached from os's synthetic /proc support by //go:linkname.
 //
 //go:linkname dstPidStarttime
-func dstPidStarttime(pid int32) (start uint64, slot uint32, ok bool) {
-	e, ok := dstPidVisibleToCaller(pid)
+func dstPidStarttime(pid int32, observe bool) (start uint64, slot uint32, ok bool) {
+	e, ok := dstPidVisibleToCaller(pid, observe)
 	if !ok {
 		return 0, 0, false
 	}
@@ -3029,6 +3262,22 @@ func dstProcAllocBytes(procid uint32) int64 {
 // the bool reports whether process identity is being simulated. runtime.NumCPU
 // reads the per-host identity directly (same package).
 //
+// dstNoteSelfPidQueried records that the calling simulated Process discovered
+// its own PID via /proc/self or /proc/thread-self while holding kernel VFS
+// locks, mirroring dstSimGetpid()'s user-depth PID-query tracking without
+// firing on internal runtime/FD-table dstSimGetpid() calls.
+//
+//go:linkname dstNoteSelfPidQueried
+func dstNoteSelfPidQueried() {
+	if !dstSimIdentityActive() || dstSchedKind != dstSchedScheduled {
+		return
+	}
+	if gp := getg(); gp.dstSimG && gp.dstProcSlot != 0 {
+		gp.dstPidExitBits |= dstPidBitDirtyStep
+		dstUpdateSlotExitFlags(gp.dstProcSlot, dstSlotFlagPidQueried, 0, 0)
+	}
+}
+
 // dstSimGetpid returns the calling goroutine's per-process pid (g.dstPid, stamped
 // by Process and inherited by its subtree; the root pid for proc 0).
 //
@@ -3037,9 +3286,14 @@ func dstSimGetpid() (int, bool) {
 	if !dstSimIdentityActive() {
 		return 0, false
 	}
-	pid := int(getg().dstPid)
+	gp := getg()
+	pid := int(gp.dstPid)
 	if pid <= 0 {
 		pid = dstSimPID
+	}
+	if dstSchedKind == dstSchedScheduled && gp.dstSimG && gp.dstProcSlot != 0 && gp.dstKernelDepth == 0 {
+		gp.dstPidExitBits |= dstPidBitDirtyStep
+		dstUpdateSlotExitFlags(gp.dstProcSlot, dstSlotFlagPidQueried, 0, 0)
 	}
 	return pid, true
 }
@@ -3407,12 +3661,37 @@ func dstSetProcessHasResourcesHook(fn func(proc uint32) bool) { dstProcessHasRes
 //go:linkname dstSetNetHasProcResourcesHook
 func dstSetNetHasProcResourcesHook(fn func(proc uint32) bool) { dstNetHasProcResourcesHook = fn }
 
-// dstProcessHasResources reports whether proc currently owns open kernel
-// resources (files, roots, flocks, sockets, or listeners) whose normal-exit
-// teardown can conflict with surviving peers.
+func dstProcHasLiveSiblingGoroutines(proc uint32) bool {
+	bubble := dstSimBubble
+	if proc == 0 || bubble == nil {
+		return false
+	}
+	cur := getg()
+	found := false
+	forEachG(func(gp *g) {
+		if found || gp == cur || gp == bubble.gcDrain || !gp.dstSimG || gp.dstPid < 0 || gp.dstProcSlot != proc {
+			return
+		}
+		status := readgstatus(gp) &^ _Gscan
+		if status != _Gdead && status != _Gdeadextra {
+			found = true
+		}
+	})
+	return found
+}
+
+// dstProcessHasResources reports whether proc currently owns live sibling
+// threads, externally observed PID/task state, or open kernel resources
+// (files, roots, flocks, sockets, or listeners) whose normal-exit teardown can
+// conflict with surviving peers.
 //
 //go:linkname dstProcessHasResources
 func dstProcessHasResources(proc uint32) bool {
+	gp := getg()
+	dirtyStep := gp.dstProcSlot == proc && gp.dstPidExitBits&dstPidBitDirtyStep != 0
+	if dstProcHasLiveSiblingGoroutines(proc) || dstSlotNeedsExitYield(proc, dirtyStep) {
+		return true
+	}
 	if dstProcessHasResourcesHook != nil && dstProcessHasResourcesHook(proc) {
 		return true
 	}
@@ -3923,6 +4202,7 @@ func dstSetAsyncPreemptOff(off bool) (old bool) {
 // dying GC-callback drain. Called from gdestroy under dstBuild only, before
 // gdestroy clears gp.bubble (the drain unhook reads it).
 func dstGdestroy(gp *g) {
+	dstFlushProcSlotDirtyStep(gp, 0)
 	if bubble := gp.bubble; bubble != nil && bubble.gcDrain == gp {
 		// The DST GC-callback drain is dying. On the clean path the driver set
 		// gcDrainExit and waits for this death. Any other death (a callback

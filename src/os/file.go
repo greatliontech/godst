@@ -727,11 +727,8 @@ func (f *File) SyscallConn() (syscall.RawConn, error) {
 		return nil, err
 	}
 	if dstSimEnabled {
-		if dstf := dstBackendOf(f.file); dstf != nil {
-			return nil, f.wrapErr("syscallconn", dstErrUnsupportedFS)
-		}
-		if dstFenceActive() {
-			return nil, f.wrapErr("syscallconn", dstErrUnsupportedFS)
+		if rc, handled, err := dstSyscallConn(f); handled {
+			return rc, err
 		}
 	}
 	return newRawConn(f)

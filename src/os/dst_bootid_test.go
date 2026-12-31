@@ -143,9 +143,10 @@ func TestDSTProcBootID(t *testing.T) {
 	if !errors.Is(slashErr, syscall.ENOTDIR) {
 		t.Fatalf("Stat(boot_id/) = %v, want ENOTDIR", slashErr)
 	}
-	// The readlink contract is one ladder on both resolvers: a modeled
-	// regular leaf answers EINVAL when it exists and its lookup errno when it
-	// does not.
+	// Unrooted kernel resolution jumps the ns/pid magic link to the nsfs regular
+	// file and fails trailing '/' with ENOTDIR, whereas (*os.Root).Readlink's
+	// user-space doInRoot reads the link target ("pid:[<ns>]") via readlinkat
+	// and looks up that relative name inside /proc/self/ns/, failing ENOENT.
 	for name, pair := range map[string]struct {
 		err  error
 		want syscall.Errno
@@ -157,7 +158,7 @@ func TestDSTProcBootID(t *testing.T) {
 		"Root boot_id":       {rootReadlinkErr, syscall.EINVAL},
 		"Root live stat":     {rootStatReadlinkErr, syscall.EINVAL},
 		"Root dead-pid stat": {rootDeadReadlinkErr, syscall.ENOENT},
-		"Root ns/pid slash":  {rootNSSlashReadlinkErr, syscall.ENOTDIR},
+		"Root ns/pid slash":  {rootNSSlashReadlinkErr, syscall.ENOENT},
 	} {
 		if !errors.Is(pair.err, pair.want) {
 			t.Fatalf("Readlink(%s) = %v, want %v", name, pair.err, pair.want)

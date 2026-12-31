@@ -130,19 +130,6 @@ func DSTSetRootCloseObserver(fn func(name string)) {
 	dstRootCloseHook = func(r *root) { fn(r.name) }
 }
 
-// DSTProcChownOutsideBubblePrecondition exercises dstProcChownAbs's and
-// dstProcReadlinkAbs's stage-independent live-PID totality guards outside an
-// active simulation run.
-func DSTProcChownOutsideBubblePrecondition() error {
-	if _, err := dstProcReadlinkAbs("/proc/mounts"); err != syscall.ENOENT {
-		return ErrInvalid
-	}
-	if err := dstProcChownAbs("/proc/mounts", -1, -1, true, false); err != syscall.ENOENT {
-		return ErrInvalid
-	}
-	return dstProcChownAbs("/proc/self/ns/pid", -1, -1, true, false)
-}
-
 // DSTSMaxBytes exposes the modeled s_maxbytes for the white-box tests.
 func DSTSMaxBytes() int64 { return dstSMaxBytes }
 
@@ -150,14 +137,35 @@ func DSTSMaxBytes() int64 { return dstSMaxBytes }
 // assertions in package os_test without .Error() substring matching.
 var DSTErrUnsupportedFS = dstErrUnsupportedFS
 
-// DSTNameiEmptyUnconfinedPrecondition invokes dstNameiLocked("", ...) and
-// dstProcStatDataAbs outside a bubble directly to exercise their
-// stage-independent totality guards.
-func DSTNameiEmptyUnconfinedPrecondition() (nameiErr error, procErrno uint) {
+// DSTErrPathEscapes exposes os.Root's confinement refusal sentinel for
+// errors.Is assertions in package os_test without .Error() substring matching.
+var DSTErrPathEscapes = errPathEscapes
+
+// DSTErrWaitUnsupported exposes non-pollable RawConn.Read/Write's wait sentinel
+// for errors.Is assertions in package os_test.
+var DSTErrWaitUnsupported = dstErrWaitUnsupported
+
+// DSTNameiEmptyUnconfinedPrecondition invokes dstNameiLocked("", ...) directly
+// to exercise its standalone unconfined empty-path guard.
+func DSTNameiEmptyUnconfinedPrecondition() error {
 	d := newDstFSDisk(0)
-	_, nameiErr = dstNameiLocked("", dstNameiReq{disk: d, start: dstPath{mnt: d.rootMnt, dentry: d.rootDentry}})
-	_, _, errno := dstProcStatDataAbs(dstProcBootIDPath)
-	return nameiErr, uint(errno)
+	_, err := dstNameiLocked("", dstNameiReq{disk: d, start: dstPath{mnt: d.rootMnt, dentry: d.rootDentry}})
+	return err
+}
+
+// DSTSetCurrentProcLowestFreeFD adjusts the calling simulated process's
+// virtual-FD table lowestFree scan cursor so white-box tests can exercise
+// EMFILE ordering without allocating 2^20 open descriptors.
+func DSTSetCurrentProcLowestFreeFD(lowest int) (prev int) {
+	host, proc := dstFSCurrentNode()
+	key := dstFDKey{epoch: dstFSEpoch(), host: host, proc: proc}
+	dstFDRegistry.mu.Lock()
+	defer dstFDRegistry.mu.Unlock()
+	dstFDRollLocked()
+	tbl := dstProcFDTableLocked(key, true)
+	prev = tbl.lowestFree
+	tbl.lowestFree = lowest
+	return prev
 }
 
 // DSTNodeDentryCount returns len(node.dentries) for the VFS node at name, or

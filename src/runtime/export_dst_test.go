@@ -115,6 +115,24 @@ func DSTTestHarnessTransparency(strategy int) [3]bool {
 	return [3]bool{dstIsInfraCandidate(root), dstIsInfraCandidate(drain), dstIsInfraCandidate(gc)}
 }
 
+func DSTTestScheduledSelectForeignClassification() [3]bool {
+	oldRoot := dstSimRootG
+	oldForeign := dstSchedForeignSeen
+	defer func() {
+		dstSimRootG = oldRoot
+		dstSchedForeignSeen = oldForeign
+	}()
+	simRoot := &g{}
+	dstSimRootG = simRoot
+	sysG := &g{startpc: abi.FuncPCABIInternal(bgsweep)}
+	foreignUserG := &g{}
+	return [3]bool{
+		dstIsForeignInfraCandidate(sysG),
+		dstIsForeignInfraCandidate(simRoot),
+		dstIsForeignInfraCandidate(foreignUserG),
+	}
+}
+
 func DSTTestPCTChangeCount(depth int) int {
 	oldDepth, oldSteps, oldPCT, oldRand := dstPCTDepth, dstPCTSteps, dstPCT, dstSchedRand
 	defer func() { dstPCTDepth, dstPCTSteps, dstPCT, dstSchedRand = oldDepth, oldSteps, oldPCT, oldRand }()
@@ -288,6 +306,7 @@ func dstTestVisitGFields(gp *g, stamp bool) (residue bool) {
 	visit(gp.dstAccAddr == 0, func() { gp.dstAccAddr = 7 })
 	visit(gp.dstAccSize == 0, func() { gp.dstAccSize = 7 })
 	visit(!gp.dstAccWrite, func() { gp.dstAccWrite = true })
+	visit(gp.dstPidExitBits == 0, func() { gp.dstPidExitBits = 1 })
 	visit(gp.dstAccPC == 0, func() { gp.dstAccPC = 7 })
 	visit(gp.dstAccCount == 0, func() { gp.dstAccCount = 7 })
 	visit(!gp.dstAccPend, func() { gp.dstAccPend = true })
@@ -305,4 +324,35 @@ func DSTTestStampSelfG() uintptr {
 func DSTTestSelfGResidue() (gaddr uintptr, residue bool) {
 	gp := getg()
 	return uintptr(unsafe.Pointer(gp)), dstTestVisitGFields(gp, false)
+}
+
+func DSTTestObservedSlotsChildPubBalance() [4]uint32 {
+	lock(&dstObservedSlots.lock)
+	dstObservedSlots.epoch = 0
+	dstObservedSlots.count = 0
+	dstObservedSlots.childPub.Store(0)
+	unlock(&dstObservedSlots.lock)
+	defer func() {
+		lock(&dstObservedSlots.lock)
+		dstObservedSlots.epoch = 0
+		dstObservedSlots.count = 0
+		dstObservedSlots.childPub.Store(0)
+		unlock(&dstObservedSlots.lock)
+	}()
+
+	dstUpdateSlotExitFlags(11, dstSlotFlagPidQueried, 0, 0)
+	dstUpdateSlotExitFlags(11, dstSlotFlagChildPublished, 0, dstSlotFlagPidQueried)
+	dstUpdateSlotExitFlags(12, dstSlotFlagPidQueried|dstSlotFlagChildPublished, 0, 0)
+	afterSet := dstObservedSlots.childPub.Load()
+
+	// Repeated add is idempotent; clearing slot 11 decrements 2 -> 1.
+	dstUpdateSlotExitFlags(11, dstSlotFlagChildPublished, 0, dstSlotFlagPidQueried)
+	afterDup := dstObservedSlots.childPub.Load()
+	dstUpdateSlotExitFlags(11, 0, dstSlotFlagChildPublished, 0)
+	afterClear := dstObservedSlots.childPub.Load()
+
+	// Removing slot 12 while childPublished is still set decrements 1 -> 0.
+	dstClearSlotObserved(12)
+	afterRemove := dstObservedSlots.childPub.Load()
+	return [4]uint32{afterSet, afterDup, afterClear, afterRemove}
 }

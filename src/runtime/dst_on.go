@@ -36,6 +36,7 @@ type dstG struct {
 	dstAccWrite    bool          // DST pending access is a write (vs read); paired with dstAccAddr
 	dstGCInternal  bool          // DST simulation member is executing inside a GC disassociation scope; scheduled exploration runs this state transparently
 	dstInternalGC  bool          // DST internal forced-GC cycle (dstGCForce) bypassing foreign-caller refusal without a wrapper frame on runtime.GC
+	dstPidExitBits uint8         // DST scheduled-mode per-step PID/publication dirty bit for 0-FD pre-exit yield, packed into alignment padding before dstAccPC
 	dstAccPC       uintptr       // DST pending access hook call-site PC; paired with dstAccAddr
 	dstAccCount    uint64        // DST per-bubble access ordinal for forced replay yield points; unused otherwise
 	dstAccPend     bool          // DST pending transition came from a hook call; false means a synthetic coarse decision

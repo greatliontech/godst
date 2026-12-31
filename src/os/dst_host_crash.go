@@ -268,9 +268,7 @@ func dstCloseHostFilesFor(host uint32) {
 	// Mappings first: they must be dropped, never written back (see
 	// dstMMapReleaseHost), before anything else can observe their bytes.
 	dstMMapReleaseHost(host)
-	// Closing the host's files releases the virtual descriptors naming them and
-	// the flocks those descriptors own (dstReleaseFD walks every fd of the
-	// file, across processes), so no separate descriptor-table sweep is needed:
-	// a descriptor on this host always names a file on this host.
+	// Tear down every virtual descriptor table on host and force-close every
+	// open file description and os.Root belonging to host.
 	dstCloseHostFiles(host)
 }

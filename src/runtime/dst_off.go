@@ -36,6 +36,7 @@ func dstDurableMutexWait(*g) bool                                              {
 func dstIsSynctestGCDrainG(*g) bool                                            { return false }
 func dstSyncAcquire(unsafe.Pointer)                                            {}
 func dstSyncObserve(unsafe.Pointer)                                            {}
+func dstNoteChanBufSend()                                                      {}
 func dstRecordSyncAcquireID(uintptr, uintptr)                                  {}
 func dstRecordSyncReleaseID(uintptr, uintptr)                                  {}
 func dstRecordSyncEventForGID(uint8, uintptr, uintptr, *g)                     {}
@@ -75,6 +76,7 @@ func dstNewproc1Init(*g, *g)                                                   {
 func dstWedgeSysmonCheck(int64)                                                {}
 func dstRunqputOverflow(*p, *g, uint32, uint32) bool                           { return false }
 func dstFixedSeed(*[32]byte)                                                   {}
+func dstMapsRand() (uint64, bool)                                              { return 0, false }
 func dstRand() (uint64, bool)                                                  { return 0, false }
 func dstSelectPollOrder(*g, uint32) uint32                                     { return 0 }
 func dstNoteSyncBlindBlock(waitReason)                                         {}

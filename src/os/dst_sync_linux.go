@@ -9,7 +9,8 @@ package os
 import "syscall"
 
 func dstSyncModes(flag int) (full, data bool) {
-	full = syscall.O_SYNC != syscall.O_DSYNC && flag&syscall.O_SYNC == syscall.O_SYNC
+	full = flag&dstKernelOSync == dstKernelOSync ||
+		(syscall.O_SYNC != syscall.O_DSYNC && flag&syscall.O_SYNC == syscall.O_SYNC)
 	data = !full && flag&syscall.O_DSYNC != 0
 	return full, data
 }

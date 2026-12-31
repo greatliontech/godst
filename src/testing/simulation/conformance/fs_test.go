@@ -11,6 +11,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -57,20 +58,26 @@ func statState(fi os.FileInfo) string {
 
 func flagName(flag int) string {
 	var parts []string
-	switch flag & 0x3 {
-	case os.O_RDONLY:
-		parts = append(parts, "O_RDONLY")
-	case os.O_WRONLY:
-		parts = append(parts, "O_WRONLY")
-	case os.O_RDWR:
-		parts = append(parts, "O_RDWR")
+	if flag&0x200000 != 0 {
+		parts = append(parts, "O_PATH")
+	}
+	if flag&0x200000 == 0 || flag&0x3 != 0 {
+		switch flag & 0x3 {
+		case os.O_RDONLY:
+			parts = append(parts, "O_RDONLY")
+		case os.O_WRONLY:
+			parts = append(parts, "O_WRONLY")
+		case os.O_RDWR:
+			parts = append(parts, "O_RDWR")
+		}
 	}
 	for _, f := range []struct {
 		bit  int
 		name string
 	}{
 		{os.O_CREATE, "O_CREATE"}, {os.O_EXCL, "O_EXCL"}, {os.O_TRUNC, "O_TRUNC"},
-		{os.O_APPEND, "O_APPEND"}, {syscall.O_NOFOLLOW, "O_NOFOLLOW"}, {syscall.O_DIRECTORY, "O_DIRECTORY"},
+		{os.O_APPEND, "O_APPEND"}, {syscall.O_NONBLOCK, "O_NONBLOCK"},
+		{syscall.O_NOFOLLOW, "O_NOFOLLOW"}, {syscall.O_DIRECTORY, "O_DIRECTORY"},
 	} {
 		if flag&f.bit != 0 {
 			parts = append(parts, f.name)
@@ -1344,6 +1351,422 @@ func fsMknodat(dirSlot int, rel string, mode uint32, dev int) op {
 	}
 }
 
+const (
+	confOPath               = 0x200000
+	confSysOpenat2          = 437
+	confFDCloexec           = 1
+	confFDupfdCloexec       = 0x406
+	confFOfdGetlk           = 36
+	confFOfdSetlk           = 37
+	confResolveNoXdev       = 0x01
+	confResolveNoMagiclinks = 0x02
+	confResolveNoSymlinks   = 0x04
+	confResolveBeneath      = 0x08
+	confResolveInRoot       = 0x10
+)
+
+type confOpenHow struct {
+	Flags   uint64
+	Mode    uint64
+	Resolve uint64
+}
+
+func confRawCStr(s string) *byte {
+	b := make([]byte, len(s)+1)
+	copy(b, s)
+	return &b[0]
+}
+
+func confRawOpenat(dirfd int, path string, flags int, mode uint32) (int, error) {
+	p := confRawCStr(path)
+	r1, _, e := syscall.Syscall6(syscall.SYS_OPENAT, uintptr(dirfd), uintptr(unsafe.Pointer(p)), uintptr(flags), uintptr(mode), 0, 0)
+	runtime.KeepAlive(p)
+	if e != 0 {
+		return -1, e
+	}
+	return int(r1), nil
+}
+
+func confRawOpenat2Bytes(dirfd int, pathp *byte, howp *byte, size uintptr) (int, error) {
+	r1, _, e := syscall.Syscall6(confSysOpenat2, uintptr(dirfd), uintptr(unsafe.Pointer(pathp)), uintptr(unsafe.Pointer(howp)), size, 0, 0)
+	runtime.KeepAlive(pathp)
+	runtime.KeepAlive(howp)
+	if e != 0 {
+		return -1, e
+	}
+	return int(r1), nil
+}
+
+func confRawOpenat2(dirfd int, path string, how confOpenHow) (int, error) {
+	p := confRawCStr(path)
+	fd, err := confRawOpenat2Bytes(dirfd, p, (*byte)(unsafe.Pointer(&how)), unsafe.Sizeof(how))
+	runtime.KeepAlive(p)
+	return fd, err
+}
+
+func confRawDup2(oldfd, newfd int) (int, error) {
+	var trap uintptr
+	switch runtime.GOARCH {
+	case "amd64":
+		trap = 33
+	case "386", "arm", "ppc64", "ppc64le", "s390x":
+		trap = 63
+	default:
+		if oldfd == newfd {
+			if _, _, e := syscall.Syscall(syscall.SYS_FCNTL, uintptr(oldfd), syscall.F_GETFD, 0); e != 0 {
+				return -1, e
+			}
+			return newfd, nil
+		}
+		err := syscall.Dup3(oldfd, newfd, 0)
+		if err != nil {
+			return -1, err
+		}
+		return newfd, nil
+	}
+	r1, _, e := syscall.Syscall(trap, uintptr(oldfd), uintptr(newfd), 0)
+	if e != 0 {
+		return -1, e
+	}
+	return int(r1), nil
+}
+
+func confRawFcntl(fd, cmd, arg int) (int, error) {
+	r1, _, e := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), uintptr(cmd), uintptr(arg))
+	if e != 0 {
+		return -1, e
+	}
+	return int(r1), nil
+}
+
+func fsOPathAndProcFDProbe(label string) op {
+	return op{
+		name: fmt.Sprintf("opath-procfd-probe(%q)", label),
+		run: func(w *world) outcome {
+			baseDir := w.path("_opath_probe")
+			_ = os.RemoveAll(baseDir)
+			if err := os.MkdirAll(baseDir+"/sub", 0o755); err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			defer os.RemoveAll(baseDir)
+
+			_ = os.WriteFile(baseDir+"/reg", []byte("hello"), 0o600)
+			_ = os.WriteFile(baseDir+"/sub/child", []byte("kid"), 0o600)
+			_ = os.Symlink("reg", baseDir+"/sym_reg")
+			_ = os.Symlink("sub", baseDir+"/sym_dir")
+			_ = os.Symlink("missing", baseDir+"/sym_dang")
+			_ = syscall.Mknod(baseDir+"/fifo", syscall.S_IFIFO|0o600, 0)
+			_ = syscall.Mknod(baseDir+"/sock", syscall.S_IFSOCK|0o600, 0)
+
+			var parts []string
+			addPart := func(k, v string) {
+				parts = append(parts, k+"="+v)
+			}
+
+			baseF, err := os.OpenFile(baseDir, confOPath|syscall.O_DIRECTORY, 0)
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			defer baseF.Close()
+			baseReal, _ := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", baseF.Fd()))
+
+			// O_PATH opens across regular, symlink, dangling symlink, FIFO, socket, /dev/null, /proc.
+			for _, tc := range []struct {
+				tag  string
+				path string
+				flag int
+			}{
+				{"reg", baseDir + "/reg", confOPath},
+				{"reg-strip-trunc", baseDir + "/reg", confOPath | os.O_RDWR | os.O_TRUNC},
+				{"missing-strip-creat", baseDir + "/no_such", confOPath | os.O_CREATE},
+				{"sym-follow", baseDir + "/sym_reg", confOPath},
+				{"sym-nofol", baseDir + "/sym_reg", confOPath | syscall.O_NOFOLLOW},
+				{"dang-nofol", baseDir + "/sym_dang", confOPath | syscall.O_NOFOLLOW},
+				{"symdir-slash-nofol", baseDir + "/sym_dir/", confOPath | syscall.O_NOFOLLOW},
+				{"fifo", baseDir + "/fifo", confOPath | syscall.O_NOFOLLOW},
+				{"sock", baseDir + "/sock", confOPath | syscall.O_NOFOLLOW},
+				{"devnull", "/dev/null", confOPath},
+				{"procstat", "/proc/self/stat", confOPath},
+				{"procfddir", "/proc/self/fd", confOPath | syscall.O_DIRECTORY},
+			} {
+				f, oerr := os.OpenFile(tc.path, tc.flag, 0o600)
+				if oerr != nil {
+					addPart("open."+tc.tag, errClass(oerr))
+					continue
+				}
+				fi, serr := f.Stat()
+				fl, ferr := confRawFcntl(int(f.Fd()), syscall.F_GETFL, 0)
+				var stfs syscall.Statfs_t
+				fserr := syscall.Fstatfs(int(f.Fd()), &stfs)
+				_ = f.Close()
+				addPart("open."+tc.tag, fmt.Sprintf("kind:%s,serr:%s,fl:%#x,ferr:%s,fserr:%s",
+					statKind(fi), errClass(serr), fl, errClass(ferr), errClass(fserr)))
+			}
+
+			if !hostIsRoot {
+				_ = os.WriteFile(baseDir+"/p000", []byte("x"), 0o600)
+				_ = os.Chmod(baseDir+"/p000", 0o000)
+				_, rdErr := os.Open(baseDir + "/p000")
+				opF, opErr := os.OpenFile(baseDir+"/p000", confOPath, 0)
+				if opF != nil {
+					_ = opF.Close()
+				}
+				_ = os.Chmod(baseDir+"/p000", 0o600)
+				addPart("dac000", fmt.Sprintf("rd:%s,op:%s", errClass(rdErr), errClass(opErr)))
+			}
+
+			// O_PATH allowed vs EBADF-refused operations + SyscallConn.
+			regOP, err := os.OpenFile(baseDir+"/reg", confOPath, 0)
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			opFD := int(regOP.Fd())
+			origWD, _ := os.Getwd()
+			addPart("chdir.dir", errClass(baseF.Chdir()))
+			_ = os.Chdir(origWD)
+			addPart("chdir.reg", errClass(regOP.Chdir()))
+			addPart("deadline", errClass(regOP.SetDeadline(time.Now())))
+
+			var b1 [1]byte
+			_, err = regOP.Read(b1[:])
+			addPart("op.read", errClass(err))
+			_, err = regOP.ReadAt(b1[:], 0)
+			addPart("op.readat", errClass(err))
+			_, err = regOP.Write(b1[:])
+			addPart("op.write", errClass(err))
+			_, err = regOP.Seek(0, io.SeekStart)
+			addPart("op.seek", errClass(err))
+			_, err = regOP.Readdirnames(-1)
+			addPart("op.readdir", errClass(err))
+			addPart("op.chmod", errClass(regOP.Chmod(0o600)))
+			addPart("op.chown", errClass(regOP.Chown(-1, -1)))
+			addPart("op.trunc", errClass(regOP.Truncate(0)))
+			addPart("op.sync", errClass(regOP.Sync()))
+			addPart("op.fsync", errClass(syscall.Fsync(opFD)))
+			addPart("op.fdatasync", errClass(syscall.Fdatasync(opFD)))
+			addPart("op.flock", errClass(syscall.Flock(opFD, syscall.LOCK_EX|syscall.LOCK_NB)))
+			addPart("op.falloc", errClass(syscall.Fallocate(opFD, 0, 0, 4)))
+			_, err = syscall.Mmap(opFD, 0, 4096, syscall.PROT_READ, syscall.MAP_SHARED)
+			addPart("op.mmap", errClass(err))
+			addPart("op.fsetxattr", errClass(rawFsetxattrFD(opFD, "user.k", []byte("v"), 0)))
+			_, err = confRawFcntl(opFD, syscall.F_SETFL, syscall.O_APPEND)
+			addPart("op.fsetfl", errClass(err))
+			addPart("op.ofd", errClass(syscall.FcntlFlock(uintptr(opFD), confFOfdGetlk, &syscall.Flock_t{Type: syscall.F_WRLCK, Len: 1})))
+
+			rc, rcErr := regOP.SyscallConn()
+			ctrlSaw := false
+			ctrlErr := rc.Control(func(fd uintptr) { ctrlSaw = int(fd) == opFD })
+			_ = regOP.Close()
+			closedCtrlErr := rc.Control(func(uintptr) {})
+			addPart("rawconn", fmt.Sprintf("rc:%s,open:%s/%v,closed:%s",
+				errClass(rcErr), errClass(ctrlErr), ctrlSaw, errClass(closedCtrlErr)))
+
+			// /proc/self/fd ReadDir, Lstat tid_fd_mode, Readlink (live/renamed/unlinked), and nd_jump_link reopen + traversal.
+			trackPath := baseDir + "/track"
+			_ = os.WriteFile(trackPath, []byte("magic-body"), 0o600)
+			tfOP, _ := os.OpenFile(trackPath, confOPath, 0)
+			tfRO, _ := os.OpenFile(trackPath, os.O_RDONLY, 0)
+			tfWO, _ := os.OpenFile(trackPath, os.O_WRONLY, 0)
+			tfRW, _ := os.OpenFile(trackPath, os.O_RDWR, 0)
+			for _, m := range []struct {
+				tag string
+				f   *os.File
+			}{
+				{"op", tfOP}, {"ro", tfRO}, {"wo", tfWO}, {"rw", tfRW},
+			} {
+				lfi, lerr := os.Lstat(fmt.Sprintf("/proc/self/fd/%d", m.f.Fd()))
+				if lerr != nil {
+					addPart("lstat."+m.tag, errClass(lerr))
+				} else {
+					addPart("lstat."+m.tag, fmt.Sprintf("%s:%04o", statKind(lfi), lfi.Mode().Perm()))
+				}
+			}
+			_ = tfRO.Close()
+			_ = tfWO.Close()
+			_ = tfRW.Close()
+
+			ents, rdDirErr := os.ReadDir("/proc/self/fd")
+			foundTrack := false
+			wantName := fmt.Sprintf("%d", tfOP.Fd())
+			for _, e := range ents {
+				if e.Name() == wantName && e.Type()&os.ModeSymlink != 0 {
+					foundTrack = true
+				}
+			}
+			addPart("procfddir", fmt.Sprintf("err:%s,found:%v", errClass(rdDirErr), foundTrack))
+
+			procLink := fmt.Sprintf("/proc/self/fd/%d", tfOP.Fd())
+			rl1, e1 := os.Readlink(procLink)
+			addPart("rl.live", errClass(e1)+":"+strings.TrimPrefix(rl1, baseReal))
+			_ = os.Rename(trackPath, baseDir+"/moved")
+			rl2, e2 := os.Readlink(procLink)
+			addPart("rl.moved", errClass(e2)+":"+strings.TrimPrefix(rl2, baseReal))
+			addPart("jump.setxattr", errClass(rawSetxattrPath(procLink, "user.m", []byte("ok"), 0, false)))
+			_ = os.Remove(baseDir + "/moved")
+			rl3, e3 := os.Readlink(procLink)
+			addPart("rl.unlinked", errClass(e3)+":"+strings.TrimPrefix(rl3, baseReal))
+
+			reopened, reErr := os.Open(procLink)
+			var reopenedBody []byte
+			if reopened != nil {
+				reopenedBody, _ = io.ReadAll(reopened)
+				_ = reopened.Close()
+			}
+			_ = tfOP.Close()
+			addPart("jump.reopen", errClass(reErr)+":"+string(reopenedBody))
+
+			kidData, kidErr := os.ReadFile(fmt.Sprintf("/proc/self/fd/%d/sub/child", baseF.Fd()))
+			addPart("jump.traverse", errClass(kidErr)+":"+string(kidData))
+
+			return outcome{N: -1, State: strings.Join(parts, " ")}
+		},
+	}
+}
+
+func fsOpenat2DupFcntlNewFileProbe(label string) op {
+	return op{
+		name: fmt.Sprintf("openat2-dup-fcntl-newfile-probe(%q)", label),
+		run: func(w *world) outcome {
+			baseDir := w.path("_oat2_probe")
+			_ = os.RemoveAll(baseDir)
+			if err := os.MkdirAll(baseDir+"/sub", 0o755); err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			defer os.RemoveAll(baseDir)
+
+			_ = os.WriteFile(baseDir+"/f", []byte("01234567"), 0o600)
+			_ = os.WriteFile(baseDir+"/sub/in", []byte("inner"), 0o600)
+			_ = os.Symlink("sub/in", baseDir+"/sym_in")
+			_ = os.Symlink("../f", baseDir+"/sub/sym_up")
+			_ = os.Symlink("/dev/null", baseDir+"/sym_abs")
+
+			dirF, err := os.OpenFile(baseDir, confOPath|syscall.O_DIRECTORY, 0)
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			defer dirF.Close()
+			dirFD := int(dirF.Fd())
+
+			var parts []string
+			addPart := func(k, v string) {
+				parts = append(parts, k+"="+v)
+			}
+
+			// SYS_OPENAT relative & absolute-ignores-bad-dirfd.
+			if fd, err := confRawOpenat(dirFD, "sub/in", syscall.O_RDONLY, 0); err != nil {
+				addPart("oat.rel", errClass(err))
+			} else {
+				_ = syscall.Close(fd)
+				addPart("oat.rel", "ok")
+			}
+			if fd, err := confRawOpenat(-1, baseDir+"/f", syscall.O_RDONLY, 0); err != nil {
+				addPart("oat.abs", errClass(err))
+			} else {
+				_ = syscall.Close(fd)
+				addPart("oat.abs", "ok")
+			}
+
+			// SYS_OPENAT2 size/E2BIG/how validation + RESOLVE_* semantics.
+			var dirty [32]byte
+			dirty[28] = 1
+			_, err = confRawOpenat2Bytes(dirFD, nil, nil, 16)
+			addPart("oat2.sz16", errClass(err))
+			_, err = confRawOpenat2Bytes(dirFD, nil, nil, 4097)
+			addPart("oat2.szbig", errClass(err))
+			_, err = confRawOpenat2Bytes(dirFD, nil, &dirty[0], uintptr(len(dirty)))
+			addPart("oat2.tail", errClass(err))
+			badHow := confOpenHow{Flags: syscall.O_RDONLY, Resolve: confResolveBeneath | confResolveInRoot}
+			_, err = confRawOpenat2Bytes(-1, nil, (*byte)(unsafe.Pointer(&badHow)), 24)
+			addPart("oat2.bothres", errClass(err))
+
+			for _, tc := range []struct {
+				tag string
+				rel string
+				how confOpenHow
+			}{
+				{"beneath.ok", "sub/in", confOpenHow{Flags: syscall.O_RDONLY, Resolve: confResolveBeneath}},
+				{"beneath.up", "../_oat2_probe/f", confOpenHow{Flags: syscall.O_RDONLY, Resolve: confResolveBeneath}},
+				{"beneath.symup", "sub/sym_up", confOpenHow{Flags: syscall.O_RDONLY, Resolve: confResolveBeneath}},
+				{"beneath.abs", baseDir + "/f", confOpenHow{Flags: syscall.O_RDONLY, Resolve: confResolveBeneath}},
+				{"inroot.up", "../../f", confOpenHow{Flags: syscall.O_RDONLY, Resolve: confResolveInRoot}},
+				{"inroot.symabs", "sym_abs", confOpenHow{Flags: syscall.O_RDONLY, Resolve: confResolveInRoot}},
+				{"nosym.err", "sym_in", confOpenHow{Flags: syscall.O_RDONLY, Resolve: confResolveNoSymlinks}},
+				{"nosym.opath", "sym_in", confOpenHow{Flags: confOPath | syscall.O_NOFOLLOW, Resolve: confResolveNoSymlinks}},
+				{"nomagic", fmt.Sprintf("/proc/self/fd/%d/f", dirFD), confOpenHow{Flags: syscall.O_RDONLY, Resolve: confResolveNoMagiclinks}},
+				{"noxdev.ok", "sub/in", confOpenHow{Flags: syscall.O_RDONLY, Resolve: confResolveNoXdev}},
+			} {
+				fd, oerr := confRawOpenat2(dirFD, tc.rel, tc.how)
+				if oerr == nil {
+					_ = syscall.Close(fd)
+					addPart("oat2."+tc.tag, "ok")
+				} else {
+					addPart("oat2."+tc.tag, errClass(oerr))
+				}
+			}
+
+			// DUP / DUP2 / DUP3 / FCNTL + os.NewFile + shared-OFD cursor, O_APPEND, and Flock.
+			f1, err := os.OpenFile(baseDir+"/f", os.O_RDWR, 0)
+			if err != nil {
+				return outcome{Err: errClass(err), N: -1}
+			}
+			fd1 := int(f1.Fd())
+			dupA, err := syscall.Dup(fd1)
+			if err != nil {
+				_ = f1.Close()
+				return outcome{Err: errClass(err), N: -1}
+			}
+			flA, _ := confRawFcntl(dupA, syscall.F_GETFD, 0)
+			_, _ = confRawFcntl(dupA, syscall.F_SETFD, confFDCloexec)
+			_, nopErr := confRawDup2(dupA, dupA)
+			flA2, _ := confRawFcntl(dupA, syscall.F_GETFD, 0)
+			d3SameErr := syscall.Dup3(dupA, dupA, 0)
+
+			dupB, _ := confRawFcntl(fd1, confFDupfdCloexec, fd1+2)
+			flB, _ := confRawFcntl(dupB, syscall.F_GETFD, 0)
+			addPart("dup.cloexec", fmt.Sprintf("a:%d->%d,nop:%s,d3same:%s,b:%d",
+				flA, flA2, errClass(nopErr), errClass(d3SameErr), flB))
+
+			// Toggle O_APPEND | O_NONBLOCK via F_SETFL on fd1 and observe through dupA + os.NewFile.
+			_, _ = confRawFcntl(fd1, syscall.F_SETFL, syscall.O_APPEND|syscall.O_NONBLOCK)
+			gfl, _ := confRawFcntl(dupA, syscall.F_GETFL, 0)
+			nf := os.NewFile(uintptr(dupA), baseDir+"/f")
+			_, watErr := nf.WriteAt([]byte("x"), 0)
+			_, _ = f1.Seek(3, io.SeekStart)
+			posNF, _ := nf.Seek(0, io.SeekCurrent)
+			_ = syscall.Flock(fd1, syscall.LOCK_EX|syscall.LOCK_NB)
+			_ = f1.Close() // dupA (nf) and dupB still keep OFD & Flock alive!
+
+			contF, _ := os.OpenFile(baseDir+"/f", os.O_RDWR, 0)
+			lockedErr := syscall.Flock(int(contF.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			_ = syscall.Flock(int(nf.Fd()), syscall.LOCK_UN)
+			unlockedErr := syscall.Flock(int(contF.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			_ = contF.Close()
+
+			_ = syscall.Close(dupB)
+			nfCloseErr := nf.Close()
+			mask := 0x3 | syscall.O_APPEND | syscall.O_NONBLOCK
+			addPart("ofd.shared", fmt.Sprintf("fl:%#x,wat:%s,pos:%d,lk:%s,unlk:%s,cl:%s",
+				gfl&mask, errClass(watErr), posNF, errClass(lockedErr), errClass(unlockedErr), errClass(nfCloseErr)))
+
+			// os.NewFile negative (< 0 -> nil) and closed/unowned FD -> EBADF handle.
+			negNil := os.NewFile(^uintptr(0), "neg") == nil
+			probeF, _ := os.Open(baseDir + "/f")
+			closedFD, _ := syscall.Dup(int(probeF.Fd()))
+			_ = probeF.Close()
+			_ = syscall.Close(closedFD)
+			badF := os.NewFile(uintptr(closedFD), "closed")
+			var buf [2]byte
+			_, badRdErr := badF.Read(buf[:])
+			badC1 := badF.Close()
+			badC2 := badF.Close()
+			addPart("newfile.bad", fmt.Sprintf("negNil:%v,rd:%s,c1:%s,c2:%s",
+				negNil, errClass(badRdErr), errClass(badC1), errClass(badC2)))
+
+			return outcome{N: -1, State: strings.Join(parts, " ")}
+		},
+	}
+}
+
 // ---------------------------------------------------------------------------
 // The filesystem allowlist: exactly the divergences the spec records.
 
@@ -1974,6 +2397,10 @@ func fsCoverageOps() []op {
 	add(fsRemove("d1/sp_sock"))
 	add(fsRemove("d1/sp_reg"))
 
+	// O_PATH, SYS_OPENAT / SYS_OPENAT2, DUP* / fcntl, os.NewFile, SyscallConn, and /proc/self/fd ladder.
+	add(fsOPathAndProcFDProbe("coverage"))
+	add(fsOpenat2DupFcntlNewFileProbe("coverage"))
+
 	// Close the ladder's remaining open handles: the random grammar
 	// inherits the ladder slots as closed placeholders.
 	add(fsClose(f1))
@@ -2400,12 +2827,14 @@ func (g *fsGen) step() {
 				g.add(fsTruncateName("_fifo1", 0))
 				g.add(fsChmod("_fifo1", 0o600))
 				g.add(fsLstat("_fifo1", false))
+				g.add(fsOpenProbe("open-fifo-opath-rnd", "_fifo1", confOPath|syscall.O_NOFOLLOW))
 				g.add(fsRemove("_fifo1"))
 			} else {
 				g.add(fsMknod("_sock1", syscall.S_IFSOCK|uint32(perm), 0))
 				g.add(fsLstat("_sock1", true))
 				g.add(fsLstatSys("_sock1"))
 				g.add(fsOpenProbe("open-sock-rnd", "_sock1", os.O_RDONLY))
+				g.add(fsOpenProbe("open-sock-opath-rnd", "_sock1", confOPath|syscall.O_NOFOLLOW))
 				g.add(fsChownSelf("_sock1", true))
 				g.add(fsRemove("_sock1"))
 			}
@@ -2423,6 +2852,7 @@ func (g *fsGen) step() {
 		fromCreate := target == fsPathPool[idx] && g.kind[idx] != 0 && g.permCreate[idx]
 		g.add(fsStat("_sym2", fromCreate))
 		g.add(fsOpenProbe("open-sym-nofollow", "_sym1", os.O_RDONLY|syscall.O_NOFOLLOW))
+		g.add(fsOpenProbe("open-sym-opath-nofollow", "_sym1", confOPath|syscall.O_NOFOLLOW))
 		g.add(fsOpen("_sym1", os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600, false))
 		g.add(fsChownSelf("_sym1", true))
 		g.add(fsRemove("_sym2"))

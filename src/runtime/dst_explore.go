@@ -213,6 +213,9 @@ func dstYieldAccess(addr, size uintptr, write bool, filter bool, allowKernel boo
 	pc = dstAccessPCKey(pc)
 	forced := dstAccessForced(seq, gp.dstAccCount, pc)
 	if auto && !forced && !dstAccessShouldYield(gp, seq, addr, size, write) {
+		if write && gp.dstProcSlot != 0 {
+			gp.dstPidExitBits |= dstPidBitDirtyStep
+		}
 		dstCommitAccess(gp, seq, addr, size, write, pc, gp.dstAccCount, auto, dstScheduleStep)
 		return
 	}
@@ -222,8 +225,15 @@ func dstYieldAccess(addr, size uintptr, write bool, filter bool, allowKernel boo
 	gp.dstAccPC = pc
 	gp.dstAccPend = true
 	gp.dstAccAuto = auto
+	gp.dstPidExitBits &^= dstPidBitDirtyStep
+	if gp.dstProcSlot != 0 && dstObservedSlots.childPub.Load() != 0 {
+		dstUpdateSlotExitFlags(gp.dstProcSlot, 0, dstSlotFlagChildPublished, 0)
+	}
 	dstAccessYieldPoints++
 	goyield()
+	if write && gp.dstProcSlot != 0 {
+		gp.dstPidExitBits |= dstPidBitDirtyStep
+	}
 }
 
 // dstAccessYield is the access-granularity cooperative yield + access record: the
@@ -388,12 +398,34 @@ const dstSyncCoarseAux = ^uintptr(2)
 // shared-address filter, and recorded without yielding when reached inside
 // kernel-owned process/host teardown critical sections (allowKernel=true).
 //
+const (
+	// Process-private synthetic page-0 coarse dependency ranges for per-(host, proc)
+	// cwd [2049, 3072] and virtual FD / proc-FD-table slots [3073, 3584]. All
+	// other non-zero coarse IDs identify cross-process OS, VFS, IPC, or VM state.
+	dstCoarsePrivateMin = 2049
+	dstCoarsePrivateMax = 3584
+)
+
+//go:nosplit
+func dstNoteCoarseSharedWrite(id uintptr, write bool) {
+	if !write || id == 0 || (id >= dstCoarsePrivateMin && id <= dstCoarsePrivateMax) {
+		return
+	}
+	if !dstActive() || dstSchedKind != dstSchedScheduled {
+		return
+	}
+	if gp := getg(); gp != nil && gp.dstSimG && gp.dstProcSlot != 0 && gp.dstKernelDepth == 0 {
+		dstUpdateSlotExitFlags(gp.dstProcSlot, dstSlotFlagObserved, 0, dstSlotFlagPidQueried)
+	}
+}
+
 //go:linkname dstCoarseDep
 //go:nosplit
 func dstCoarseDep(id uintptr, write bool) {
 	if id == 0 {
 		return
 	}
+	dstNoteCoarseSharedWrite(id, write)
 	dstYieldAccess(id, 1, write, false, true, sys.GetCallerPC())
 }
 
@@ -407,6 +439,7 @@ func dstCoarseRangeDep(addr, size uintptr, write bool) {
 	if addr == 0 || size == 0 {
 		return
 	}
+	dstNoteCoarseSharedWrite(addr, write)
 	dstYieldAccess(addr, size, write, false, true, sys.GetCallerPC())
 }
 
@@ -422,6 +455,10 @@ func dstCoarseRecord(id uintptr, write bool) {
 	gp := getg()
 	if !dstActive() || dstSchedKind != dstSchedScheduled || gp == nil || !gp.dstSimG || id == 0 {
 		return
+	}
+	if write && gp.dstProcSlot != 0 && gp.dstKernelDepth == 0 {
+		gp.dstPidExitBits |= dstPidBitDirtyStep
+		dstNoteCoarseSharedWrite(id, true)
 	}
 	seq := dstEnsureSeq(gp)
 	dstLevel2Events++
@@ -729,6 +766,7 @@ func dstClearSchedState(gp *g) {
 	gp.dstAccAddr = 0
 	gp.dstAccSize = 0
 	gp.dstAccWrite = false
+	gp.dstPidExitBits = 0
 	gp.dstAccPC = 0
 	gp.dstAccCount = 0
 	gp.dstAccPend = false
@@ -1526,7 +1564,7 @@ func dstScheduledSelect(c *dstCandidates, total uint32) uint32 {
 		if gp := c.at(k); gp != nil {
 			if !dstIsInfraCandidate(gp) {
 				dstEnsureSeq(gp)
-			} else if !dstTransparentCandidate(gp) {
+			} else if dstIsForeignInfraCandidate(gp) {
 				dstSchedForeignSeen = true
 			}
 		}
@@ -1670,6 +1708,10 @@ func dstScheduledSelect(c *dstCandidates, total uint32) uint32 {
 func dstTransparentCandidate(gp *g) bool {
 	return gp.dstSimG && dstSimBubble != nil &&
 		(gp.dstGCInternal || dstSimBubble.gcDrain == gp || dstSimBubble.root == gp)
+}
+
+func dstIsForeignInfraCandidate(gp *g) bool {
+	return gp != nil && !dstTransparentCandidate(gp) && gp != dstSimRootG && !isSystemGoroutine(gp, false)
 }
 
 // dstLowestSeqIdx returns the candidate index with the smallest stable index

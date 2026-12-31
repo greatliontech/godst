@@ -49,6 +49,11 @@ type capData struct {
 }
 
 func dropAllProcessCaps() error {
+	// Linux capset(2) updates only the calling OS thread's credentials; lock
+	// the helper goroutine to this OS thread for the remainder of the helper
+	// subprocess so Go M-scheduling cannot migrate subsequent syscalls onto a
+	// sibling thread that still holds inherited ambient CAP_SYS_ADMIN.
+	runtime.LockOSThread()
 	hdr := capHeader{version: 0x20080522}
 	var data [2]capData
 	_, _, e := syscall.RawSyscall(syscall.SYS_CAPSET, uintptr(unsafe.Pointer(&hdr)), uintptr(unsafe.Pointer(&data[0])), 0)
@@ -777,6 +782,7 @@ func TestDSTXattrAndMknodHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_DST_XATTR_MKNOD_HELPER") != "1" {
 		return
 	}
+	runtime.LockOSThread()
 	syscall.Umask(0)
 	base, err := os.MkdirTemp("", "dst-xattr-mknod-host")
 	if err != nil {
@@ -1121,16 +1127,28 @@ func TestDSTXattrFencesAndSpecialNodeFailClosed(t *testing.T) {
 			t.Fatalf("mknod sock: %v", err)
 		}
 
-		// 1. O_PATH fails closed across os.OpenFile and (*os.Root).OpenFile (after closed-Root ErrClosed check).
-		if f, err := os.OpenFile("/tmp/f", testOPath, 0); f != nil || !errors.Is(err, os.DSTErrUnsupportedFS) {
-			t.Fatalf("OpenFile(O_PATH) = (%v, %v), want DSTErrUnsupportedFS", f, err)
+		// 1. O_PATH succeeds across os.OpenFile and (*os.Root).OpenFile (and fails ErrClosed on closed Root).
+		if f, err := os.OpenFile("/tmp/f", testOPath, 0); err != nil {
+			t.Fatalf("OpenFile(O_PATH): %v", err)
+		} else {
+			var buf [1]byte
+			if _, rerr := f.Read(buf[:]); !errors.Is(rerr, syscall.EBADF) {
+				t.Fatalf("OpenFile(O_PATH).Read = %v, want EBADF", rerr)
+			}
+			_ = f.Close()
 		}
 		r, err := os.OpenRoot("/tmp")
 		if err != nil {
 			t.Fatalf("OpenRoot: %v", err)
 		}
-		if f, err := r.OpenFile("f", testOPath, 0); f != nil || !errors.Is(err, os.DSTErrUnsupportedFS) {
-			t.Fatalf("Root.OpenFile(O_PATH) = (%v, %v), want DSTErrUnsupportedFS", f, err)
+		if f, err := r.OpenFile("f", testOPath, 0); err != nil {
+			t.Fatalf("Root.OpenFile(O_PATH): %v", err)
+		} else {
+			var buf [1]byte
+			if _, rerr := f.Read(buf[:]); !errors.Is(rerr, syscall.EBADF) {
+				t.Fatalf("Root.OpenFile(O_PATH).Read = %v, want EBADF", rerr)
+			}
+			_ = f.Close()
 		}
 
 		// 2. S_IFIFO open enforces O_EXCL (EEXIST), O_DIRECTORY (ENOTDIR), and DAC (EACCES), then fails closed!
@@ -1971,40 +1989,44 @@ func TestDSTXattrAndMknodExploreDPOR(t *testing.T) {
 			Mode:         simulation.DPOR,
 			MaxSchedules: 64,
 		}, func() error {
-			if err := os.WriteFile("/tmp/fd_mint", []byte("x"), 0o600); err != nil {
-				return err
-			}
-			fh, err := os.Open("/tmp/fd_mint")
-			if err != nil {
-				return err
-			}
-			defer fh.Close()
-			start := make(chan struct{})
-			d1 := make(chan struct{})
-			d2 := make(chan struct{})
 			var mintedFD int
 			var gerr error
-			runMinter := func() {
-				defer close(d1)
-				<-start
-				mintedFD = int(fh.Fd())
-			}
-			runConsumer := func() {
-				defer close(d2)
-				<-start
-				_, gerr = rawXattrGet(syscall.SYS_FGETXATTR, nil, firstVirtualFD, attrCStr, nil, 0)
-			}
-			if consumerFirst {
-				go runConsumer()
-				go runMinter()
-			} else {
-				go runMinter()
-				go runConsumer()
-			}
-			synctest.Wait()
-			close(start)
-			<-d1
-			<-d2
+			simulation.Host("h", func() {
+				if err := os.WriteFile("/tmp/fd_mint", []byte("x"), 0o600); err != nil {
+					panic(err)
+				}
+				fh, err := os.Open("/tmp/fd_mint")
+				if err != nil {
+					panic(err)
+				}
+				defer fh.Close()
+				simulation.Process("peer", func() {
+					start := make(chan struct{})
+					d1 := make(chan struct{})
+					d2 := make(chan struct{})
+					runMinter := func() {
+						defer close(d1)
+						<-start
+						mintedFD = int(fh.Fd())
+					}
+					runConsumer := func() {
+						defer close(d2)
+						<-start
+						_, gerr = rawXattrGet(syscall.SYS_FGETXATTR, nil, firstVirtualFD, attrCStr, nil, 0)
+					}
+					if consumerFirst {
+						go runConsumer()
+						go runMinter()
+					} else {
+						go runMinter()
+						go runConsumer()
+					}
+					synctest.Wait()
+					close(start)
+					<-d1
+					<-d2
+				})
+			})
 			if mintedFD != firstVirtualFD {
 				return fmt.Errorf("minted virtual FD = %d, want %d", mintedFD, firstVirtualFD)
 			}
@@ -2028,37 +2050,41 @@ func TestDSTXattrAndMknodExploreDPOR(t *testing.T) {
 			Mode:         simulation.DPOR,
 			MaxSchedules: 64,
 		}, func() error {
-			dh, err := os.Open("/tmp")
-			if err != nil {
-				return err
-			}
-			defer dh.Close()
-			start := make(chan struct{})
-			d1 := make(chan struct{})
-			d2 := make(chan struct{})
 			var mintedFD int
 			var merr error
-			runMinter := func() {
-				defer close(d1)
-				<-start
-				mintedFD = int(dh.Fd())
-			}
-			runConsumer := func() {
-				defer close(d2)
-				<-start
-				merr = rawMknodAt(firstVirtualFD, relSockCStr, syscall.S_IFSOCK|0o600, 0)
-			}
-			if consumerFirst {
-				go runConsumer()
-				go runMinter()
-			} else {
-				go runMinter()
-				go runConsumer()
-			}
-			synctest.Wait()
-			close(start)
-			<-d1
-			<-d2
+			simulation.Host("h", func() {
+				dh, err := os.Open("/tmp")
+				if err != nil {
+					panic(err)
+				}
+				defer dh.Close()
+				simulation.Process("peer", func() {
+					start := make(chan struct{})
+					d1 := make(chan struct{})
+					d2 := make(chan struct{})
+					runMinter := func() {
+						defer close(d1)
+						<-start
+						mintedFD = int(dh.Fd())
+					}
+					runConsumer := func() {
+						defer close(d2)
+						<-start
+						merr = rawMknodAt(firstVirtualFD, relSockCStr, syscall.S_IFSOCK|0o600, 0)
+					}
+					if consumerFirst {
+						go runConsumer()
+						go runMinter()
+					} else {
+						go runMinter()
+						go runConsumer()
+					}
+					synctest.Wait()
+					close(start)
+					<-d1
+					<-d2
+				})
+			})
 			if mintedFD != firstVirtualFD {
 				return fmt.Errorf("minted dir virtual FD = %d, want %d", mintedFD, firstVirtualFD)
 			}
@@ -2086,40 +2112,44 @@ func TestDSTXattrAndMknodExploreDPOR(t *testing.T) {
 			Mode:         simulation.DPOR,
 			MaxSchedules: 64,
 		}, func() error {
-			if err := os.WriteFile("/tmp/fd_fstat", []byte("x"), 0o600); err != nil {
-				return err
-			}
-			fh, err := os.Open("/tmp/fd_fstat")
-			if err != nil {
-				return err
-			}
-			defer fh.Close()
-			start := make(chan struct{})
-			d1 := make(chan struct{})
-			d2 := make(chan struct{})
 			var st syscall.Stat_t
 			var serr error
-			runMinter := func() {
-				defer close(d1)
-				<-start
-				_ = fh.Fd()
-			}
-			runConsumer := func() {
-				defer close(d2)
-				<-start
-				serr = syscall.Fstat(firstVirtualFD, &st)
-			}
-			if consumerFirst {
-				go runConsumer()
-				go runMinter()
-			} else {
-				go runMinter()
-				go runConsumer()
-			}
-			synctest.Wait()
-			close(start)
-			<-d1
-			<-d2
+			simulation.Host("h", func() {
+				if err := os.WriteFile("/tmp/fd_fstat", []byte("x"), 0o600); err != nil {
+					panic(err)
+				}
+				fh, err := os.Open("/tmp/fd_fstat")
+				if err != nil {
+					panic(err)
+				}
+				defer fh.Close()
+				simulation.Process("peer", func() {
+					start := make(chan struct{})
+					d1 := make(chan struct{})
+					d2 := make(chan struct{})
+					runMinter := func() {
+						defer close(d1)
+						<-start
+						_ = fh.Fd()
+					}
+					runConsumer := func() {
+						defer close(d2)
+						<-start
+						serr = syscall.Fstat(firstVirtualFD, &st)
+					}
+					if consumerFirst {
+						go runConsumer()
+						go runMinter()
+					} else {
+						go runMinter()
+						go runConsumer()
+					}
+					synctest.Wait()
+					close(start)
+					<-d1
+					<-d2
+				})
+			})
 			switch {
 			case serr == nil:
 				sawFstatOK.Store(true)

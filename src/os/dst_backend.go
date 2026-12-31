@@ -34,7 +34,6 @@ type dstFileBackend interface {
 	seek(offset int64, whence int) (int64, error)
 	truncate(size int64) error
 	sync() error
-	closeFile() error
 	chdirHandle() error
 	stat() (FileInfo, error)
 	readdir(n int, mode readdirMode, inRoot bool) (names []string, dirents []DirEntry, infos []FileInfo, err error)

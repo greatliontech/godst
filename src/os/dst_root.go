@@ -75,15 +75,18 @@ func dstRegisterRoot(r *root) {
 
 func dstUnregisterRoot(r *root) {
 	dstOpenRoots.mu.Lock()
-	dstOpenRootsRollLocked()
-	delete(dstOpenRoots.roots, r)
+	if dstOpenRoots.roots != nil && dstOpenRoots.epoch == dstFSEpoch() {
+		delete(dstOpenRoots.roots, r)
+	}
 	dstOpenRoots.mu.Unlock()
 }
 
 func dstHasOpenProcRoots(proc uint32) bool {
 	dstOpenRoots.mu.Lock()
 	defer dstOpenRoots.mu.Unlock()
-	dstOpenRootsRollLocked()
+	if dstOpenRoots.roots == nil || dstOpenRoots.epoch != dstFSEpoch() {
+		return false
+	}
 	for _, entry := range dstOpenRoots.roots {
 		if entry.proc == proc {
 			return true
@@ -96,7 +99,10 @@ func dstCloseRoots(match func(dstOpenFileEntry) bool) {
 	dstKernelSectionEnter()
 	defer dstKernelSectionExit()
 	dstOpenRoots.mu.Lock()
-	dstOpenRootsRollLocked()
+	if dstOpenRoots.roots == nil || dstOpenRoots.epoch != dstFSEpoch() {
+		dstOpenRoots.mu.Unlock()
+		return
+	}
 	type victim struct {
 		r   *root
 		seq uint64
@@ -454,9 +460,15 @@ func dstRootOpenRoot(root *Root, name string) (*Root, error) {
 	dstRootDelayPath(r, name)
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
-	res, errno := dstRootNameiLocked(r, name, dstLookupAssertFinalSlash)
+	res, errno := dstRootNameiLocked(r, name, dstLookupAssertFinalSlash|dstLookupAllowProc)
 	if errno != nil {
 		return nil, &PathError{Op: "openat", Path: name, Err: errno}
+	}
+	if res.procAbs != "" {
+		if !res.procEntry.mode.IsDir() {
+			return nil, &PathError{Op: "open", Path: joinPath(root.Name(), name), Err: dstErrNotADirectory}
+		}
+		return nil, &PathError{Op: "openat", Path: name, Err: dstErrUnsupportedFS}
 	}
 	node, nodeDentry := res.node, res.nodeDentry
 	if node == nil {
@@ -477,102 +489,108 @@ func dstRootOpenFile(root *Root, name string, flag int, perm FileMode) (*File, e
 		return nil, &PathError{Op: "openat", Path: name, Err: err}
 	}
 	defer r.decref(root.root)
-	if flag&dstOPath != 0 {
-		return nil, &PathError{Op: "openat", Path: name, Err: dstErrUnsupportedFS}
+	effFlag, opath := dstNormalizeOpenFlags(flag)
+	effFlag |= syscall.O_NOFOLLOW
+	wrap := func(e error) (*File, error) { return nil, &PathError{Op: "openat", Path: name, Err: e} }
+	var flagErrno syscall.Errno
+	var fenceUnsupported bool
+	if !opath {
+		flagErrno = dstValidateOpenFlags(flag)
+		fenceUnsupported = flagErrno == 0 && effFlag&(dstKernel__OTmpfile|syscall.O_ASYNC) != 0
 	}
-	flagErrno := dstValidateOpenFlags(flag)
+	var partsBuf [16]string
+	parts, endsInSlash, splitErr := dstSplitPathInRootJoinInto(name, nil, nil, partsBuf[:0])
+	if splitErr != nil {
+		return wrap(splitErr)
+	}
+	if parts[0] == ".." {
+		return wrap(errPathEscapes)
+	}
+	if stringslite.IndexByte(parts[0], 0) >= 0 {
+		return wrap(syscall.EINVAL)
+	}
+	if len(parts) == 1 && !endsInSlash {
+		if flagErrno != 0 {
+			return wrap(flagErrno)
+		}
+		if fenceUnsupported {
+			return wrap(dstErrUnsupportedFS)
+		}
+	}
+	var fdFull bool
+	if len(parts) > 1 || endsInSlash {
+		fdFull = dstProcFDFull()
+		if len(parts) > 1 && fdFull {
+			return wrap(syscall.EMFILE)
+		}
+	}
+
+	terminalFail := flagErrno != 0 || fenceUnsupported || fdFull
 	lookupFlags := dstLookupAssertFinalSlash | dstLookupAllowProc
-	if flagErrno != 0 {
+	if terminalFail {
 		lookupFlags |= dstLookupDoInRootPreflight
+		if fdFull {
+			lookupFlags |= dstLookupPreflightEMFILE
+		}
+	} else if opath {
+		if flag&syscall.O_DIRECTORY == 0 || flag&(O_CREATE|O_EXCL) == O_CREATE|O_EXCL {
+			lookupFlags |= dstLookupNoFollow
+		}
 	} else if flag&(O_CREATE|O_EXCL) == O_CREATE|O_EXCL {
 		lookupFlags |= dstLookupNoFollow
 	}
-	dstRootDelayPathFlags(r, name, lookupFlags&dstLookupNoFollow)
+
+	var vfd int
+	committed := false
+	if !terminalFail {
+		var allocErr syscall.Errno
+		vfd, allocErr = dstReserveProcFD(true)
+		if allocErr != 0 {
+			return wrap(allocErr)
+		}
+		defer func() {
+			if !committed {
+				dstAbortReservedProcFD(vfd)
+			}
+		}()
+	}
+
+	dstRootDelayPathFlags(r, name, lookupFlags&(dstLookupNoFollow|dstLookupDoInRootPreflight|dstLookupPreflightEMFILE))
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
-	wrap := func(e error) (*File, error) { return nil, &PathError{Op: "openat", Path: name, Err: e} }
 	res, errno := dstRootNameiLocked(r, name, lookupFlags)
 	if errno != nil {
 		return wrap(errno)
 	}
-	if flagErrno != 0 {
-		if res.trailingSlash {
-			if res.procAbs != "" {
-				_, _, procErrno := dstProcStatDataAbs(res.procAbs)
-				return wrap(procErrno)
-			}
-			if res.node == nil {
-				return wrap(syscall.ENOENT)
-			}
+	if terminalFail {
+		if res.trailingSlash && res.procAbs == "" && res.node == nil {
+			return wrap(syscall.ENOENT)
 		}
-		return wrap(flagErrno)
+		if flagErrno != 0 {
+			return wrap(flagErrno)
+		}
+		if fenceUnsupported {
+			return wrap(dstErrUnsupportedFS)
+		}
+		return wrap(syscall.EMFILE)
 	}
+	displayPath := joinPath(root.Name(), name)
 	if res.procAbs != "" {
-		f, procErr := dstProcOpenAbsFileLocked(joinPath(root.Name(), name), res.procAbs, res.mnt, flag, true, res.lastNorm)
+		pf, procErr := dstProcBuildOpenBackendLocked(r.disk, displayPath, res, effFlag, true)
 		if procErr != nil {
 			return wrap(procErr)
 		}
+		f := dstCommitOpenFileLocked(vfd, pf, displayPath)
+		committed = true
 		f.inRoot = true
 		return f, nil
 	}
-	parentDentry, base, node, nodeDentry, trailingSlash := res.parentDentry, res.base, res.node, res.nodeDentry, res.trailingSlash
-	targetMnt := res.mnt
-	accWrite := flag&(O_WRONLY|O_RDWR) != 0
-	if node != nil {
-		if openErr := dstCheckExistingOpenLocked(node, targetMnt, flag); openErr != nil {
-			return wrap(openErr)
-		}
-	} else {
-		if flag&O_CREATE == 0 {
-			return wrap(syscall.ENOENT)
-		}
-		if trailingSlash {
-			return wrap(syscall.ENOENT)
-		}
-		if errno := res.parentMnt.checkWriteLocked(); errno != 0 {
-			return wrap(errno)
-		}
-		targetMnt = res.parentMnt
-		sb := r.disk.rootSB
-		if targetMnt != nil && targetMnt.sb != nil {
-			sb = targetMnt.sb
-		}
-		sb.recordCapDepLocked(false)
-		if parentDentry.isDeadLocked() {
-			return wrap(syscall.ENOENT)
-		}
-		if errno := parentDentry.node.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
-			return wrap(errno)
-		}
-		if sb.diskFullForCreate(0) {
-			dstRecordCausalCaller(dstCausalFSENOSPC, dstFSOpCreate, 0, 0, 0, 0, name)
-			return wrap(syscall.ENOSPC)
-		}
-		node = dstFSNewNodeWithSB(r.disk, sb, 0, perm)
-		parent := parentDentry.node
-		parent.attachEntryLocked(base, node)
-		parent.touchModTimeLocked()
+	d, openErr := dstBuildVFSOpenBackendLocked(r.disk, displayPath, name, res, effFlag, perm, opath, true)
+	if openErr != nil {
+		return wrap(openErr)
 	}
-	if flag&O_TRUNC != 0 && node.isRegular() {
-		node.sb.recordCapDepLocked(true)
-		if err := node.truncateLocked(0); err != nil {
-			return wrap(err)
-		}
-	}
-	osync, odsync := dstSyncModes(flag)
-	d := &dstFile{
-		node:   node,
-		dentry: nodeDentry,
-		mnt:    targetMnt,
-		disk:   r.disk,
-		path:   joinPath(root.Name(), name),
-		rd:     flag&O_WRONLY == 0,
-		wr:     accWrite,
-		app:    flag&O_APPEND != 0,
-		osync:  osync,
-		odsync: odsync,
-	}
-	f := dstNewFile(d, d.path)
+	f := dstCommitOpenFileLocked(vfd, d, displayPath)
+	committed = true
 	f.inRoot = true
 	return f, nil
 }
@@ -595,7 +613,7 @@ func dstRootStat(root *Root, name string, lstat bool) (FileInfo, error) {
 		return nil, &PathError{Op: "statat", Path: name, Err: errno}
 	}
 	if res.procAbs != "" {
-		fi, procErr := dstProcStatInfoAbsLocked(filepathlite.Base(name), res.procAbs)
+		fi, procErr := dstProcStatInfoResLocked(filepathlite.Base(name), res)
 		if procErr != nil {
 			return nil, &PathError{Op: "statat", Path: name, Err: procErr}
 		}
@@ -618,12 +636,12 @@ func dstRootReadlink(root *Root, name string) (string, error) {
 	dstRootDelayPathFlags(r, name, dstLookupNoFollow)
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
-	res, errno := dstRootNameiLocked(r, name, dstLookupNoFollow|dstLookupAssertFinalSlash|dstLookupNoDentry|dstLookupAllowProc)
+	res, errno := dstRootNameiLocked(r, name, dstLookupNoFollow|dstLookupAssertFinalSlash|dstLookupNoDentry|dstLookupAllowProc|dstLookupReadlink)
 	if errno != nil {
 		return "", &PathError{Op: "readlinkat", Path: name, Err: errno}
 	}
 	if res.procAbs != "" {
-		target, procErr := dstProcReadlinkAbs(res.procAbs)
+		target, procErr := dstProcReadlinkRes(res)
 		if procErr != nil {
 			return "", &PathError{Op: "readlinkat", Path: name, Err: procErr}
 		}
@@ -719,6 +737,9 @@ func dstRootChmod(root *Root, name string, mode FileMode) error {
 	if errno := res.mnt.checkWriteLocked(); errno != 0 {
 		return &PathError{Op: "chmodat", Path: name, Err: errno}
 	}
+	if node.isSymlink() {
+		return &PathError{Op: "chmodat", Path: name, Err: syscall.EOPNOTSUPP}
+	}
 	node.chmodLocked(mode)
 	return nil
 }
@@ -741,7 +762,7 @@ func dstRootChown(root *Root, op, name string, uid, gid int) error {
 		return &PathError{Op: op, Path: name, Err: errno}
 	}
 	if res.procAbs != "" {
-		if procErr := dstProcChownAbs(res.procAbs, uid, gid, op == "lchownat", true); procErr != nil {
+		if procErr := dstProcChownRes(res, uid, gid); procErr != nil {
 			return &PathError{Op: op, Path: name, Err: procErr}
 		}
 		return nil

@@ -251,6 +251,9 @@ func chansend(c *hchan, ep unsafe.Pointer, block bool, callerpc uintptr) bool {
 			racenotify(c, c.sendx, nil)
 		}
 		typedmemmove(c.elemtype, qp, ep)
+		if dstBuild {
+			dstNoteChanBufSend()
+		}
 		if dstBuild && raceenabled {
 			dstRecordSyncAcquireID(uintptr(unsafe.Pointer(c)), uintptr(c.sendx)+1)
 			dstRecordSyncReleaseID(uintptr(unsafe.Pointer(c)), uintptr(c.sendx)+1)
@@ -660,6 +663,9 @@ func chanrecv(c *hchan, ep unsafe.Pointer, block bool) (selected, received bool)
 		qp := chanbuf(c, c.recvx)
 		if raceenabled {
 			racenotify(c, c.recvx, nil)
+		}
+		if dstBuild {
+			dstNoteChanBufSend()
 		}
 		if dstBuild && raceenabled {
 			dstRecordSyncAcquireID(uintptr(unsafe.Pointer(c)), uintptr(c.recvx)+1)

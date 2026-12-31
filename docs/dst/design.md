@@ -236,8 +236,10 @@ reboot it — its processes survive that declaration, and a boot_id changing und
 state no kernel shows. The value has the RFC 4122 version-4 shape a real boot_id has (a
 deterministic mix of the seed, not cryptographic randomness — the entropy seam remains
 `crypto/rand`'s). The leaf is read-only (open for write is `EACCES`), stats size 0 / mode `0444`
-like Linux procfs, answers `ENOTDIR` under a trailing slash, and — as a regular file — `readlink`
-on it (and on every modeled proc leaf that is not the `ns/pid` symlink) is `EINVAL`. Its `SameFile`
+like Linux procfs, answers `ENOTDIR` under a trailing slash, and as a regular file returns `EINVAL`
+on `readlink` along with every other non-symlink `/proc` entry. By contrast, `/proc/mounts`,
+`/proc/self`, `/proc/thread-self`, `/proc/<pid>/ns/pid`, and `/proc/<pid>/fd/<vfd>` are modeled
+`/proc` symlinks. Its `SameFile`
 identity is per (host, boot): each boot mounts a fresh procfs instance, and two machines never share
 one. The never-declared root host (host 0, the driver's machine) boots when the run starts and is
 never powered off, so its boot_id is the seed's boot-1 value for the whole run.
@@ -851,9 +853,14 @@ metadata reads of `"."` plus walking `".."` up the retained parent chain keep wo
 as the host does. Directory listings (`os.ReadDir`, `File.ReadDir`/`Readdir`/`Readdirnames`, including
 chunked `n > 0` reads against a stable cursor) are **sorted by name** — deterministic, and
 consistent with `os.ReadDir`'s documented sorting. Mod times come from the bubble's fake clock.
-Permission bits are stored and reported but not enforced in the base model (no simulated
-credential checks), and ownership is not represented at all — `Chown`/`Lchown` and `File.Chown`
-stay fenced. **umask is not modeled** (recorded stance): created files and directories store the
+Permission bits and `(uid, gid)` ownership are stored, durably tracked across `CrashHost`, reported
+by `Fstat`/`Lstat` and `os.FileInfo.Sys()` (`*syscall.Stat_t`), and enforced by Linux owner `rwx`
+discretionary access control across `MAY_EXEC` traversal, `MAY_WRITE|MAY_EXEC` directory mutation,
+`MAY_READ`/`MAY_WRITE` open and truncate, and open-description handle flags. User VFS nodes and
+mkfs `/`, `/tmp`, `/dev`, and `/dev/null` carry `7777:7777`, while root-owned `/proc` and `nsfs`
+entries carry `0:0`. `os.Chown`, `os.Lchown`, `(*os.File).Chown`, `(*os.Root).Chown`, and
+`(*os.Root).Lchown` accept `-1` or `7777`, clearing `S_ISUID` and group-executable `S_ISGID` on
+non-directories per Linux `chown_common`, and return `EPERM` for foreign IDs. **umask is not modeled**: created files and directories store the
 requested mode verbatim within the modeled metadata set (permissions plus
 setuid/setgid/sticky) — `os.Create` yields `0666` where a default-umask Linux yields `0644` —
 because a simulated umask would be one more machine-state input for no determinism gain; a SUT
@@ -957,26 +964,33 @@ calling simulated process (`GOOS=linux` is the sole `-tags dst` operating system
 scope" below). A virtual descriptor is only meaningful to the DST
 syscall boundary: selected split-safe Linux `syscall` package wrappers dispatch it back to the file backend,
 and every unsupported operation on it is refused or returns a deterministic kernel-shaped error. Virtual
-descriptors live in a **reserved number range** ([2³⁰, 2³⁰+2²⁰)) the simulation owns outright: the named
-wrappers answer `EBADF` for any in-range number not in the live table, and the raw boundary refuses the
-whole range — issued or not — so no in-range number can reach the host (a genuine host fd there would need
-`fs.nr_open` raised beyond 2³⁰; the range is the simulation's namespace). Virtual-fd `Fstat` carries a
+descriptors live in a **reserved number range** (`[2^30, 2^30+2^20)`) owned outright by the simulation.
+Named wrappers and modeled `Syscall`/`Syscall6` virtual-FD traps answer `EBADF` for any unissued or
+closed number in that range, while unmodeled raw traps and `RawSyscall`/`RawSyscall6` refuse the
+range outright so no in-range number can ever reach the host kernel. Virtual-fd `Fstat` carries a
 synthetic file identity: `st_dev` derives from the owning host's id and `st_ino` is a per-node inode
 assigned at creation from a schedule-deterministic counter — stable across rename and while
 unlinked-but-open — so `(st_dev, st_ino)`-keyed SUTs (the SQLite/LMDB per-file lock-dedup pattern)
 distinguish files; directories report `Nlink` 2 (per-subdirectory increments are not modeled), regular
 files carry their live hard-link count and report `st_blocks` as `8` 512-byte sectors per allocated
-4 KB page (`0` on sparse holes). Proc-overlay fds carry no tree node and report zero `(st_dev, st_ino)` — synthetic procfs
-stats are not an identity surface (recorded; no SUT keys file identity on procfs entries). A virtual fd never allocates or names a
+4 KB page (`0` on sparse holes). Proc-overlay and `nsfs` descriptors carry no tree node and report
+zero `(st_dev, st_ino)` in `Fstat` and `os.FileInfo.Sys()`, while `os.SameFile` distinguishes
+`/proc` and `nsfs` targets via deterministic per-incarnation identity tags and `Statfs`/`Fstatfs`
+reports `PROC_SUPER_MAGIC` (`0x9fa0`) or `NSFS_MAGIC` (`0x6e736673`). A virtual fd never allocates or names a
 host descriptor, and the raw-syscall fence still catches host-resource minting and unsupported
 syscalls before they can reach the host. The **raw boundary dispatches a settled subset**: a SUT that
-reaches the kernel through `golang.org/x/sys/unix` (whose asm enters `syscall.Syscall`/`Syscall6`
-directly, never the named wrappers) gets the same modeled behavior for the file barriers (`fsync`,
-`fdatasync`), advisory locking (`flock` and open-file-description `fcntl` `F_OFD_GETLK`/`F_OFD_SETLK`/`F_OFD_SETLKW`), descriptor `close`, filesystem metadata (`statfs`,
-`fstatfs` — reporting `EXT4_SUPER_MAGIC` `0xef53` with 4096-byte blocks, per-host `f_fsid`, and
-`f_blocks`/`f_bfree`/`f_bavail` reflecting `LimitDisk` when capped, or `PROC_SUPER_MAGIC` `0x9fa0` on
-modeled `/proc` leaves), the mapping operations (`madvise`, `mprotect`, `munmap`), `renameat2`, and
-`fallocate` — so `unix.Fdatasync(fd)` and `syscall.Fdatasync(fd)` are one operation, not two. `fallocate` dispatches mode 0 (preallocation, the WAL warmed-segment idiom):
+reaches the kernel through `golang.org/x/sys/unix` gets the same modeled behavior for `fsync` and
+`fdatasync`, advisory locking via `flock` and `fcntl` `F_OFD_GETLK`/`F_OFD_SETLK`/`F_OFD_SETLKW`,
+file open and descriptor duplication via `openat`, `open`, `creat`, `openat2` supporting `O_PATH`
+and `RESOLVE_NO_SYMLINKS` / `RESOLVE_NO_MAGICLINKS` / `RESOLVE_NO_XDEV` / `RESOLVE_BENEATH` /
+`RESOLVE_IN_ROOT`, `dup`, `dup2`, `dup3`, `fcntl` `F_DUPFD` / `F_DUPFD_CLOEXEC` / `F_GETFL` /
+`F_SETFL` / `F_GETFD` / `F_SETFD`, and `close`. It also dispatches `mount` for `tmpfs`, `MS_BIND`/`MS_REC`, and
+`MS_REMOUNT`, refcounted `umount2` with `MNT_DETACH`/`MNT_EXPIRE`/`UMOUNT_NOFOLLOW`/`MNT_FORCE`,
+all 12 `*xattr` traps across `set*`, `get*`, `list*`, and `remove*`, `mknod` and `mknodat` creating
+`S_IFIFO`, `S_IFSOCK`, and regular files while returning `EPERM` on character and block devices,
+`statfs` and `fstatfs` across `EXT4_SUPER_MAGIC`, `TMPFS_MAGIC`, `PROC_SUPER_MAGIC`, and
+`NSFS_MAGIC`, `madvise`, `mprotect`, `munmap`, `renameat2`, `fallocate`, and shared `futex`.
+`fallocate` dispatches mode 0:
 it preallocates every unallocated 4 KB page in `[offset, offset+len)` and grows the file with zeros
 when `offset+len` exceeds EOF, checked all-or-nothing against the disk's free 4 KB blocks up front
 (failing `ENOSPC` before any write or size change is the call's reason to exist; already-allocated
@@ -1040,24 +1054,27 @@ BEFORE that and therefore dispatch, while `RawSyscall`/`RawSyscall6` (reached po
 post-fork with no P) still refuse. Everything else on a virtual fd — `read`/`write`/`pread`/`pwrite`/
 `lseek`/`fstat`, whose argument shapes ride the 6-argument form or vary per arch — stays fenced at the
 raw boundary and is reached through `os.File`, whose named wrappers dispatch. A raw operation on a HOST
-fd, on a non-mapping address, or outside this set meets the fence exactly as before. The virtual fd table is per process; close releases the
-descriptor, and `Fd()` on a CLOSED (or leaked post-run / cross-run) simulated tree or proc file reports -1 — there is no live descriptor to
-name — so a raw syscall naming that -1 meets the raw boundary's fence (the loud unsupported
-refusal) where the host kernel answers `EBADF` for a closed real descriptor: a deliberate
-loud-refusal divergence (in-range `EBADF` is reserved for live-table misses and, at the
-trampolines, for the daemonize close sweep — never for a handle the program provably held and
-closed, where a silent errno would hide the stale-capability bug the fence exists to surface). Process teardown — on crash AND on normal body return, which models process **exit** (see
-the crash contract in faults.md) — closes every simulated file owned by the victim process and releases its
-virtual descriptors, so stale fd capabilities fail as closed/bad-fd and any fd-owned kernel state is
-dropped with the process.
+fd, on a non-mapping address, or outside this set meets the fence exactly as before. The virtual fd
+table in `[2^30, 2^30+2^20)` carries per-slot `FD_CLOEXEC` per process and is separated from
+multi-process-refcounted open descriptions `*dstFile` and `*dstProcFile` owning `(vfsmount, dentry)`,
+the shared cursor, `O_APPEND`/`O_NONBLOCK` status flags, the `vfsmount` pin, and `flock`/OFD lock
+ownership. In-bubble `os.NewFile` adopts live caller-owned virtual FDs onto the shared description and returns a
+simulated `EBADF` `*os.File` for unowned or non-virtual `fd >= 0` without touching host `fcntl` or
+finalizers, while `(*os.File).SyscallConn()` pins handle liveness across `Control`/`Read`/`Write`
+callbacks on virtual-FD-backed VFS and `/proc` handles and returns `poll.ErrFileClosing` once closed.
+`/proc/self/fd` and `/proc/<pid>/fd` expose live per-process descriptors via directory listings,
+`readlink` (appending `" (deleted)"` when unlinked), and `namei` magic-link traversal across reopen,
+directory walks, and path-following metadata/xattr calls. `Fd()` on a closed or leaked post-run simulated
+tree or proc file reports `^uintptr(0)` (`-1`), so a raw syscall naming `-1` meets the raw boundary's
+fence where a closed virtual FD slot returns `EBADF`. Process teardown on crash or normal exit drops
+only that process's virtual FD slots and `*os.File` handles while descriptions still referenced by peer
+processes stay live until their last FD slot, `*os.File`, in-flight `fdget` pin, and `MAP_SHARED`
+mapping close, whereas `CrashHost` tears down all open descriptions and ephemeral mounts on the host.
 
 Linux virtual fds support BSD-style `syscall.Flock` on regular tree files and directories. Supported
 operations are `LOCK_EX`, `LOCK_SH`, `LOCK_UN`, and `LOCK_NB`. Locks are scoped to the simulated host and
-file node, owned by the simulated process and fd, and released with the open file description's last
-reference, as Linux releases them: at the fd's close, unless a shared mapping taken through the
-description is still live — a mapping references the description — in which case the lock survives the
-close until the last such mapping is unmapped, or the process exits (its address-space teardown drops the
-reference). An incompatible
+file node, owned by the shared open file description, and released when the description's last
+reference drops across all processes and `MAP_SHARED` mappings. An incompatible
 nonblocking lock returns `EWOULDBLOCK`; an incompatible blocking lock waits until the lock becomes
 compatible. Lock **conversions** follow Linux's remove-then-try semantics (`fs/locks.c`): the holder's
 existing lock of the other type is dropped before the conflict scan, so a successful conversion is atomic
@@ -1083,8 +1100,9 @@ SEEK_SET` and `l_pid = -1` (`F_OFD_GETLK`, with `l_type = F_UNLCK` querying lock
 description per Linux `>= 6.6` `posix_test_locks_conflict`, and setting `l_type = F_UNLCK` preserving other
 fields when no range matches).
 Like BSD `flock`, OFD locks release when the open file description drops its last reference (`close`, last
-`MAP_SHARED` `munmap`, process exit/crash, or host crash). Process-scoped POSIX `F_GETLK`/`F_SETLK`/
-`F_SETLKW` and all other `fcntl` commands remain fenced.
+`MAP_SHARED` `munmap`, process exit/crash, or host crash). `fcntl` also dispatches virtual-FD
+`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`, and `F_SETFL`, while process-scoped
+POSIX `F_GETLK`/`F_SETLK`/`F_SETLKW` and all other `fcntl` commands remain fenced.
 
 Linux virtual fds support shared file mappings for database page readers and lock-file coordination.
 **A regular file's bytes are its page cache**: a memfd the harness owns (no simulated descriptor ever
@@ -1205,26 +1223,38 @@ through an unlinked-but-open fd), and content surviving until the last link and 
 order is the kernel's, host-probed on tmpfs: the old walk first (a missing old answers ENOENT even
 with a slashed new), a slashed regular-file old ENOTDIR, ANY directory old — ".", "..", the root —
 EPERM; then the new walk's errors; a positive new EEXIST (beating the slash rule); a slashed
-MISSING new ENOENT. EXDEV is unconstructible (one tree per host). Durability is per-dirent like
+MISSING new ENOENT. Cross-`vfsmount` hard links and renames return `EXDEV` (including across bind
+mounts), and removing or renaming an active mountpoint returns `EBUSY`. Durability is per-dirent like
 every namespace edge: each link lands durably at its parent's fsync, an unsynced link dies with the
 page cache, an unsynced removal resurrects, and the reboot's link count is exactly the number of
-durable dirents reaching the node — the restore walk already preserved multi-parent node identity
-(the rename-double-link invariant), so linked names share one inode across power loss. Raw
-`SYS_LINK`/`SYS_LINKAT` stay fenced; the modeled entries are `os.Link` and `os.Root.Link` (the
-rooted surface follows the host `os.Root.Link` ladder, host-probed, with its one divergence from
-plain link(2): a slashed EXISTING regular-file new answers ENOTDIR where link(2) answers EEXIST).
+durable dirents reaching the node, so linked names share one inode across power loss. Raw
+`SYS_LINK`/`SYS_LINKAT` stay fenced until the metadata/namespace raw-trap increment lands, while
+`os.Link` and `(*os.Root).Link` are modeled.
 
-Symlinks and unsupported file-locking surfaces are fenced until modeled — "not yet modeled" never means
-"reaches the host": within this feature's surface (the os file and namespace API; `os/exec`'s process
-surface is its own roadmap item), every handle-producing or namespace-touching entry point is either
+**Symbolic links (`S_IFLNK`), VFS mounts, xattrs, and special metadata nodes (`S_IFIFO`, `S_IFSOCK`)**
+are modeled over the unified physical component-wise `namei` kernel: `os.Symlink`, `os.Readlink`,
+`(*os.Root).Symlink`, and `(*os.Root).Readlink` store verbatim non-empty targets of `1..4095` bytes
+with `ModeSymlink|0o777` and parent-`Sync` dirent durability across `CrashHost` and `Options.CrashTear`,
+enforcing `40`-hop `ELOOP` unrooted traversal, `8`-hop `ELOOP` and strict `os.Root` confinement against
+absolute or `..` escape, trailing-slash directory traversal, `O_NOFOLLOW` `ELOOP`, and `O_CREAT|O_EXCL`
+`EEXIST` on dangling symlinks. Per-`(host, boot)` `(vfsmount, dentry)` mount trees expose `/proc/mounts`,
+`/proc/{self,<pid>}/mounts`, `/proc/{self,<pid>}/mountinfo`, and `/proc/{self,<pid>}/ns/pid`. Extended
+attributes commit to `syncedXattrs` on `File.Sync`/`fsync` while remaining untouched by `fdatasync` and
+`O_DSYNC` under unprivileged `uid=7777` Linux `xattr_permission` rules. `mknod` and `mknodat` create
+`S_IFIFO` and `S_IFSOCK` metadata nodes without `memfd` page caches, with non-`O_PATH` `S_IFSOCK` opens
+returning `ENXIO` and non-`O_PATH` `S_IFIFO` opens failing closed until FIFO stream I/O lands.
+
+Unsupported file-locking and process surfaces remain fenced until modeled so unmodeled operations never
+reach the host: within the `os` file and namespace API (`os/exec` remains fenced), every handle-producing or namespace-touching entry point is either
 implemented in-sim or fails with the unsupported shape while a run is active
-(`os.Pipe` is simulated — see "Deterministic pipes and the stdio stance"). On Linux, a host-backed `File`
+(`os.Pipe` is simulated). On Linux, a host-backed `File`
 carries no authority inside a run unless `simulation.InheritFile` explicitly grants
 the root simulation body a capability. `Host` and `Process` bodies cannot grant host files: that would
 create a cross-node channel outside the simulated filesystem and network. The capability owns a hidden duplicate of the granted open-file description,
 so closing the source does not revoke it and the grant extends that description's lifetime until the
 capability closes. Numeric real fds, including the source and the hidden duplicate, are never authority:
-`Fd`/`SyscallConn` are unavailable on the capability, `SyscallConn` and deadline mutation are fenced
+`Fd` and `SyscallConn` are unavailable on the capability even though virtual-FD-backed simulated VFS
+and `/proc` files support both methods, `SyscallConn` and deadline mutation are fenced
 on ungranted host files, and raw real-fd operations are fenced. A `Root`
 opened before the run remains unsupported: every rooted operation (including `Close`) fails with the
 unsupported filesystem error before mutating host `Root` state. Admission holds the source `File`'s operation reference
@@ -1550,11 +1580,12 @@ verifiable only on emulated targets, so a `-tags dst` build is **refused at comp
 Linux architectures as well (`runtime/dst_arch_unsupported.go`; pinned by `test:cross`'s negative
 build probes across all five). Untagged builds remain valid upstream ports everywhere. The fences:
 
-- **Resource-minting `syscall` entry points** (`Open`/`Openat`/`Creat`, `Socket`/`Socketpair`,
-  `Pipe`/`Pipe2`, `Dup`/`Dup2`/`Dup3`, host-backed `Mmap`, `ForkExec`/`Exec`) fail with the standard
-  "unsupported under deterministic simulation" shape — loud and deterministic, exactly like `Fd()`.
-  A minted host resource is a simulation escape; refusing it is the fence, absorbing it silently is
-  the defect. On the socketcall architectures (386, s390x) the socket-family wrappers dispatch
+- **Resource-minting `syscall` entry points** such as `Socket`/`Socketpair`, `Pipe`/`Pipe2`,
+  host-backed `Mmap`, and `ForkExec`/`Exec` fail with the standard "unsupported under deterministic
+  simulation" shape, while simulated `Open`/`Openat`/`Creat` and virtual-FD
+  `Dup`/`Dup2`/`Dup3` mint descriptors inside the per-process `[2^30, 2^30+2^20)` virtual FD table
+  without touching the host kernel.
+  A minted host resource is a simulation escape, so refusing unmodeled host-minting calls is mandatory. On the socketcall architectures (386, s390x) the socket-family wrappers dispatch
   through the dedicated `socketcall`/`rawsocketcall` entries rather than the fenced trampolines, so
   those entries carry the same fence (same predicate and refusal shape as the raw `SYS_SOCKETCALL`
   trap; one chokepoint covers every socket-family wrapper). The socket family of
@@ -1577,11 +1608,15 @@ build probes across all five). Untagged builds remain valid upstream ports every
   `ioctl` is refused entirely: request numbers are interpreted by the target device, so no numeric
   request can prove read-only, non-minting behavior for an arbitrary inherited handle. Terminal
   probing therefore requires a modeled terminal capability rather than host passthrough. The reserved virtual-fd number range never reaches
-  the host from this raw boundary: `Syscall`/`Syscall6` DISPATCH the settled subset (`fsync`,
-  `fdatasync`, `flock`, `fcntl` `F_OFD_GETLK`/`F_OFD_SETLK`/`F_OFD_SETLKW`, `close`, `statfs`, `fstatfs`, `madvise`, `mprotect`, `munmap`, `renameat2`,
-  `fallocate`, `futex`, and virtual-socket `setsockopt`/`getsockopt` — the surface `golang.org/x/sys/unix`
-  reaches, since its asm enters these trampolines rather than the named wrappers), and every other
-  in-range number or operation is refused outright, issued or not. `RawSyscall`/`RawSyscall6` refuse the
+  the host from this raw boundary: `Syscall`/`Syscall6` dispatch the modeled raw subset covering
+  `fsync`, `fdatasync`, `flock`, `fcntl` `F_OFD_GETLK` / `F_OFD_SETLK` / `F_OFD_SETLKW` / `F_DUPFD` /
+  `F_DUPFD_CLOEXEC` / `F_GETFD` / `F_SETFD` / `F_GETFL` / `F_SETFL`, `openat` / `open` / `creat` /
+  `openat2`, `dup` / `dup2` / `dup3`, `close`, `mount`, `umount` / `umount2`, the 12 `*xattr` traps,
+  `mknod` / `mknodat`, `statfs`, `fstatfs`, `madvise`, `mprotect`, `munmap`, `renameat2`,
+  `fallocate`, `futex`, and virtual-socket `setsockopt` / `getsockopt` for `golang.org/x/sys/unix`.
+  Unissued or closed `[2^30, 2^30+2^20)` descriptors passed to those modeled `Syscall`/`Syscall6`
+  traps return `EBADF`, while every unmodeled raw trap on an in-range number is refused outright,
+  issued or not. `RawSyscall`/`RawSyscall6` refuse the
   range entirely: they run without a P, where the dispatch's allocation cannot grow the stack (see the
   virtual-fd paragraph in the filesystem section); selected split-safe named
   Linux wrappers (`syscall.Read`/`Write`/`Close`/`Seek`/`Pread`/`Pwrite`/`Fstat`/`Statfs`/`Fstatfs`, virtual-fd
@@ -1600,7 +1635,9 @@ build probes across all five). Untagged builds remain valid upstream ports every
   newborn. Refusing every other numeric real-fd operation removes the same
   check-to-dispatch alias window for reads, writes, seeks, stats, and fcntl: no admitted operation can
   straddle creation of a newborn harness descriptor. `EBADF` for close is sound
-  because a bubble goroutine can never *mint* a host fd (the fence refuses open/socket/pipe/dup),
+  because a bubble goroutine can never *mint* a real host fd: unmodeled host-fd minting such as
+  host `socket`/`pipe` is refused, and modeled `open*`/`dup*` mint only virtual FDs in
+  `[2^30, 2^30+2^20)`,
   so it owns no real fd to legitimately close: every bubble close of a real number is the
   daemonize-sweep shape, and `EBADF` is exactly what production gives that sweep. The
   knowingly-accepted divergence: a bubble close of a real pre-run handle reports `EBADF` where
@@ -2252,11 +2289,13 @@ later steps add, never rewrite.
   metadata ops, and the durability representation with its enforced monotonicity invariant (the
   synced/unsynced split crash faults will tear along). Everything not modeled is fenced — host
   isolation is an enforced invariant, not a convention. See the "In-memory deterministic filesystem"
-  section above; tested by the `TestDSTFS*` family, the durability white-box, and the cross-process
-  `TestDSTDiskReplay`. Caveats: no symlinks yet (a fenced follow-on; BSD-style `syscall.Flock`
-  advisory locking IS landed — see "flock" above), no ownership
-  model (`Chown` fenced; permission bits stored, not enforced), tree-file `Fd()` is virtual on Linux and only
-  selected syscall wrappers consume it, `Sys()` is nil.
+  section above. Modeled surfaces include Linux owner `rwx` DAC and `uid=7777, gid=7777` `Chown*`, populated
+  `*syscall.Stat_t` from `FileInfo.Sys()`, symbolic links across `os` and confined `os.Root`,
+  `(vfsmount, dentry)` mount trees with `SYS_MOUNT`, `SYS_UMOUNT2`, `/proc/self/mounts`, and
+  `mountinfo`, extended attributes (`*xattr`), `mknod`/`mknodat` (`S_IFIFO`, `S_IFSOCK`), per-process
+  virtual FD tables with multi-process shared open descriptions, `OPENAT`/`OPENAT2`/`O_PATH`,
+  `os.NewFile`, `(*os.File).SyscallConn()`, `DUP*`/`fcntl`, `/proc/self/fd`, and `syscall.Flock` +
+  OFD locks.
 
 - **I/O (deterministic pipes + the stdio stance). LANDED (third I/O feature).** `os.Pipe` under DST
   is an in-memory stream behind the `os.File` backend seam the disk feature built — Linux anonymous

@@ -24,7 +24,7 @@ func dstStatfsVal[T ~int32 | ~uint32 | ~int64](_ T, v int64) T {
 }
 
 func dstFDFstat(fd int, stat *syscall.Stat_t) (syscall.Errno, bool) {
-	entry, handled, errno := dstFDLookup(fd)
+	entry, handled, errno := dstFDLookupMode(fd, true)
 	if !handled || errno != 0 {
 		return errno, handled
 	}
@@ -34,9 +34,9 @@ func dstFDFstat(fd int, stat *syscall.Stat_t) (syscall.Errno, bool) {
 	var info FileInfo
 	var err error
 	if f, ok := entry.backend.(*dstFile); ok {
-		info, err = f.statOp(true)
+		info, err = f.statForState(nil, true)
 	} else {
-		info, err = entry.backend.(*dstProcFile).statOp(true)
+		info, err = entry.backend.(*dstProcFile).statForState(nil, true)
 	}
 	if errno := dstFDErr(err); errno != 0 {
 		return errno, true
@@ -176,7 +176,11 @@ func dstFillSuperblockStatfsLocked(buf *syscall.Statfs_t, host uint32, mnt *dstV
 
 func dstFillProcStatfsLocked(buf *syscall.Statfs_t, mnt *dstVFSMount) {
 	*buf = syscall.Statfs_t{}
-	buf.Type = dstStatfsVal(buf.Type, dstStatfsProcMagic)
+	magic := int64(dstStatfsProcMagic)
+	if mnt != nil && mnt.sb != nil && mnt.sb.magic != 0 {
+		magic = mnt.sb.magic
+	}
+	buf.Type = dstStatfsVal(buf.Type, magic)
 	buf.Bsize = dstStatfsVal(buf.Bsize, dstPageSize)
 	buf.Frsize = dstStatfsVal(buf.Frsize, dstPageSize)
 	buf.Namelen = dstStatfsVal(buf.Namelen, 255)
@@ -187,23 +191,6 @@ func dstFillProcStatfsLocked(buf *syscall.Statfs_t, mnt *dstVFSMount) {
 	buf.Flags = dstStatfsVal(buf.Flags, flags)
 }
 
-func dstProcPathExists(procAbs string) syscall.Errno {
-	trimmed := procAbs
-	for len(trimmed) > 0 && trimmed[len(trimmed)-1] == '/' {
-		trimmed = trimmed[:len(trimmed)-1]
-	}
-	if dstProcDirExists(trimmed) {
-		return 0
-	}
-	if dstProcLeafExists(trimmed) {
-		if len(trimmed) != len(procAbs) {
-			return syscall.ENOTDIR
-		}
-		return 0
-	}
-	return syscall.ENOENT
-}
-
 func dstStatfs(path string, buf *syscall.Statfs_t) (syscall.Errno, bool) {
 	dstCoarsePathDep(path, false)
 	dstDiskDelayPath(path)
@@ -212,18 +199,15 @@ func dstStatfs(path string, buf *syscall.Statfs_t) (syscall.Errno, bool) {
 		dstFS.mu.Lock()
 		defer dstFS.mu.Unlock()
 		dstFSRoll()
-		res, nameiErr := dstFSNameiHereFlagsLocked(path, dstLookupAssertFinalSlash|dstLookupAllowProc)
+		res, nameiErr := dstFSNameiHereFlagsLocked(path, dstLookupAssertFinalSlash|dstLookupAllowProc|dstLookupNoDentry)
 		if nameiErr != nil {
 			return nameiErr.(syscall.Errno)
 		}
 		if res.procAbs != "" {
-			if procErrno := dstProcPathExists(res.procAbs); procErrno != 0 {
-				return procErrno
-			}
 			if buf == nil {
 				return syscall.EFAULT
 			}
-			dstFillProcStatfsLocked(&kbuf, res.mnt)
+			dstFillProcStatfsLocked(&kbuf, res.procEntry.mnt)
 			return 0
 		}
 		node := res.node
@@ -249,7 +233,7 @@ func dstStatfs(path string, buf *syscall.Statfs_t) (syscall.Errno, bool) {
 }
 
 func dstFDFstatfs(fd int, buf *syscall.Statfs_t) (syscall.Errno, bool) {
-	entry, handled, errno := dstFDLookup(fd)
+	entry, handled, errno := dstFDLookupMode(fd, true)
 	if !handled || errno != 0 {
 		return errno, handled
 	}
@@ -279,19 +263,17 @@ func dstFDFstatfs(fd int, buf *syscall.Statfs_t) (syscall.Errno, bool) {
 		return 0, true
 	}
 	pf := entry.backend.(*dstProcFile)
-	if _, err := pf.statOp(true); err != nil {
+	pf.coarseStep(false, true)
+	dstCoarseRecord(dstCoarseNamespaceForHost(entry.host), false)
+	if err := pf.enterMount(); err != nil {
 		return dstFDErr(err), true
 	}
-	dstCoarseRecord(dstCoarseNamespaceForHost(entry.host), false)
 	if buf == nil {
+		pf.leaveMount()
 		return syscall.EFAULT, true
 	}
-	pf.mu.Lock()
-	mnt := pf.mnt
-	pf.mu.Unlock()
-	dstFS.mu.Lock()
-	dstFillProcStatfsLocked(&kbuf, mnt)
-	dstFS.mu.Unlock()
+	dstFillProcStatfsLocked(&kbuf, pf.mnt)
+	pf.leaveMount()
 	*buf = kbuf
 	return 0, true
 }

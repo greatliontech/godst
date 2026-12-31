@@ -7,6 +7,7 @@
 package os
 
 import (
+	"syscall"
 	"time"
 	_ "unsafe" // for go:linkname
 )
@@ -55,6 +56,10 @@ func dstChtimes(name string, atime, mtime time.Time) (bool, error) { return fals
 func dstNewPipe() (*File, *File, bool) { return nil, nil, false }
 
 func dstFD(file *file) int { return -1 }
+
+func dstNewFileFromFD(fdi int, name string) (*File, bool) { return nil, false }
+
+func dstSyscallConn(f *File) (syscall.RawConn, bool, error) { return nil, false, nil }
 
 func dstCloseFile(file *file) (bool, error) { return false, nil }
 

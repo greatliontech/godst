@@ -33,9 +33,10 @@ func dstHasProcResources(proc uint32) bool {
 	if !dstFSActive() {
 		return false
 	}
-	return dstHasOpenProcFiles(proc) ||
+	return dstHasProcFDs(proc) ||
+		dstHasOpenProcFiles(proc) ||
+		dstHasProcOpenPins(proc) ||
 		dstHasOpenProcRoots(proc) ||
-		dstFDHasFlockForProc(proc) ||
 		dstMMapHasMountOrFlockForProc(proc) ||
 		dstFSCwdHasMountRefForProc(proc) ||
 		dstFutexHasWaitersForProc(proc)
@@ -49,6 +50,7 @@ func dstApplyProcessTeardown(proc uint32) {
 	defer dstKernelSectionExit()
 	dstCloseProcFiles(proc)
 	dstReleaseProcFDs(proc)
+	dstReleaseProcOpenPins(proc)
 	dstMMapReleaseProc(proc)
 	dstFutexTeardownProc(proc)
 	dstApplyProcessStateTeardown(proc)

@@ -475,6 +475,9 @@ bufrecv:
 	}
 	recvOK = true
 	qp = chanbuf(c, c.recvx)
+	if dstBuild {
+		dstNoteChanBufSend()
+	}
 	if dstBuild && raceenabled {
 		dstRecordSyncAcquireID(uintptr(unsafe.Pointer(c)), uintptr(c.recvx)+1)
 		dstRecordSyncReleaseID(uintptr(unsafe.Pointer(c)), uintptr(c.recvx)+1)
@@ -504,6 +507,9 @@ bufsend:
 		asanread(cas.elem, c.elemtype.Size_)
 	}
 	typedmemmove(c.elemtype, chanbuf(c, c.sendx), cas.elem)
+	if dstBuild {
+		dstNoteChanBufSend()
+	}
 	if dstBuild && raceenabled {
 		dstRecordSyncAcquireID(uintptr(unsafe.Pointer(c)), uintptr(c.sendx)+1)
 		dstRecordSyncReleaseID(uintptr(unsafe.Pointer(c)), uintptr(c.sendx)+1)

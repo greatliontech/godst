@@ -22,6 +22,7 @@ import (
 const (
 	dstStatfsExt4Magic  = 0xef53     // EXT4_SUPER_MAGIC
 	dstStatfsProcMagic  = 0x9fa0     // PROC_SUPER_MAGIC
+	dstStatfsNsfsMagic  = 0x6e736673 // NSFS_MAGIC
 	dstStatfsTmpfsMagic = 0x01021994 // TMPFS_MAGIC
 
 	// Linux mount(2) flags (include/uapi/linux/mount.h).
@@ -221,8 +222,23 @@ func (disk *dstFSDisk) initMountsLocked() {
 	}
 	procMnt := dstNewVFSMountLocked(disk, procSB, nil, rootMnt, disk.rootDentry, "proc", "proc", dstMntNosuid|dstMntNodev|dstMntNoexec|dstMntRelatime)
 
+	nsSB := &dstSuperblock{
+		disk:     disk,
+		fstype:   "nsfs",
+		devMajor: 0,
+		devMinor: disk.allocSubDevMinorLocked(),
+		magic:    dstStatfsNsfsMagic,
+		isProc:   true,
+	}
+	nsMnt := &dstVFSMount{
+		sb:     nsSB,
+		source: "nsfs",
+		flags:  dstMntNosuid | dstMntNodev | dstMntNoexec | dstMntRelatime,
+	}
+
 	disk.rootMnt = rootMnt
 	disk.procMnt = procMnt
+	disk.nsMnt = nsMnt
 }
 
 func (mnt *dstVFSMount) isReadonlyLocked() bool {
@@ -515,10 +531,13 @@ func dstPathConnectedLocked(mnt *dstVFSMount, d *dstFSDentry) bool {
 // root (failing ENOENT when d.parent has escaped mnt.root via rename), and
 // crossing any mounts stacked over the resulting directory when followMount is
 // true.
-func dstFollowDotDotLocked(cur, ceiling dstPath, noMounts, followMount bool) (dstPath, syscall.Errno) {
+func dstFollowDotDotLocked(cur, ceiling dstPath, noMounts, followMount, beneath bool) (dstPath, syscall.Errno) {
 	if noMounts || cur.mnt == nil {
 		d := cur.dentry
 		if d == nil || d == ceiling.dentry || d.parent == nil {
+			if beneath {
+				return dstPath{}, syscall.EXDEV
+			}
 			return cur, 0
 		}
 		return dstPath{dentry: d.parent}, 0
@@ -526,6 +545,9 @@ func dstFollowDotDotLocked(cur, ceiling dstPath, noMounts, followMount bool) (ds
 	mnt, d := cur.mnt, cur.dentry
 	for {
 		if mnt == ceiling.mnt && d == ceiling.dentry {
+			if beneath {
+				return dstPath{}, syscall.EXDEV
+			}
 			break
 		}
 		if d != mnt.root {
@@ -536,6 +558,9 @@ func dstFollowDotDotLocked(cur, ceiling dstPath, noMounts, followMount bool) (ds
 			break
 		}
 		if mnt.parent == nil {
+			if beneath {
+				return dstPath{}, syscall.EXDEV
+			}
 			break
 		}
 		d = mnt.mountpoint
@@ -587,6 +612,58 @@ func dstFormatMountPathLocked(disk *dstFSDisk, p dstPath) (string, bool) {
 		b = append(b, rev[i]...)
 	}
 	return string(b), true
+}
+
+// dstFormatFDPathLocked formats p as Linux fs/d_path.c d_path renders
+// /proc/<pid>/fd/<n>: walking upward across parent mounts up to disk.rootMnt or
+// a detached mount root (mnt.parent == nil), preserving unlinked dentry names,
+// and appending " (deleted)" when p.dentry has been unlinked or its directory
+// removed. Caller holds dstFS.mu.
+func dstFormatFDPathLocked(disk *dstFSDisk, p dstPath) string {
+	if p.mnt == nil || p.dentry == nil {
+		return "/"
+	}
+	root := dstPath{mnt: disk.rootMnt, dentry: disk.rootDentry}
+	var revBuf [16]string
+	rev := revBuf[:0]
+	cur := p
+	for cur != root {
+		if cur.mnt != nil && cur.dentry == cur.mnt.root {
+			if cur.mnt.parent == nil || cur.mnt.mountpoint == nil {
+				break
+			}
+			cur = dstPath{mnt: cur.mnt.parent, dentry: cur.mnt.mountpoint}
+			continue
+		}
+		if cur.dentry == nil || cur.dentry.parent == nil {
+			break
+		}
+		rev = append(rev, cur.dentry.name)
+		cur = dstPath{mnt: cur.mnt, dentry: cur.dentry.parent}
+	}
+	deleted := p.dentry.isDeadLocked()
+	if len(rev) == 0 {
+		if deleted {
+			return "/ (deleted)"
+		}
+		return "/"
+	}
+	n := 0
+	for _, s := range rev {
+		n += 1 + len(s)
+	}
+	if deleted {
+		n += len(" (deleted)")
+	}
+	b := make([]byte, 0, n)
+	for i := len(rev) - 1; i >= 0; i-- {
+		b = append(b, '/')
+		b = append(b, rev[i]...)
+	}
+	if deleted {
+		b = append(b, " (deleted)"...)
+	}
+	return string(b)
 }
 
 func dstFormatSyntheticMountPointLocked(disk *dstFSDisk, mnt *dstVFSMount) (string, bool) {
@@ -1463,13 +1540,13 @@ func dstSysUmount2(target string, flags int) (syscall.Errno, bool) {
 	}
 	var mnt *dstVFSMount
 	if res.procAbs != "" {
-		if res.procAbs != "/proc" && res.procAbs != "/proc/" {
-			if procErrno := dstProcPathExists(res.procAbs); procErrno != 0 {
-				return procErrno, true
-			}
+		if res.procAbs != "/proc" {
 			return syscall.EINVAL, true
 		}
 		mnt = res.mnt
+		if mnt == nil || mnt.parent == nil || mnt.detached {
+			return syscall.EINVAL, true
+		}
 	} else {
 		if res.node == nil {
 			return syscall.ENOENT, true

@@ -197,6 +197,7 @@ func runFinqBlocks(fb *finBlock, frame unsafe.Pointer, framecap uintptr, onDrain
 			if invoked {
 				oldHost, oldProc, oldSlot, oldPid := gp.dstHost, gp.dstProc, gp.dstProcSlot, gp.dstPid
 				if onDrain && (st.pid > 0 || ownerHost != 0) {
+					dstFlushProcSlotDirtyStep(gp, st.slot)
 					gp.dstHost = ownerHost
 					gp.dstProc = st.proc
 					gp.dstProcSlot = st.slot
@@ -207,6 +208,9 @@ func runFinqBlocks(fb *finBlock, frame unsafe.Pointer, framecap uintptr, onDrain
 					}
 				}
 				reflectcall(nil, unsafe.Pointer(f.fn), frame, uint32(framesz), uint32(framesz), uint32(framesz), &regs)
+				if gp.dstProcSlot != oldSlot {
+					dstFlushProcSlotDirtyStep(gp, oldSlot)
+				}
 				gp.dstHost, gp.dstProc, gp.dstProcSlot, gp.dstPid = oldHost, oldProc, oldSlot, oldPid
 				executed++
 			}

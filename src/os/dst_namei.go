@@ -8,6 +8,7 @@ package os
 
 import (
 	"errors"
+	"internal/strconv"
 	"internal/stringslite"
 	"slices"
 	"syscall"
@@ -16,15 +17,16 @@ import (
 // Unified physical component-wise VFS lookup kernel (namei).
 //
 // Every path-resolving surface over a simulated host disk — unrooted os calls,
-// confined (*os.Root) walks, synthetic /proc overlay lookups, VFS sub-mount and
-// bind-mount traversals, white-box HostFS inspection, and per-file disk-fault
-// resolution — routes through dstNameiLocked so directory traversal, "." / ".."
-// evaluation across mount boundaries, trailing-slash assertions, confinement
-// ceilings, permission checks, and symlink expansion execute in one loop.
+// confined (*os.Root) walks, synthetic /proc overlay lookups, VFS sub-mount
+// and bind-mount traversals, openat2 RESOLVE_* constraints, white-box HostFS
+// inspection, and per-file disk-fault resolution routes through dstNameiLocked
+// so directory traversal, "." / ".." evaluation across mount boundaries,
+// trailing-slash assertions, confinement ceilings, permission checks, and
+// symlink expansion execute in one loop.
 
 var dstErrEmptyPath = errors.New("empty path")
 
-type dstLookupFlags uint16
+type dstLookupFlags uint32
 
 const (
 	// dstLookupAssertFinalSlash asserts that when the path ends in '/', an
@@ -94,6 +96,22 @@ const (
 	// identically to real execution while skipping dentry allocation,
 	// MNT_EXPIRE expiry clearing, and DPOR coarse dependency recording.
 	dstLookupProbe
+
+	// dstLookupPreflightEMFILE fails intermediate doInRoot directory opens with
+	// EMFILE when the calling process's virtual FD table is full.
+	dstLookupPreflightEMFILE
+
+	// dstLookupReadlink fences unmodeled intermediate /proc subpaths with
+	// dstErrUnsupportedFS during readlink walks.
+	dstLookupReadlink
+)
+
+const (
+	dstResolveNoXdev       uint8 = 0x01
+	dstResolveNoMagiclinks uint8 = 0x02
+	dstResolveNoSymlinks   uint8 = 0x04
+	dstResolveBeneath      uint8 = 0x08
+	dstResolveInRoot       uint8 = 0x10
 )
 
 const (
@@ -104,19 +122,22 @@ const (
 )
 
 type dstWalkFrame struct {
-	mnt    *dstVFSMount // nil when dstLookupNoMounts or isProc
-	dentry *dstFSDentry // nil when dstLookupNoDentry or isProc
-	node   *dstFSNode   // nil when isProc
-	name   string
-	isProc bool
+	mnt       *dstVFSMount // nil when dstLookupNoMounts
+	dentry    *dstFSDentry // nil when dstLookupNoDentry or isProc
+	node      *dstFSNode   // nil when isProc
+	name      string
+	procEntry dstProcEntry
+	isProc    bool
 }
 
 type dstNameiReq struct {
 	disk        *dstFSDisk
-	start       dstPath // starting (mnt, dentry) for relative lookups (zero = (disk.rootMnt, disk.rootDentry))
-	rootCeiling dstPath // zero (dentry == nil) = unconfined; non-zero = os.Root confinement
+	start       dstPath      // starting (mnt, dentry) for relative lookups (zero = (disk.rootMnt, disk.rootDentry))
+	startProc   *dstProcFile // non-nil when starting dirfd is an open /proc directory
+	rootCeiling dstPath      // zero when unconfined, non-zero under os.Root confinement
 	maxSymlinks int
 	flags       dstLookupFlags
+	resolve     uint8
 	createPerm  FileMode
 }
 
@@ -128,7 +149,8 @@ type dstNameiRes struct {
 	mnt                *dstVFSMount
 	node               *dstFSNode
 	nodeDentry         *dstFSDentry
-	procAbs            string // non-empty ("/proc" or "/proc/...") when dstLookupAllowProc resolved inside procfs
+	procAbs            string        // non-empty when dstLookupAllowProc resolved inside procfs or nsfs
+	procEntry          *dstProcEntry // resolved entry when procAbs != "" (nil only on missing slashed LAST_NORM O_CREAT/mknod)
 	trailingSlash      bool
 	finalDot           bool // true iff resolution terminated at a "." component
 	lastNorm           bool // true iff resolution terminated at a normal directory entry component (Linux LAST_NORM)
@@ -157,11 +179,19 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 	noFollow := req.flags&dstLookupNoFollow != 0
 	noFollowFinalSlash := req.flags&dstLookupNoFollowFinalSlash != 0
 	preflight := req.flags&dstLookupDoInRootPreflight != 0
+	preflightEMFILE := req.flags&dstLookupPreflightEMFILE != 0
+	readlink := req.flags&dstLookupReadlink != 0
 	noMounts := req.flags&dstLookupNoMounts != 0
 	noTerminalMount := req.flags&dstLookupNoTerminalMount != 0
 	mountpointLookup := req.flags&dstLookupMountpoint != 0
 	keepExpiry := req.flags&(dstLookupUmount|dstLookupBypassDAC|dstLookupProbe) != 0
 	confined := req.rootCeiling.dentry != nil
+
+	noXdev := req.resolve&dstResolveNoXdev != 0
+	noSymlinks := req.resolve&dstResolveNoSymlinks != 0
+	noMagiclinks := noSymlinks || req.resolve&dstResolveNoMagiclinks != 0
+	beneath := req.resolve&dstResolveBeneath != 0
+	inRoot := req.resolve&dstResolveInRoot != 0
 
 	checkPerm := func(n *dstFSNode, want FileMode) syscall.Errno {
 		if probe {
@@ -199,12 +229,69 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 	}
 
 	var (
-		partsBuf    [16]string
-		stackBuf    [16]dstWalkFrame
-		parts       []string
-		endsInSlash bool
-		stack       []dstWalkFrame
+		partsBuf     [16]string
+		stackBuf     [16]dstWalkFrame
+		parts        []string
+		endsInSlash  bool
+		stack        []dstWalkFrame
+		startMnt     *dstVFSMount
+		procStartIdx = -1
+		minProcDepth = 0
 	)
+
+	initProcStackFromFile := func(procMnt *dstVFSMount, pf *dstProcFile) {
+		if !noMounts && procMnt != nil {
+			procMnt.touchLookupLocked(keepExpiry)
+		}
+		if procMnt == nil || procMnt.detached || procMnt.parent == nil || procMnt.mountpoint == nil {
+			stack = stackBuf[:0]
+			procStartIdx = 0
+		} else {
+			stack = append(stackBuf[:0], makeFrame(procMnt.parent, procMnt.mountpoint, procMnt.mountpoint.name))
+			procStartIdx = 1
+		}
+		rootEntry := dstProcStaticDirEntry(procMnt, "/proc")
+		stack = append(stack, dstWalkFrame{mnt: procMnt, isProc: true, name: "proc", procEntry: rootEntry})
+		switch pf.entryKind {
+		case dstProcEntryStaticDir:
+			rest := pf.canonicalPath[len("/proc"):]
+			prefixLen := len("/proc")
+			for len(rest) > 0 {
+				rest = rest[1:]
+				slash := stringslite.IndexByte(rest, '/')
+				seg := rest
+				if slash >= 0 {
+					seg = rest[:slash]
+					rest = rest[slash:]
+				} else {
+					rest = ""
+				}
+				prefixLen += 1 + len(seg)
+				subPath := pf.canonicalPath[:prefixLen]
+				stack = append(stack, dstWalkFrame{mnt: procMnt, isProc: true, name: seg, procEntry: dstProcStaticDirEntry(procMnt, subPath)})
+			}
+		case dstProcEntryTaskDir:
+			taskEntry := dstProcEntryFromFile(pf)
+			taskEntry.mnt = procMnt
+			stack = append(stack, dstWalkFrame{mnt: procMnt, isProc: true, name: strconv.Itoa(pf.fdDirPID), procEntry: taskEntry})
+		case dstProcEntryFDDir, dstProcEntryNSDir:
+			taskEntry := dstProcTaskDirEntry(procMnt, pf.fdDirPID, pf.fdDirHost, pf.fdDirProc, pf.taskStart)
+			leafName := "fd"
+			if pf.entryKind == dstProcEntryNSDir {
+				leafName = "ns"
+			}
+			leafEntry := dstProcEntryFromFile(pf)
+			leafEntry.mnt = procMnt
+			stack = append(stack,
+				dstWalkFrame{mnt: procMnt, isProc: true, name: strconv.Itoa(pf.fdDirPID), procEntry: taskEntry},
+				dstWalkFrame{mnt: procMnt, isProc: true, name: leafName, procEntry: leafEntry},
+			)
+		}
+		if !probe && pf.fdDirPID > 0 {
+			_ = dstProcObserveTaskAlive(req.disk.host, pf.fdDirPID, pf.fdDirProc)
+		}
+	}
+
 	if confined {
 		var err error
 		parts, endsInSlash, err = dstSplitPathInRootJoinInto(name, nil, nil, partsBuf[:0])
@@ -213,6 +300,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 		}
 		ceil := req.rootCeiling
 		stack = append(stackBuf[:0], makeFrame(ceil.mnt, ceil.dentry, ceil.dentry.name))
+		startMnt = ceil.mnt
 	} else {
 		if stringslite.IndexByte(name, 0) >= 0 {
 			return dstNameiRes{}, syscall.EINVAL
@@ -221,11 +309,23 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 			return dstNameiRes{}, syscall.ENOENT
 		}
 		parts, endsInSlash = dstFSComponentsInto(name, partsBuf[:0])
-		start := req.start
-		if name[0] == '/' || start.dentry == nil {
-			start = rootPath
+		if req.startProc != nil && (name[0] != '/' || inRoot) {
+			initProcStackFromFile(req.start.mnt, req.startProc)
+			startMnt = stack[procStartIdx].mnt
+			if beneath || inRoot {
+				minProcDepth = len(stack) - procStartIdx
+			}
+		} else {
+			start := req.start
+			if (name[0] == '/' && !inRoot) || start.dentry == nil {
+				start = rootPath
+			}
+			if (inRoot || beneath) && start.dentry != nil {
+				rootPath = start
+			}
+			stack = append(stackBuf[:0], makeFrame(start.mnt, start.dentry, start.dentry.name))
+			startMnt = start.mnt
 		}
-		stack = append(stackBuf[:0], makeFrame(start.mnt, start.dentry, start.dentry.name))
 	}
 
 	outDentry := func(d *dstFSDentry) *dstFSDentry {
@@ -294,10 +394,14 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 	steps := 0
 	restarts := 0
 	symlinks := 0
-	procInvalid := false
-	procStartIdx := -1
 
 	expandTarget := func(target string, idx int, last bool) error {
+		if noSymlinks {
+			return wrapCreateWhole(syscall.ELOOP)
+		}
+		if beneath && len(target) > 0 && target[0] == '/' {
+			return wrapCreateWhole(syscall.EXDEV)
+		}
 		symlinks++
 		if symlinks > req.maxSymlinks {
 			return wrapCreateWhole(syscall.ELOOP)
@@ -318,7 +422,10 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 		if last && subSlash {
 			endsInSlash = true
 		}
-		if target[0] == '/' {
+		if len(target) > 0 && target[0] == '/' {
+			if noXdev && rootPath.mnt != startMnt {
+				return wrapCreateWhole(syscall.EXDEV)
+			}
 			stack = append(stack[:0], makeFrame(rootPath.mnt, rootPath.dentry, rootPath.dentry.name))
 			procStartIdx = -1
 		}
@@ -359,64 +466,6 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 			}
 			return failAt(cur.mnt, cur.isProc, syscall.EINVAL)
 		}
-		if preflight && last && !endsInSlash && part != ".." {
-			return dstNameiRes{mnt: cur.mnt, touchedDiskSymlink: touchedDiskSymlink}, nil
-		}
-
-		if cur.isProc {
-			procFrames := stack[procStartIdx:]
-			if procInvalid {
-				stack = append(stack, dstWalkFrame{isProc: true, name: part})
-				i++
-				continue
-			}
-			switch part {
-			case ".":
-				if dstProcFramesIsLeaf(procFrames) {
-					procInvalid = true
-					stack = append(stack, dstWalkFrame{isProc: true, name: "."})
-				}
-				i++
-				continue
-			case "..":
-				if len(procFrames) > 1 {
-					procInvalid = true
-					stack = append(stack, dstWalkFrame{isProc: true, name: ".."})
-					i++
-					continue
-				}
-				// len(procFrames) == 1 (".../proc/.."): exits the proc mount point
-				// back to its parent mount via the standard ".." branch below.
-			case "mounts":
-				if len(procFrames) == 1 && (!last || (!endsInSlash && !noFollow) || (endsInSlash && !noFollowFinalSlash)) {
-					if err := expandTarget("self/mounts", i, last); err != nil {
-						return failAt(procFrames[0].mnt, true, err)
-					}
-					if !confined {
-						i = 0
-					}
-					continue
-				}
-				stack = append(stack, dstWalkFrame{isProc: true, name: part})
-				i++
-				continue
-			case "self", "thread-self":
-				if len(procFrames) == 1 && (!last || (!endsInSlash && !noFollow) || (endsInSlash && !noFollowFinalSlash)) {
-					symlinks++
-					if symlinks > req.maxSymlinks {
-						return failAt(procFrames[0].mnt, true, wrapCreateWhole(syscall.ELOOP))
-					}
-				}
-				stack = append(stack, dstWalkFrame{isProc: true, name: part})
-				i++
-				continue
-			default:
-				stack = append(stack, dstWalkFrame{isProc: true, name: part})
-				i++
-				continue
-			}
-		}
-
 		if part == ".." && confined {
 			restarts++
 			end := i + 1
@@ -433,9 +482,201 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 			}
 			i = 0
 			stack = stack[:1]
-			procInvalid = false
 			procStartIdx = -1
 			continue
+		}
+		if preflightEMFILE && !last {
+			return failAt(cur.mnt, cur.isProc, syscall.EMFILE)
+		}
+		if preflight && last && !endsInSlash {
+			return dstNameiRes{mnt: cur.mnt, procAbs: cur.procEntry.canonicalPath, touchedDiskSymlink: touchedDiskSymlink}, nil
+		}
+
+		shouldFollow := !last || (!endsInSlash && !noFollow) || (endsInSlash && !noFollowFinalSlash)
+
+		if cur.isProc {
+			procFrames := stack[procStartIdx:]
+			procMnt := procFrames[0].mnt
+			if errno := dstProcMayLookupLocked(cur.procEntry, probe); errno != 0 {
+				return failAt(procMnt, true, errno)
+			}
+			switch part {
+			case ".":
+				i++
+				continue
+			case "..":
+				if beneath && minProcDepth > 0 && len(procFrames) <= minProcDepth {
+					return failAt(procMnt, true, syscall.EXDEV)
+				}
+				if inRoot && minProcDepth > 0 && len(procFrames) <= minProcDepth {
+					i++
+					continue
+				}
+				if len(procFrames) > 1 {
+					stack = stack[:len(stack)-1]
+					i++
+					continue
+				}
+				// len(procFrames) == 1 (".../proc/.."): exits the proc mount point
+				// back to its parent mount via the standard ".." branch below.
+			default:
+				needFDLinkTarget := readlink || (confined && shouldFollow)
+				child, magicTarget, fdTarget, isMagicLink, modeledShape, stepErrno := dstProcLookupChildLocked(req.disk, procMnt, cur.procEntry, part, probe, needFDLinkTarget)
+				if stepErrno != 0 {
+					if last && endsInSlash && noFollowFinalSlash && allowProc {
+						return dstNameiRes{
+							mnt:                procMnt,
+							procAbs:            cur.procEntry.canonicalPath + "/" + part + "/",
+							trailingSlash:      true,
+							lastNorm:           true,
+							touchedDiskSymlink: touchedDiskSymlink,
+						}, nil
+					}
+					if stepErrno == syscall.ENOENT && (!allowProc || (readlink && !modeledShape)) {
+						return failAt(procMnt, true, dstErrUnsupportedFS)
+					}
+					return failAt(procMnt, true, stepErrno)
+				}
+				if child.kind == dstProcEntrySymlink && shouldFollow {
+					if !isMagicLink || confined {
+						if err := expandTarget(child.linkTarget, i, last); err != nil {
+							return failAt(procMnt, true, err)
+						}
+						if !confined {
+							i = 0
+						}
+						continue
+					}
+					symlinks++
+					if symlinks > req.maxSymlinks || noMagiclinks {
+						return failAt(procMnt, true, syscall.ELOOP)
+					}
+					if beneath || inRoot {
+						return failAt(procMnt, true, syscall.EXDEV)
+					}
+					if fdTarget == nil {
+						if noXdev && magicTarget.mnt != startMnt {
+							return failAt(magicTarget.mnt, true, syscall.EXDEV)
+						}
+						if !last || (assertFinalSlash && endsInSlash) {
+							return failAt(magicTarget.mnt, true, syscall.ENOTDIR)
+						}
+						if !allowProc {
+							return failAt(magicTarget.mnt, true, dstErrUnsupportedFS)
+						}
+						entryCopy := magicTarget
+						return dstNameiRes{
+							mnt:                magicTarget.mnt,
+							procAbs:            magicTarget.canonicalPath,
+							procEntry:          &entryCopy,
+							trailingSlash:      endsInSlash,
+							lastNorm:           true,
+							touchedDiskSymlink: touchedDiskSymlink,
+						}, nil
+					}
+					switch target := fdTarget.(type) {
+					case *dstFile:
+						targetMnt, targetDentry, targetNode := target.mnt, target.dentry, target.node
+						if noXdev && targetMnt != startMnt {
+							return failAt(targetMnt, false, syscall.EXDEV)
+						}
+						if !noMounts {
+							if errno := checkConnected(targetMnt, last && mountpointLookup); errno != 0 {
+								return failAt(targetMnt, false, errno)
+							}
+							targetMnt.touchLookupLocked(keepExpiry)
+						}
+						if !last {
+							if !targetNode.isDir {
+								return failAt(targetMnt, false, syscall.ENOTDIR)
+							}
+							frameName := "/"
+							if targetDentry != nil {
+								frameName = targetDentry.name
+							}
+							stack = append(stack[:0], dstWalkFrame{
+								mnt:    targetMnt,
+								dentry: targetDentry,
+								node:   targetNode,
+								name:   frameName,
+							})
+							procStartIdx = -1
+							i++
+							continue
+						}
+						if assertFinalSlash && endsInSlash && !targetNode.isDir {
+							return failAt(targetMnt, false, syscall.ENOTDIR)
+						}
+						baseName := "/"
+						if targetDentry != nil {
+							baseName = targetDentry.name
+						}
+						return dstNameiRes{
+							base:               baseName,
+							mnt:                targetMnt,
+							node:               targetNode,
+							nodeDentry:         outDentry(targetDentry),
+							trailingSlash:      endsInSlash,
+							lastNorm:           false,
+							touchedDiskSymlink: touchedDiskSymlink,
+						}, nil
+					case *dstProcFile:
+						targetMnt := target.mnt
+						if noXdev && targetMnt != startMnt {
+							return failAt(targetMnt, true, syscall.EXDEV)
+						}
+						if !noMounts && targetMnt != nil {
+							targetMnt.touchLookupLocked(keepExpiry)
+						}
+						if !last {
+							if !target.isDir {
+								return failAt(targetMnt, true, syscall.ENOTDIR)
+							}
+							initProcStackFromFile(targetMnt, target)
+							i++
+							continue
+						}
+						if assertFinalSlash && endsInSlash && !target.isDir {
+							return failAt(targetMnt, true, syscall.ENOTDIR)
+						}
+						if !allowProc {
+							return failAt(targetMnt, true, dstErrUnsupportedFS)
+						}
+						jumpedEntry := dstProcEntryFromFile(target)
+						return dstNameiRes{
+							mnt:                targetMnt,
+							procAbs:            target.canonicalPath,
+							procEntry:          &jumpedEntry,
+							trailingSlash:      endsInSlash,
+							lastNorm:           false,
+							touchedDiskSymlink: touchedDiskSymlink,
+						}, nil
+					}
+				}
+				if !last {
+					if !child.mode.IsDir() {
+						return failAt(child.mnt, true, syscall.ENOTDIR)
+					}
+					stack = append(stack, dstWalkFrame{mnt: child.mnt, isProc: true, name: part, procEntry: child})
+					i++
+					continue
+				}
+				if assertFinalSlash && endsInSlash && !child.mode.IsDir() {
+					return failAt(child.mnt, true, syscall.ENOTDIR)
+				}
+				if !allowProc {
+					return failAt(child.mnt, true, dstErrUnsupportedFS)
+				}
+				entryCopy := child
+				return dstNameiRes{
+					mnt:                child.mnt,
+					procAbs:            child.canonicalPath,
+					procEntry:          &entryCopy,
+					trailingSlash:      endsInSlash,
+					lastNorm:           true,
+					touchedDiskSymlink: touchedDiskSymlink,
+				}, nil
+			}
 		}
 
 		if !noMounts && cur.mnt != nil && !cur.isProc {
@@ -475,13 +716,21 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 				return terminalDir(false)
 			}
 			if cur.isProc {
+				if procStartIdx == 0 {
+					i++
+					continue
+				}
 				stack = stack[:len(stack)-1]
 				procStartIdx = -1
 				top := stack[len(stack)-1]
 				if !noMounts && !confined && top.mnt != nil && top.dentry != nil {
 					if followed := dstFollowMountLocked(dstPath{mnt: top.mnt, dentry: top.dentry}); followed.mnt != top.mnt {
 						stack[len(stack)-1] = makeFrame(followed.mnt, followed.dentry, top.name)
+						top = stack[len(stack)-1]
 					}
+				}
+				if noXdev && top.mnt != startMnt {
+					return failAt(top.mnt, false, syscall.EXDEV)
 				}
 			} else if cur.dentry == nil {
 				k := len(stack) - 2
@@ -496,12 +745,19 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 				if !noMounts && top.mnt != nil && top.dentry != nil {
 					if followed := dstFollowMountLocked(dstPath{mnt: top.mnt, dentry: top.dentry}); followed.mnt != top.mnt {
 						stack[len(stack)-1] = makeFrame(followed.mnt, followed.dentry, top.name)
+						top = stack[len(stack)-1]
 					}
 				}
+				if noXdev && top.mnt != startMnt {
+					return failAt(top.mnt, false, syscall.EXDEV)
+				}
 			} else {
-				next, stepErrno := dstFollowDotDotLocked(dstPath{mnt: cur.mnt, dentry: cur.dentry}, rootPath, noMounts, !noMounts)
+				next, stepErrno := dstFollowDotDotLocked(dstPath{mnt: cur.mnt, dentry: cur.dentry}, rootPath, noMounts, !noMounts, beneath)
 				if stepErrno != 0 {
 					return failAt(cur.mnt, false, stepErrno)
+				}
+				if noXdev && next.mnt != startMnt {
+					return failAt(next.mnt, false, syscall.EXDEV)
 				}
 				stack = append(stack[:0], makeFrame(next.mnt, next.dentry, next.dentry.name))
 			}
@@ -522,12 +778,18 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 				if createDirs {
 					return failAt(procChildMnt, true, &PathError{Op: "mkdirat", Path: name, Err: dstErrUnsupportedFS})
 				}
+				if noXdev && procChildMnt != startMnt {
+					return failAt(procChildMnt, true, syscall.EXDEV)
+				}
 				if !noMounts && procChildMnt != nil {
 					procChildMnt.touchLookupLocked(keepExpiry)
 				}
-				procInvalid = false
+				rootEntry, rootErrno := dstProcRootEntry(procChildMnt)
+				if rootErrno != 0 {
+					return failAt(procChildMnt, true, rootErrno)
+				}
 				procStartIdx = len(stack)
-				stack = append(stack, dstWalkFrame{mnt: procChildMnt, isProc: true, name: "proc"})
+				stack = append(stack, dstWalkFrame{mnt: procChildMnt, isProc: true, name: "proc", procEntry: rootEntry})
 				i++
 				continue
 			}
@@ -541,6 +803,9 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 				if last && noTerminalMount && !createDirs {
 					isMP = req.disk.isLocalMountpointLocked(cur.dentry, part)
 				} else if mounted := cur.mnt.topChildAtLocked(cur.dentry, part); mounted != nil && !mounted.sb.isProc {
+					if noXdev && mounted != startMnt {
+						return failAt(mounted, false, syscall.EXDEV)
+					}
 					allowTermMP := last && mountpointLookup
 					if errno := checkConnected(mounted, allowTermMP); errno != 0 {
 						if createDirs {
@@ -569,16 +834,14 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 						maxSymlinks: req.maxSymlinks,
 						flags:       dstLookupAssertFinalSlash | dstLookupAllowProc | (req.flags & (dstLookupBypassDAC | dstLookupProbe | dstLookupNoDentry | dstLookupNoProc | dstLookupNoMounts)),
 					})
+					var procIsDir bool
 					if statErr == nil && statRes.procAbs != "" {
-						_, _, procErrno := dstProcStatDataAbs(statRes.procAbs)
-						if procErrno != 0 {
-							statErr = procErrno
-						}
+						procIsDir = statRes.procEntry.mode.IsDir()
 					} else if statErr == nil && statRes.node == nil {
 						statErr = syscall.ENOENT
 					}
 					switch {
-					case statErr == nil && statRes.node != nil && statRes.node.isDir:
+					case statErr == nil && ((statRes.node != nil && statRes.node.isDir) || procIsDir):
 						return dstNameiRes{
 							parentMnt:          cur.mnt,
 							parentDentry:       outDentry(cur.dentry),
@@ -603,7 +866,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 						}
 					}
 				}
-				if createDirs || !last || (!endsInSlash && !noFollow) || (endsInSlash && !noFollowFinalSlash) {
+				if createDirs || shouldFollow {
 					if !child.isEphemeralSB() {
 						touchedDiskSymlink = true
 					}
@@ -611,9 +874,6 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 						dstCoarseNodeRecord(child, false)
 					}
 					target := child.symlinkTarget
-					if !confined && len(target) > 0 && target[0] == '/' {
-						procInvalid = false
-					}
 					if err := expandTarget(target, i, last); err != nil {
 						return failAt(stepMnt, false, err)
 					}
@@ -705,18 +965,22 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 			i++
 		}
 	}
-	if stack[len(stack)-1].isProc {
-		procFrames := stack[procStartIdx:]
+	if top := stack[len(stack)-1]; top.isProc {
 		if !allowProc {
-			return failAt(procFrames[0].mnt, true, dstErrUnsupportedFS)
+			return failAt(top.mnt, true, dstErrUnsupportedFS)
 		}
-		lastPart := parts[len(parts)-1]
+		lastPart := ""
+		if len(parts) > 0 {
+			lastPart = parts[len(parts)-1]
+		}
+		entryCopy := top.procEntry
 		return dstNameiRes{
-			mnt:                procFrames[0].mnt,
-			procAbs:            dstFormatProcFrames(procFrames, endsInSlash),
+			mnt:                top.mnt,
+			procAbs:            top.procEntry.canonicalPath,
+			procEntry:          &entryCopy,
 			trailingSlash:      endsInSlash,
 			finalDot:           lastPart == ".",
-			lastNorm:           lastPart != "." && lastPart != "..",
+			lastNorm:           lastPart != "" && lastPart != "." && lastPart != "..",
 			touchedDiskSymlink: touchedDiskSymlink,
 		}, nil
 	}
@@ -769,38 +1033,6 @@ func dstSplitPathInRootJoinInto(s string, prefix, suffix, dst []string) (parts [
 	}
 	parts = append(parts, suffix...)
 	return parts, endsInSlash, nil
-}
-
-func dstProcFramesIsLeaf(frames []dstWalkFrame) bool {
-	if len(frames) == 3 && frames[0].name == "proc" {
-		switch frames[2].name {
-		case "stat", "mounts", "mountinfo":
-			return true
-		}
-	}
-	if len(frames) == 5 && frames[0].name == "proc" && frames[1].name == "sys" && frames[2].name == "kernel" && frames[3].name == "random" && frames[4].name == "boot_id" {
-		return true
-	}
-	return len(frames) == 4 && frames[0].name == "proc" && frames[1].name == "self" && frames[2].name == "ns" && frames[3].name == "pid"
-}
-
-func dstFormatProcFrames(frames []dstWalkFrame, trailingSlash bool) string {
-	n := 0
-	for _, f := range frames {
-		n += 1 + len(f.name)
-	}
-	if trailingSlash {
-		n++
-	}
-	b := make([]byte, 0, n)
-	for _, f := range frames {
-		b = append(b, '/')
-		b = append(b, f.name...)
-	}
-	if trailingSlash {
-		b = append(b, '/')
-	}
-	return string(b)
 }
 
 func dstFSComponentsInto(name string, dst []string) (comps []string, trailingSlash bool) {

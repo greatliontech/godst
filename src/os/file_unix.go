@@ -109,6 +109,11 @@ func newFileFromNewFile(fd uintptr, name string) *File {
 	if fdi < 0 {
 		return nil
 	}
+	if dstSimEnabled {
+		if f, handled := dstNewFileFromFD(fdi, name); handled {
+			return f
+		}
+	}
 
 	flags, err := unix.Fcntl(fdi, syscall.F_GETFL, 0)
 	if err != nil {

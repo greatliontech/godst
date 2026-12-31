@@ -24,7 +24,6 @@ func dstFDFlock(fd int, how int) (syscall.Errno, bool) {
 	if op != syscall.LOCK_SH && op != syscall.LOCK_EX && op != syscall.LOCK_UN {
 		return syscall.EINVAL, true
 	}
-	owner := dstFlockOwner{host: entry.host, proc: entry.proc, fd: fd}
 	nonblock := how&syscall.LOCK_NB != 0
 	exclusive := op == syscall.LOCK_EX
 	// Coarse DPOR dependency (runtime.dstCoarseDep): flock is THE
@@ -50,23 +49,23 @@ func dstFDFlock(fd int, how int) (syscall.Errno, bool) {
 		return dstFDErr(err), true
 	}
 	node := file.node
-	if node == nil {
+	if node == nil || (op != syscall.LOCK_UN && !file.rd && !file.wr) {
 		file.leave()
 		return syscall.EBADF, true
 	}
-	file.refs++
+	file.pinOpenLocked(entry.proc)
 	file.leave()
-	defer file.unpinOpen()
+	defer file.unpinOpen(entry.proc)
 	for {
 		if err := file.enter(); err != nil {
 			if !file.flockClosedInRun() {
 				return dstFDErr(err), true // a leaked dead-run handle stays refused
 			}
-			// The fd was closed elsewhere while we were blocked. Linux keeps
-			// the wait alive on the pinned open file description and GRANTS
-			// when the lock becomes available; defer file.unpinOpen() releases
-			// the grant via finishReleaseLocked once the last fdget and
-			// MAP_SHARED reference drops.
+			// All FD slots for this description were closed elsewhere while we
+			// were blocked. Linux keeps the wait alive on the pinned open file
+			// description and grants the lock when it becomes available. The
+			// deferred file.unpinOpen() releases the grant via finishReleaseLocked
+			// once the last fdget and MAP_SHARED reference drops.
 			dstFS.mu.Lock()
 			if file.mntReleased {
 				dstFS.mu.Unlock()
@@ -78,25 +77,25 @@ func dstFDFlock(fd int, how int) (syscall.Errno, bool) {
 			}
 			if op == syscall.LOCK_UN {
 				dstMMapRegistry.mu.Lock()
-				dstStorePendingLocksLocked(file, node, true, dstFlockOwner{}, false, false, false)
+				dstStorePendingLocksLocked(file, node, true, false, false, false)
 				dstMMapRegistry.mu.Unlock()
-				node.flock.unlockNode(node, owner)
+				node.flock.unlockNode(node, file)
 				dstFS.mu.Unlock()
 				return 0, true
 			}
-			node.flock.removeForConversionNode(node, owner, exclusive)
-			if node.flock.canLock(owner, exclusive) {
-				node.flock.lock(owner, exclusive)
+			node.flock.removeForConversionNode(node, file, exclusive)
+			if node.flock.canLock(file, exclusive) {
+				node.flock.lock(file, exclusive)
 				dstMMapRegistry.mu.Lock()
-				dstStorePendingLocksLocked(file, node, true, owner, true, false, false)
+				dstStorePendingLocksLocked(file, node, true, true, false, false)
 				dstMMapRegistry.mu.Unlock()
 				dstKernelRaceAcquire(unsafe.Pointer(&node.flock.raceSync))
 				dstFS.mu.Unlock()
 				return 0, true
 			}
-			if _, stillHeld := node.flock.holders[owner]; !stillHeld {
+			if !node.flock.hasOwner(file) {
 				dstMMapRegistry.mu.Lock()
-				dstStorePendingLocksLocked(file, node, true, dstFlockOwner{}, false, false, false)
+				dstStorePendingLocksLocked(file, node, true, false, false, false)
 				dstMMapRegistry.mu.Unlock()
 			}
 			if nonblock {
@@ -113,19 +112,19 @@ func dstFDFlock(fd int, how int) (syscall.Errno, bool) {
 			continue
 		}
 		if op == syscall.LOCK_UN {
-			node.flock.unlockNode(node, owner)
+			node.flock.unlockNode(node, file)
 			file.leave()
 			return 0, true
 		}
-		// Linux (fs/locks.c flock_lock_inode) removes the caller's existing
+		// Linux (fs/locks.c flock_lock_inode) removes the description's existing
 		// holding of the OTHER type before scanning for conflicts, all under one
 		// spinlock: a conversion is atomic when it succeeds, and a FAILED
 		// nonblocking conversion has already lost the old lock — EWOULDBLOCK
-		// leaves the caller holding nothing. Retaining the old lock across a
+		// leaves the description holding nothing. Retaining the old lock across a
 		// failed conversion would keep executions no real kernel produces.
-		node.flock.removeForConversionNode(node, owner, exclusive)
-		if node.flock.canLock(owner, exclusive) {
-			node.flock.lock(owner, exclusive)
+		node.flock.removeForConversionNode(node, file, exclusive)
+		if node.flock.canLock(file, exclusive) {
+			node.flock.lock(file, exclusive)
 			dstKernelRaceAcquire(unsafe.Pointer(&node.flock.raceSync))
 			file.leave()
 			return 0, true
@@ -154,12 +153,12 @@ func (d *dstFile) flockClosedInRun() bool {
 }
 
 // dstFlockPending records advisory locks (BSD flock and/or OFD byte-range
-// locks) whose descriptor closed while shared mappings taken through the
-// description were still live, released at the last unmap.
+// locks) whose open file description closed all of its descriptors while shared
+// mappings taken through the description were still live, released at the last
+// unmap.
 type dstFlockPending struct {
 	node     *dstFSNode
 	file     *dstFile
-	owner    dstFlockOwner
 	hasFlock bool
 	hasOFD   bool
 }
@@ -167,7 +166,7 @@ type dstFlockPending struct {
 // dstStorePendingLocksLocked updates file.flockPending while preserving the
 // sibling lock family's pending state. Caller holds dstFS.mu and
 // dstMMapRegistry.mu.
-func dstStorePendingLocksLocked(file *dstFile, node *dstFSNode, setFlock bool, owner dstFlockOwner, hasFlock bool, setOFD bool, hasOFD bool) {
+func dstStorePendingLocksLocked(file *dstFile, node *dstFSNode, setFlock, hasFlock, setOFD, hasOFD bool) {
 	var next dstFlockPending
 	if prev := file.flockPending.Load(); prev != nil {
 		next = *prev
@@ -176,11 +175,6 @@ func dstStorePendingLocksLocked(file *dstFile, node *dstFSNode, setFlock bool, o
 	next.file = file
 	if setFlock {
 		next.hasFlock = hasFlock
-		if hasFlock {
-			next.owner = owner
-		} else {
-			next.owner = dstFlockOwner{}
-		}
 	}
 	if setOFD {
 		next.hasOFD = hasOFD
@@ -192,46 +186,8 @@ func dstStorePendingLocksLocked(file *dstFile, node *dstFSNode, setFlock bool, o
 	file.flockPending.Store(&next)
 }
 
-func dstFlockReleaseFD(entry dstFDEntry, fd int) {
-	file, ok := entry.backend.(*dstFile)
-	if !ok {
-		return
-	}
-	owner := dstFlockOwner{host: entry.host, proc: entry.proc, fd: fd}
-	// Linux releases both BSD flocks and OFD byte-range locks with the open
-	// file description's LAST reference, and every shared mapping taken through
-	// the description holds one: a close under live mappings keeps the locks
-	// until the last of them is unmapped (an exiting process drops both).
-	// Acquire dstFS.mu before dstMMapRegistry.mu (the canonical lock order
-	// shared with dstFDMmap and dstMunmapLocked) so an unmap racing this close
-	// cannot deadlock or slip between the live-mapping count and flockPending.
-	file.mu.Lock()
-	node := file.node
-	epochOk := dstFSActive() && file.epoch == dstFSEpoch()
-	file.mu.Unlock()
-	if node == nil || !epochOk {
-		return
-	}
-	dstFS.mu.Lock()
-	defer dstFS.mu.Unlock()
-	_, heldFlock := node.flock.holders[owner]
-	if !heldFlock {
-		return
-	}
-	dstMMapRegistry.mu.Lock()
-	dstMMapRollLocked()
-	if dstMMapLiveThroughLocked(file) > 0 || (!file.mntReleased && file.refs > 0) {
-		dstStorePendingLocksLocked(file, node, true, owner, true, false, false)
-		dstMMapRegistry.mu.Unlock()
-		return
-	}
-	dstMMapRegistry.mu.Unlock()
-	dstCoarseRecord(uintptr(unsafe.Pointer(node)), true)
-	node.flock.unlockNode(node, owner)
-}
-
-// dstFlockReleasePendingLocked releases the advisory locks a closed descriptor
-// left on its description once the description's last mapping is gone. Caller
+// dstFlockReleasePendingLocked releases the advisory locks a closed open file
+// description left pending once the description's last mapping is gone. Caller
 // holds dstFS.mu.
 func dstFlockReleasePendingLocked(p *dstFlockPending) {
 	if p == nil || p.node == nil || (!p.hasFlock && !p.hasOFD) {
@@ -239,7 +195,7 @@ func dstFlockReleasePendingLocked(p *dstFlockPending) {
 	}
 	dstCoarseRecord(uintptr(unsafe.Pointer(p.node)), true)
 	if p.hasFlock {
-		p.node.flock.unlockNode(p.node, p.owner)
+		p.node.flock.unlockNode(p.node, p.file)
 	}
 	if p.hasOFD {
 		p.node.ofd.unlockOwner(p.node, p.file)
@@ -250,7 +206,15 @@ func (node *dstFSNode) flockReleaseHBLocked() {
 	dstKernelRaceReleaseMerge(unsafe.Pointer(&node.flock.raceSync))
 }
 
-func (s *dstFlockState) canLock(owner dstFlockOwner, exclusive bool) bool {
+func (s *dstFlockState) hasOwner(owner *dstFile) bool {
+	if owner == nil {
+		return false
+	}
+	_, ok := s.holders[owner]
+	return ok
+}
+
+func (s *dstFlockState) canLock(owner *dstFile, exclusive bool) bool {
 	for holder, holderExclusive := range s.holders {
 		if holder == owner {
 			continue
@@ -262,9 +226,9 @@ func (s *dstFlockState) canLock(owner dstFlockOwner, exclusive bool) bool {
 	return true
 }
 
-func (s *dstFlockState) lock(owner dstFlockOwner, exclusive bool) {
+func (s *dstFlockState) lock(owner *dstFile, exclusive bool) {
 	if s.holders == nil {
-		s.holders = make(map[dstFlockOwner]bool)
+		s.holders = make(map[*dstFile]bool)
 	}
 	// A conversion's old holding was already dropped by removeForConversionNode (as
 	// the kernel deletes before its conflict scan), so this only grants or
@@ -278,7 +242,7 @@ func (s *dstFlockState) lock(owner dstFlockOwner, exclusive bool) {
 // nonblocking conversion (which loses the lock) fall out of this one step. A
 // same-type request is a re-grant and removes nothing. Dropping an exclusive
 // (or shared) holding can make a blocked waiter compatible, hence the broadcast.
-func (s *dstFlockState) removeForConversionNode(node *dstFSNode, owner dstFlockOwner, wantExclusive bool) {
+func (s *dstFlockState) removeForConversionNode(node *dstFSNode, owner *dstFile, wantExclusive bool) {
 	held, ok := s.holders[owner]
 	if !ok || held == wantExclusive {
 		return
@@ -288,7 +252,7 @@ func (s *dstFlockState) removeForConversionNode(node *dstFSNode, owner dstFlockO
 	s.broadcast()
 }
 
-func (s *dstFlockState) unlockNode(node *dstFSNode, owner dstFlockOwner) {
+func (s *dstFlockState) unlockNode(node *dstFSNode, owner *dstFile) {
 	if _, ok := s.holders[owner]; !ok {
 		return
 	}

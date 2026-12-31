@@ -34,7 +34,13 @@ type dstListxattrHook func(path string, nofollow bool) (val []byte, err Errno, h
 type dstFlistxattrHook func(fd int) (val []byte, err Errno, handled bool)
 type dstRemovexattrHook func(path, name string, nofollow bool) (err Errno, handled bool)
 type dstFremovexattrHook func(fd int, name string) (err Errno, handled bool)
-type dstMknodatHook func(dirfd int, useCwd bool, path string, mode uint32, dev uint64) (err Errno, handled bool)
+type dstMknodatHook func(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, mode uint32, dev uint64) (err Errno, handled bool)
+type dstOpenatHook func(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, flags int, mode uint32) (fd int, err Errno, handled bool)
+type dstOpenat2Hook func(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, flags, mode, resolve uint64) (fd int, err Errno, handled bool)
+type dstDupHook func(oldfd int) (fd int, err Errno, handled bool)
+type dstDup2Hook func(oldfd, newfd int) (fd int, err Errno, handled bool)
+type dstDup3Hook func(oldfd, newfd, flags int) (fd int, err Errno, handled bool)
+type dstFcntlHook func(fd, cmd, arg int) (val int, err Errno, handled bool)
 
 var dstStatfsHookFn dstStatfsHook
 var dstFstatfsHookFn dstFstatfsHook
@@ -50,6 +56,12 @@ var dstFlistxattrHookFn dstFlistxattrHook
 var dstRemovexattrHookFn dstRemovexattrHook
 var dstFremovexattrHookFn dstFremovexattrHook
 var dstMknodatHookFn dstMknodatHook
+var dstOpenatHookFn dstOpenatHook
+var dstOpenat2HookFn dstOpenat2Hook
+var dstDupHookFn dstDupHook
+var dstDup2HookFn dstDup2Hook
+var dstDup3HookFn dstDup3Hook
+var dstFcntlHookFn dstFcntlHook
 
 //go:linkname dstSetStatfsHook
 func dstSetStatfsHook(fn dstStatfsHook) { dstStatfsHookFn = fn }
@@ -92,6 +104,24 @@ func dstSetFremovexattrHook(fn dstFremovexattrHook) { dstFremovexattrHookFn = fn
 
 //go:linkname dstSetMknodatHook
 func dstSetMknodatHook(fn dstMknodatHook) { dstMknodatHookFn = fn }
+
+//go:linkname dstSetOpenatHook
+func dstSetOpenatHook(fn dstOpenatHook) { dstOpenatHookFn = fn }
+
+//go:linkname dstSetOpenat2Hook
+func dstSetOpenat2Hook(fn dstOpenat2Hook) { dstOpenat2HookFn = fn }
+
+//go:linkname dstSetDupHook
+func dstSetDupHook(fn dstDupHook) { dstDupHookFn = fn }
+
+//go:linkname dstSetDup2Hook
+func dstSetDup2Hook(fn dstDup2Hook) { dstDup2HookFn = fn }
+
+//go:linkname dstSetDup3Hook
+func dstSetDup3Hook(fn dstDup3Hook) { dstDup3HookFn = fn }
+
+//go:linkname dstSetFcntlHook
+func dstSetFcntlHook(fn dstFcntlHook) { dstFcntlHookFn = fn }
 
 func dstTryStatfs(path string, buf *Statfs_t) (err Errno, handled bool) {
 	if !dstHookActive() || dstStatfsHookFn == nil {
@@ -184,11 +214,53 @@ func dstTryFremovexattr(fd int, name string) (err Errno, handled bool) {
 	return dstFremovexattrHookFn(fd, name)
 }
 
-func dstTryMknodat(dirfd int, useCwd bool, path string, mode uint32, dev uint64) (err Errno, handled bool) {
+func dstTryMknodat(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, mode uint32, dev uint64) (err Errno, handled bool) {
 	if !dstHookActive() || dstMknodatHookFn == nil {
 		return 0, false
 	}
-	return dstMknodatHookFn(dirfd, useCwd, path, mode, dev)
+	return dstMknodatHookFn(dirfd, useCwd, inVirtRange, path, pathErr, mode, dev)
+}
+
+func dstTryOpenat(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, flags int, mode uint32) (fd int, err Errno, handled bool) {
+	if !dstHookActive() || dstOpenatHookFn == nil {
+		return 0, 0, false
+	}
+	return dstOpenatHookFn(dirfd, useCwd, inVirtRange, path, pathErr, flags, mode)
+}
+
+func dstTryOpenat2(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, flags, mode, resolve uint64) (fd int, err Errno, handled bool) {
+	if !dstHookActive() || dstOpenat2HookFn == nil {
+		return 0, 0, false
+	}
+	return dstOpenat2HookFn(dirfd, useCwd, inVirtRange, path, pathErr, flags, mode, resolve)
+}
+
+func dstTryDup(oldfd int) (fd int, err Errno, handled bool) {
+	if !dstHookActive() || dstDupHookFn == nil {
+		return 0, 0, false
+	}
+	return dstDupHookFn(oldfd)
+}
+
+func dstTryDup2(oldfd, newfd int) (fd int, err Errno, handled bool) {
+	if !dstHookActive() || dstDup2HookFn == nil {
+		return 0, 0, false
+	}
+	return dstDup2HookFn(oldfd, newfd)
+}
+
+func dstTryDup3(oldfd, newfd, flags int) (fd int, err Errno, handled bool) {
+	if !dstHookActive() || dstDup3HookFn == nil {
+		return 0, 0, false
+	}
+	return dstDup3HookFn(oldfd, newfd, flags)
+}
+
+func dstTryFcntl(fd, cmd, arg int) (val int, err Errno, handled bool) {
+	if !dstHookActive() || dstFcntlHookFn == nil {
+		return 0, 0, false
+	}
+	return dstFcntlHookFn(fd, cmd, arg)
 }
 
 // dstSyscallHostClose reports whether a bubble goroutine is closing a real
@@ -210,12 +282,23 @@ func dstTryMknodat(dirfd int, useCwd bool, path string, mode uint32, dev uint64)
 // dstRawDispatch; a RawSyscall/RawSyscall6 close of a virtual number falls
 // through to dstSyscallRefuse.
 //
+// dstVirtFDArg truncates a raw syscall register to the kernel's 32-bit int
+// file-descriptor argument and reports whether it lies in the per-process
+// simulated virtual-FD window.
+//
+//go:nosplit
+func dstVirtFDArg(a uintptr) (fd int, ok bool) {
+	fd = int(int32(a))
+	return fd, fd >= dstVirtualFDBase && fd < dstVirtualFDBase+dstVirtualFDCount
+}
+
 //go:nosplit
 func dstSyscallHostClose(trap, fd uintptr) bool {
 	if trap != SYS_CLOSE {
 		return false
 	}
-	return fd < dstVirtualFDBase || fd >= dstVirtualFDBase+dstVirtualFDCount
+	_, inVirt := dstVirtFDArg(fd)
+	return !inVirt
 }
 
 // dstSyscallRefuse panics with the standard unsupported-under-simulation shape,

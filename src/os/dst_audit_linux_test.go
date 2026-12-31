@@ -563,6 +563,12 @@ func TestDSTProcessExitReleasesResources(t *testing.T) {
 			}
 
 			simulation.Process("p", func() {
+				// The exited invocation's fd number is dead capital before this new
+				// process allocates its own lowest-free virtual descriptor.
+				var buf [1]byte
+				if _, err := syscall.Pread(oldFD, buf[:], 0); !errors.Is(err, syscall.EBADF) {
+					t.Fatalf("Pread on exited invocation's fd = %v, want EBADF", err)
+				}
 				f, err := os.OpenFile("/db", os.O_RDWR, 0)
 				if err != nil {
 					t.Fatalf("restart OpenFile: %v", err)
@@ -571,11 +577,6 @@ func TestDSTProcessExitReleasesResources(t *testing.T) {
 				// The exited invocation's lock is gone (kernel releases on exit).
 				if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 					t.Fatalf("restart Flock = %v, want success (exit released the lock)", err)
-				}
-				// The exited invocation's fd number is dead capital.
-				var buf [1]byte
-				if _, err := syscall.Pread(oldFD, buf[:], 0); !errors.Is(err, syscall.EBADF) {
-					t.Fatalf("Pread on exited invocation's fd = %v, want EBADF", err)
 				}
 				// Its mapping is unregistered; the range maps fresh.
 				b, err := syscall.Mmap(int(f.Fd()), 0, 8, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)

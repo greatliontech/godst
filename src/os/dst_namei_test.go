@@ -666,12 +666,12 @@ func TestDSTNameiProcUnifiedWalkConformsToHost(t *testing.T) {
 				t.Fatalf("Root.Readlink(exceed+proc) = %v, want ENAMETOOLONG", err)
 			}
 
-			// Trailing "." after every modeled proc leaf taints the path (non-dir leaf).
-			if _, err := os.ReadFile("/proc/sys/kernel/random/boot_id/."); !errors.Is(err, syscall.ENOENT) {
-				t.Fatalf("ReadFile(boot_id/.) = %v, want ENOENT", err)
+			// Trailing "." after every modeled proc leaf fails ENOTDIR, matching Linux namei.
+			if _, err := os.ReadFile("/proc/sys/kernel/random/boot_id/."); !errors.Is(err, syscall.ENOTDIR) {
+				t.Fatalf("ReadFile(boot_id/.) = %v, want ENOTDIR", err)
 			}
-			if _, err := os.Readlink("/proc/self/ns/pid/."); !errors.Is(err, os.DSTErrUnsupportedFS) {
-				t.Fatalf("Readlink(ns/pid/.) = %v, want DSTErrUnsupportedFS", err)
+			if _, err := os.Readlink("/proc/self/ns/pid/."); !errors.Is(err, syscall.ENOTDIR) {
+				t.Fatalf("Readlink(ns/pid/.) = %v, want ENOTDIR", err)
 			}
 
 			// Every mutating or directory-opening unrooted and rooted surface
@@ -690,6 +690,7 @@ func TestDSTNameiProcUnifiedWalkConformsToHost(t *testing.T) {
 				{"os.Rename-new", func() error { return os.Rename("/file", "/proc/self/new") }},
 				{"os.Truncate", func() error { return os.Truncate("/proc/self/stat", 0) }},
 				{"os.Chmod", func() error { return os.Chmod("/proc/self/stat", 0o600) }},
+				{"os.Chmod-ns-pid", func() error { return os.Chmod("/proc/self/ns/pid", 0o600) }},
 				{"os.Chtimes", func() error { return os.Chtimes("/proc/self/stat", now, now) }},
 				{"os.Chdir", func() error { return os.Chdir("/proc") }},
 				{"os.ReadDir", func() error { _, e := os.ReadDir("/proc"); return e }},
@@ -756,10 +757,25 @@ func TestDSTNameiProcUnifiedWalkConformsToHost(t *testing.T) {
 // error emitter in dst_namei.go, including Root.MkdirAll on an rmdir'd
 // directory and on a capacity-exhausted (ENOSPC) disk.
 func TestDSTNameiEmitterMatrix(t *testing.T) {
-	nameiErr, procErrno := os.DSTNameiEmptyUnconfinedPrecondition()
-	if !errors.Is(nameiErr, syscall.ENOENT) || syscall.Errno(procErrno) != syscall.ENOENT {
-		t.Fatalf("DSTNameiEmptyUnconfinedPrecondition() = (%v, %v), want (ENOENT, ENOENT)", nameiErr, syscall.Errno(procErrno))
+	nameiErr := os.DSTNameiEmptyUnconfinedPrecondition()
+	if !errors.Is(nameiErr, syscall.ENOENT) {
+		t.Fatalf("DSTNameiEmptyUnconfinedPrecondition() = %v, want ENOENT", nameiErr)
 	}
+	// Non-bubble goroutine calling os.Stat(/proc/...) while a simulation run is active
+	// exercises dstProcRootEntry's !dstSimGetpid() guard through the public API.
+	inBubble := make(chan struct{})
+	outsideDone := make(chan error, 1)
+	go func() {
+		<-inBubble
+		_, err := os.Stat("/proc/sys/kernel/random/boot_id")
+		outsideDone <- err
+	}()
+	simulation.Run(99, func() {
+		close(inBubble)
+		if err := <-outsideDone; !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("non-bubble Stat(/proc/sys/kernel/random/boot_id) = %v, want ENOENT", err)
+		}
+	})
 	simulation.Run(1, func() {
 		simulation.Host("h", func() {
 			if err := os.MkdirAll("/root/alive", 0o755); err != nil {

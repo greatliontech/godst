@@ -1346,6 +1346,12 @@ func TestDSTSchedulerCanonicalCandidateIdentity(t *testing.T) {
 			t.Fatalf("strategy %d harness transparency = %v, want all true", strategy, got)
 		}
 	}
+	if got := runtime.DSTTestScheduledSelectForeignClassification(); got != [3]bool{false, false, true} {
+		t.Fatalf("foreign infra classification = %v, want [false false true]", got)
+	}
+	if got := runtime.DSTTestObservedSlotsChildPubBalance(); got != [4]uint32{2, 2, 1, 0} {
+		t.Fatalf("observed slots childPub balance = %v, want [2 2 1 0]", got)
+	}
 }
 
 // TestDSTScheduleDiversity verifies seed-varied scheduling, for every strategy:

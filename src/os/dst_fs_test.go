@@ -299,16 +299,25 @@ func TestDSTFSCopyAndIdentity(t *testing.T) {
 		if pr, pw, err := os.Pipe(); err != nil {
 			t.Fatalf("Pipe = %v, want simulated pair", err)
 		} else {
+			if _, err := pr.SyscallConn(); !isDSTUnsupportedFS(err) {
+				t.Fatalf("Pipe SyscallConn = %v, want unsupported", err)
+			}
 			pr.Close()
 			pw.Close()
 		}
 
-		// Fd on a tree file is virtual; SyscallConn is still fenced.
-		if fd := int(dst.Fd()); fd < 1<<30 {
-			t.Fatalf("Fd = %d, want virtual descriptor", fd)
+		// Fd and SyscallConn on a tree file expose its virtual descriptor.
+		vfd := dst.Fd()
+		if int(vfd) < 1<<30 {
+			t.Fatalf("Fd = %d, want virtual descriptor", vfd)
 		}
-		if _, err := dst.SyscallConn(); !isDSTUnsupportedFS(err) {
-			t.Fatalf("SyscallConn = %v, want unsupported", err)
+		rc, err := dst.SyscallConn()
+		if err != nil {
+			t.Fatalf("SyscallConn = %v, want nil", err)
+		}
+		var sawFD uintptr
+		if err := rc.Control(func(fd uintptr) { sawFD = fd }); err != nil || sawFD != vfd {
+			t.Fatalf("SyscallConn.Control = (%d, %v), want (%d, nil)", sawFD, err, vfd)
 		}
 
 		// Readdir on a regular file: the production ENOTDIR shape; the

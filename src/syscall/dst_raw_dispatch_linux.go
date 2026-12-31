@@ -99,20 +99,79 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		if a1 != 0 {
 			pathp = (*byte)(unsafe.Pointer(a1))
 		}
-		return dstRawMknodat(trap, _AT_FDCWD, true, pathp, uint32(a2), uint64(a3))
+		return dstRawMknodat(trap, _AT_FDCWD, true, false, pathp, uint32(a2), uint64(a3))
 	}
 	if trap == SYS_MKNODAT {
-		dirfd := int(int32(a1))
+		dirfd, inVirtRange := dstVirtFDArg(a1)
 		useCwd := dirfd == _AT_FDCWD
-		inVirtRange := a1 >= dstVirtualFDBase && a1 < dstVirtualFDBase+dstVirtualFDCount
-		if !useCwd && !inVirtRange && (a2 == 0 || *(*byte)(unsafe.Pointer(a2)) != '/') {
-			return 0, 0, false
-		}
 		var pathp *byte
 		if a2 != 0 {
 			pathp = (*byte)(unsafe.Pointer(a2))
 		}
-		return dstRawMknodat(trap, dirfd, useCwd, pathp, uint32(a3), uint64(a4))
+		return dstRawMknodat(trap, dirfd, useCwd, inVirtRange, pathp, uint32(a3), uint64(a4))
+	}
+	if trap == dstSysOpen {
+		var pathp *byte
+		if a1 != 0 {
+			pathp = (*byte)(unsafe.Pointer(a1))
+		}
+		return dstRawOpenat(trap, _AT_FDCWD, true, false, pathp, int(int32(a2)), uint32(a3))
+	}
+	if trap == dstSysCreat {
+		var pathp *byte
+		if a1 != 0 {
+			pathp = (*byte)(unsafe.Pointer(a1))
+		}
+		return dstRawOpenat(trap, _AT_FDCWD, true, false, pathp, O_CREAT|O_WRONLY|O_TRUNC, uint32(a2))
+	}
+	if trap == SYS_OPENAT {
+		dirfd, inVirtRange := dstVirtFDArg(a1)
+		useCwd := dirfd == _AT_FDCWD
+		var pathp *byte
+		if a2 != 0 {
+			pathp = (*byte)(unsafe.Pointer(a2))
+		}
+		return dstRawOpenat(trap, dirfd, useCwd, inVirtRange, pathp, int(int32(a3)), uint32(a4))
+	}
+	if trap == dstSysOpenat2 {
+		if a4 < 24 {
+			return 0, EINVAL, true
+		}
+		if a4 > 4096 {
+			return 0, E2BIG, true
+		}
+		if a3 == 0 {
+			return 0, EFAULT, true
+		}
+		dirfd, inVirtRange := dstVirtFDArg(a1)
+		useCwd := dirfd == _AT_FDCWD
+		var pathp *byte
+		if a2 != 0 {
+			pathp = (*byte)(unsafe.Pointer(a2))
+		}
+		howSlice := unsafe.Slice((*byte)(unsafe.Pointer(a3)), int(a4))
+		return dstRawOpenat2(dirfd, useCwd, inVirtRange, pathp, howSlice)
+	}
+	if trap == SYS_DUP {
+		fd, ok := dstVirtFDArg(a1)
+		if !ok {
+			return 0, 0, false
+		}
+		return dstRawDup(fd)
+	}
+	if trap == dstSysDup2 {
+		fd, ok := dstVirtFDArg(a1)
+		if !ok {
+			return 0, 0, false
+		}
+		return dstRawDup2(trap, fd, int(int32(a2)))
+	}
+	if trap == SYS_DUP3 {
+		fd, ok := dstVirtFDArg(a1)
+		if !ok {
+			return 0, 0, false
+		}
+		return dstRawDup3(fd, int(int32(a2)), int(int32(a3)))
 	}
 	switch trap {
 	case SYS_SETXATTR, SYS_LSETXATTR:
@@ -132,7 +191,8 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		}
 		return dstRawSetxattr(trap, pathp, (*byte)(unsafe.Pointer(a2)), valp, a4, flags, trap == SYS_LSETXATTR)
 	case SYS_FSETXATTR:
-		if a1 < dstVirtualFDBase || a1 >= dstVirtualFDBase+dstVirtualFDCount {
+		fd, ok := dstVirtFDArg(a1)
+		if !ok {
 			return 0, 0, false
 		}
 		flags := int(int32(a5))
@@ -146,7 +206,7 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		if a3 != 0 {
 			valp = (*byte)(unsafe.Pointer(a3))
 		}
-		return dstRawFsetxattr(int(a1), (*byte)(unsafe.Pointer(a2)), valp, a4, flags)
+		return dstRawFsetxattr(fd, (*byte)(unsafe.Pointer(a2)), valp, a4, flags)
 	case SYS_GETXATTR, SYS_LGETXATTR:
 		if a2 == 0 {
 			return 0, EFAULT, true
@@ -160,7 +220,8 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		}
 		return dstRawGetxattr(trap, pathp, (*byte)(unsafe.Pointer(a2)), valp, a4, trap == SYS_LGETXATTR)
 	case SYS_FGETXATTR:
-		if a1 < dstVirtualFDBase || a1 >= dstVirtualFDBase+dstVirtualFDCount {
+		fd, ok := dstVirtFDArg(a1)
+		if !ok {
 			return 0, 0, false
 		}
 		if a2 == 0 {
@@ -170,7 +231,7 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		if a3 != 0 {
 			valp = (*byte)(unsafe.Pointer(a3))
 		}
-		return dstRawFgetxattr(int(a1), (*byte)(unsafe.Pointer(a2)), valp, a4)
+		return dstRawFgetxattr(fd, (*byte)(unsafe.Pointer(a2)), valp, a4)
 	case SYS_LISTXATTR, SYS_LLISTXATTR:
 		if a1 == 0 {
 			return 0, EFAULT, true
@@ -181,14 +242,15 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		}
 		return dstRawListxattr(trap, (*byte)(unsafe.Pointer(a1)), listp, a3, trap == SYS_LLISTXATTR)
 	case SYS_FLISTXATTR:
-		if a1 < dstVirtualFDBase || a1 >= dstVirtualFDBase+dstVirtualFDCount {
+		fd, ok := dstVirtFDArg(a1)
+		if !ok {
 			return 0, 0, false
 		}
 		var listp *byte
 		if a2 != 0 {
 			listp = (*byte)(unsafe.Pointer(a2))
 		}
-		return dstRawFlistxattr(int(a1), listp, a3)
+		return dstRawFlistxattr(fd, listp, a3)
 	case SYS_REMOVEXATTR, SYS_LREMOVEXATTR:
 		if a2 == 0 {
 			return 0, EFAULT, true
@@ -199,13 +261,14 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		}
 		return dstRawRemovexattr(trap, pathp, (*byte)(unsafe.Pointer(a2)), trap == SYS_LREMOVEXATTR)
 	case SYS_FREMOVEXATTR:
-		if a1 < dstVirtualFDBase || a1 >= dstVirtualFDBase+dstVirtualFDCount {
+		fd, ok := dstVirtFDArg(a1)
+		if !ok {
 			return 0, 0, false
 		}
 		if a2 == 0 {
 			return 0, EFAULT, true
 		}
-		return dstRawFremovexattr(int(a1), (*byte)(unsafe.Pointer(a2)))
+		return dstRawFremovexattr(fd, (*byte)(unsafe.Pointer(a2)))
 	}
 	if trap == dstSysRenameat2 {
 		// renameat2(olddirfd, oldpath, newdirfd, newpath, flags): only the
@@ -214,7 +277,7 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		// relative to; the fence decides those. The path
 		// pointers convert here, in nosplit code, so the splittable helper
 		// receives real pointers a stack copy adjusts.
-		if int(a1) != _AT_FDCWD || int(a3) != _AT_FDCWD || a2 == 0 || a4 == 0 {
+		if int(int32(a1)) != _AT_FDCWD || int(int32(a3)) != _AT_FDCWD || a2 == 0 || a4 == 0 {
 			return 0, 0, false
 		}
 		return dstRawRenameat2((*byte)(unsafe.Pointer(a2)), (*byte)(unsafe.Pointer(a4)), a5)
@@ -264,7 +327,8 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		return dstRawStatfs((*byte)(unsafe.Pointer(a1)), buf)
 	}
 	if trap == dstSysFstatfs {
-		if a1 < dstVirtualFDBase || a1 >= dstVirtualFDBase+dstVirtualFDCount {
+		fd, ok := dstVirtFDArg(a1)
+		if !ok {
 			return 0, 0, false
 		}
 		bufp := a2
@@ -278,25 +342,31 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		if bufp != 0 {
 			buf = (*Statfs_t)(unsafe.Pointer(bufp))
 		}
-		return dstRawFstatfs(int(a1), buf)
+		return dstRawFstatfs(fd, buf)
 	}
-	if trap == fcntl64Syscall {
-		// fcntl(fd, F_OFD_GETLK/F_OFD_SETLK/F_OFD_SETLKW, *Flock_t) — the
-		// open-file-description byte-range advisory locks both syscall.FcntlFlock
-		// and golang.org/x/sys/unix.FcntlFlock dispatch through fcntl64Syscall
-		// (SYS_FCNTL on 64-bit Linux, SYS_FCNTL64 on 32-bit Linux). Every other
-		// fcntl command (including process-scoped F_GETLK/F_SETLK/F_SETLKW and
-		// fd-minting F_DUPFD*) and any non-virtual fd fall through to the fence.
-		cmd := int(a2)
-		if (cmd != dstFcntlOFDGetlk && cmd != dstFcntlOFDSetlk && cmd != dstFcntlOFDSetlkw) ||
-			a1 < dstVirtualFDBase || a1 >= dstVirtualFDBase+dstVirtualFDCount {
+	if trap == SYS_FCNTL || trap == fcntl64Syscall {
+		fd, ok := dstVirtFDArg(a1)
+		if !ok {
 			return 0, 0, false
 		}
-		var lk *Flock_t
-		if a3 != 0 {
-			lk = (*Flock_t)(unsafe.Pointer(a3))
+		cmd := int(int32(a2))
+		if cmd == dstFcntlOFDGetlk || cmd == dstFcntlOFDSetlk || cmd == dstFcntlOFDSetlkw {
+			// F_OFD_GETLK/F_OFD_SETLK/F_OFD_SETLKW dispatch through fcntl64Syscall
+			// (SYS_FCNTL on 64-bit Linux, SYS_FCNTL64 on 32-bit Linux).
+			if trap != fcntl64Syscall {
+				return 0, 0, false
+			}
+			var lk *Flock_t
+			if a3 != 0 {
+				lk = (*Flock_t)(unsafe.Pointer(a3))
+			}
+			return dstRawOFDFlock(fd, cmd, lk)
 		}
-		return dstRawOFDFlock(int(a1), cmd, lk)
+		switch cmd {
+		case F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_SETFD, F_GETFL, F_SETFL:
+			return dstRawFcntl(trap, fd, cmd, int(int32(a3)))
+		}
+		return 0, 0, false
 	}
 	switch trap {
 	case SYS_WRITE:
@@ -332,10 +402,11 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		data := unsafe.Slice((*byte)(unsafe.Pointer(a1)), int(a2))
 		return dstRawMapping(trap, data, a3)
 	case SYS_FSYNC, SYS_FDATASYNC, SYS_FLOCK, SYS_CLOSE:
-		if a1 < dstVirtualFDBase || a1 >= dstVirtualFDBase+dstVirtualFDCount {
+		fd, ok := dstVirtFDArg(a1)
+		if !ok {
 			return 0, 0, false // a host descriptor: the fence decides
 		}
-		return dstRawFD(trap, int(a1), a2)
+		return dstRawFD(trap, fd, uintptr(int32(a2)))
 	case SYS_FALLOCATE:
 		// fallocate(fd, mode, offset, len) — the preallocation call WAL-shaped
 		// stores reach through unix.Fallocate. The trampoline shapes differ by
@@ -343,7 +414,8 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		// and len into lo/hi register pairs (x/sys and the named wrapper agree).
 		// Register tests and arithmetic only — nosplit-safe — before the
 		// splittable helper.
-		if a1 < dstVirtualFDBase || a1 >= dstVirtualFDBase+dstVirtualFDCount {
+		fd, ok := dstVirtFDArg(a1)
+		if !ok {
 			return 0, 0, false // a host descriptor: the fence decides
 		}
 		var off, length int64
@@ -353,7 +425,7 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 			off = int64(uint64(a3) | uint64(a4)<<32)
 			length = int64(uint64(a5) | uint64(a6)<<32)
 		}
-		return dstRawFallocate(int(a1), int(a2), off, length)
+		return dstRawFallocate(fd, int(int32(a2)), off, length)
 	}
 	// Everything else on a virtual fd — read/write/pread/pwrite/lseek/fstat —
 	// stays fenced at the raw boundary. Their argument shapes are not uniform
@@ -970,9 +1042,9 @@ func dstRawFremovexattr(fd int, namep *byte) (r1 uintptr, err Errno, handled boo
 }
 
 //go:noinline
-func dstRawMknodat(trap uintptr, dirfd int, useCwd bool, pathp *byte, mode uint32, dev uint64) (r1 uintptr, err Errno, handled bool) {
+func dstRawMknodat(trap uintptr, dirfd int, useCwd, inVirtRange bool, pathp *byte, mode uint32, dev uint64) (r1 uintptr, err Errno, handled bool) {
 	// Linux do_mknodat runs may_mknod(mode) ahead of getname (EFAULT /
-	// ENAMETOOLONG) and dirfd resolution (EBADF).
+	// ENAMETOOLONG) and dirfd resolution (EBADF / fence).
 	switch mode & S_IFMT {
 	case 0, S_IFREG, S_IFCHR, S_IFBLK, S_IFIFO, S_IFSOCK:
 	case S_IFDIR:
@@ -980,18 +1052,147 @@ func dstRawMknodat(trap uintptr, dirfd int, useCwd bool, pathp *byte, mode uint3
 	default:
 		return 0, EINVAL, true
 	}
+	var path string
+	var pathErr Errno
 	if pathp == nil {
-		return 0, EFAULT, true
+		pathErr = EFAULT
+	} else {
+		var ok bool
+		path, ok = dstCString(pathp)
+		if !ok {
+			pathErr = ENAMETOOLONG
+		}
 	}
-	path, ok := dstCString(pathp)
-	if !ok {
-		return 0, ENAMETOOLONG, true
-	}
-	if e, ok := dstTryMknodat(dirfd, useCwd, path, mode, dev); ok {
+	if e, ok := dstTryMknodat(dirfd, useCwd, inVirtRange, path, pathErr, mode, dev); ok {
 		return 0, e, true
 	}
 	dstSyscallRefuse(trap)
 	return 0, 0, true
+}
+
+const dstSysOpenat2 = 437
+
+var dstSysOpen, dstSysCreat, dstSysDup2 = func() (uintptr, uintptr, uintptr) {
+	switch goarch.GOARCH {
+	case "amd64":
+		return 2, 85, 33
+	case "386", "arm", "ppc64", "ppc64le", "s390x":
+		return 5, 8, 63
+	case "arm64", "riscv64":
+		return ^uintptr(0), ^uintptr(0), ^uintptr(0)
+	}
+	panic("dst: open/creat/dup2 numbers unknown for " + goarch.GOARCH)
+}()
+
+//go:noinline
+func dstRawOpenat(trap uintptr, dirfd int, useCwd, inVirtRange bool, pathp *byte, flags int, mode uint32) (r1 uintptr, err Errno, handled bool) {
+	var path string
+	var pathErr Errno
+	if pathp == nil {
+		pathErr = EFAULT
+	} else {
+		var ok bool
+		path, ok = dstCString(pathp)
+		if !ok {
+			pathErr = ENAMETOOLONG
+		}
+	}
+	fd, e, ok := dstTryOpenat(dirfd, useCwd, inVirtRange, path, pathErr, flags, mode)
+	if !ok {
+		dstSyscallRefuse(trap)
+		return 0, 0, true
+	}
+	if e != 0 {
+		return 0, e, true
+	}
+	return uintptr(fd), 0, true
+}
+
+//go:noinline
+func dstRawOpenat2(dirfd int, useCwd, inVirtRange bool, pathp *byte, howSlice []byte) (r1 uintptr, err Errno, handled bool) {
+	for i := 24; i < len(howSlice); i++ {
+		if howSlice[i] != 0 {
+			return 0, E2BIG, true
+		}
+	}
+	var how struct {
+		flags   uint64
+		mode    uint64
+		resolve uint64
+	}
+	copy((*[24]byte)(unsafe.Pointer(&how))[:], howSlice[:24])
+	var path string
+	var pathErr Errno
+	if pathp == nil {
+		pathErr = EFAULT
+	} else {
+		var ok bool
+		path, ok = dstCString(pathp)
+		if !ok {
+			pathErr = ENAMETOOLONG
+		}
+	}
+	fd, e, ok := dstTryOpenat2(dirfd, useCwd, inVirtRange, path, pathErr, how.flags, how.mode, how.resolve)
+	if !ok {
+		dstSyscallRefuse(dstSysOpenat2)
+		return 0, 0, true
+	}
+	if e != 0 {
+		return 0, e, true
+	}
+	return uintptr(fd), 0, true
+}
+
+//go:noinline
+func dstRawDup(oldfd int) (r1 uintptr, err Errno, handled bool) {
+	fd, e, ok := dstTryDup(oldfd)
+	if !ok {
+		dstSyscallRefuse(SYS_DUP)
+		return 0, 0, true
+	}
+	if e != 0 {
+		return 0, e, true
+	}
+	return uintptr(fd), 0, true
+}
+
+//go:noinline
+func dstRawDup2(trap uintptr, oldfd, newfd int) (r1 uintptr, err Errno, handled bool) {
+	fd, e, ok := dstTryDup2(oldfd, newfd)
+	if !ok {
+		dstSyscallRefuse(trap)
+		return 0, 0, true
+	}
+	if e != 0 {
+		return 0, e, true
+	}
+	return uintptr(fd), 0, true
+}
+
+//go:noinline
+func dstRawDup3(oldfd, newfd, flags int) (r1 uintptr, err Errno, handled bool) {
+	fd, e, ok := dstTryDup3(oldfd, newfd, flags)
+	if !ok {
+		dstSyscallRefuse(SYS_DUP3)
+		return 0, 0, true
+	}
+	if e != 0 {
+		return 0, e, true
+	}
+	return uintptr(fd), 0, true
+}
+
+//go:noinline
+func dstRawFcntl(trap uintptr, fd, cmd, arg int) (r1 uintptr, err Errno, handled bool) {
+	val, e, ok := dstTryFcntl(fd, cmd, arg)
+	if !ok {
+		dstSyscallRefuse(trap)
+		return 0, 0, true
+	}
+	if e != 0 {
+		return 0, e, true
+	}
+	return uintptr(val), 0, true
 }
 
 //go:linkname dstBubbleStdioAppend runtime.dstBubbleStdioAppend

@@ -408,7 +408,18 @@ func dstGoready(gp *g) {
 		if readier.dstKernelDepth > 0 || (raceenabled && readier.raceignore != 0) {
 			return
 		}
+		if readier.dstSimG && readier.dstProcSlot != 0 && gp.dstSimG && gp.dstProcSlot != readier.dstProcSlot {
+			readier.dstPidExitBits |= dstPidBitDirtyStep
+		}
 		dstRecordReadyEdge(readier, gp)
+	}
+}
+
+func dstNoteChanBufSend() {
+	if dstActive() && dstSchedKind == dstSchedScheduled {
+		if gp := getg(); gp.dstSimG && gp.dstProcSlot != 0 && gp.dstKernelDepth == 0 {
+			gp.dstPidExitBits |= dstPidBitDirtyStep
+		}
 	}
 }
 
@@ -437,6 +448,7 @@ func dstNewprocPostYield() {
 
 func dstNewproc1Init(newg, callergp *g) {
 	newg.dstKernelDepth = 0
+	newg.dstPidExitBits = 0
 	if !dstActive() {
 		return
 	}
@@ -548,7 +560,7 @@ func dstFindRunnable(pp *p) (gp *g, inheritTime bool) {
 		if !sysTransparent {
 			dstSchedPrevSys = true
 			if dstSchedKind == dstSchedScheduled {
-				if gp := c.at(sysK); gp != nil && gp != dstSimRootG && !isSystemGoroutine(gp, false) {
+				if dstIsForeignInfraCandidate(c.at(sysK)) {
 					dstSchedForeignSeen = true
 				}
 			}
@@ -877,6 +889,15 @@ func dstFixedSeed(seed *[32]byte) {
 		z = (z ^ (z >> 27)) * 0x94d049bb133111eb
 		byteorder.BEPutUint64(seed[i:i+8], z^(z>>31))
 	}
+}
+
+//go:nosplit
+func dstMapsRand() (uint64, bool) {
+	gp := getg()
+	if dstActive() && gp.dstKernelDepth > 0 {
+		return 0x6473745f6b6d6170, true
+	}
+	return 0, false
 }
 
 //go:nosplit

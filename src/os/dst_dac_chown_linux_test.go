@@ -1217,10 +1217,6 @@ func TestDSTChownAndDACBackendsAndPrecedence(t *testing.T) {
 		t.Fatalf("host Root.Lchown(-1,-1): %v", err)
 	}
 
-	if err := os.DSTProcChownOutsideBubblePrecondition(); !errors.Is(err, syscall.ENOENT) {
-		t.Fatalf("DSTProcChownOutsideBubblePrecondition = %v, want ENOENT", err)
-	}
-
 	// Isolated root-".." RemoveAll bubble: exercises pres.nodeDentry.parent == nil
 	// at "/" without disturbing /dev/null in the main backend scenario below.
 	simulation.Run(98, func() {

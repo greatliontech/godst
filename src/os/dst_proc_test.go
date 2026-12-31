@@ -165,7 +165,6 @@ func TestDSTProcStatStarttimeAndNamespace(t *testing.T) {
 	}
 	for name, err := range map[string]error{
 		"signed pid":            signedErr,
-		"dot leaf":              dotLeafErr,
 		"unsupported proc walk": unsupportedProcWalkErr,
 		"dead process pid":      deadErr,
 		"host real pid":         hostErr,
@@ -174,6 +173,9 @@ func TestDSTProcStatStarttimeAndNamespace(t *testing.T) {
 		if !errors.Is(err, syscall.ENOENT) {
 			t.Fatalf("ReadFile(%s proc stat) = %v, want ENOENT", name, err)
 		}
+	}
+	if !errors.Is(dotLeafErr, syscall.ENOTDIR) {
+		t.Fatalf("ReadFile(dot leaf proc stat) = %v, want ENOTDIR", dotLeafErr)
 	}
 	if !isDSTUnsupportedFS(unsupportedErr) {
 		t.Fatalf("Readlink(unsupported proc namespace) = %v, want deterministic unsupported", unsupportedErr)
@@ -208,8 +210,8 @@ func TestDSTProcStatStarttimeAndNamespace(t *testing.T) {
 	if procDirCreated {
 		t.Fatalf("Root.MkdirAll(through proc) created mutable /proc directory")
 	}
-	if !errors.Is(rootDotLeafErr, syscall.ENOENT) {
-		t.Fatalf("Root.ReadFile(proc dot leaf) = %v, want ENOENT", rootDotLeafErr)
+	if !errors.Is(rootDotLeafErr, syscall.ENOTDIR) {
+		t.Fatalf("Root.ReadFile(proc dot leaf) = %v, want ENOTDIR", rootDotLeafErr)
 	}
 	if !errors.Is(rootUnsupportedProcWalkErr, syscall.ENOENT) {
 		t.Fatalf("Root.ReadFile(unsupported proc walk) = %v, want ENOENT", rootUnsupportedProcWalkErr)

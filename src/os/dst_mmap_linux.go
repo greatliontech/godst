@@ -56,9 +56,9 @@ type dstMMapEntry struct {
 	mapLen  uintptr
 	node    *dstFSNode
 	// file is the open file description the mapping was taken through:
-	// on Linux a shared mapping references the description, so a flock it
-	// holds outlives its descriptor's close until the mapping is gone
-	// (dstFlockReleaseFD, dstMMapReleaseFile).
+	// on Linux a shared mapping references the description, so advisory locks
+	// it holds outlive its descriptors' close until the mapping is gone
+	// (finishReleaseLocked, dstMMapReleaseFileLocked).
 	file  *dstFile
 	mnt   *dstVFSMount
 	seq   uint64
@@ -184,14 +184,20 @@ func dstFDMmap(fd int, offset int64, length int, prot int, flags int) ([]byte, s
 	if flags&syscall.MAP_ANON != 0 {
 		return dstAnonMmap(offset, length, prot, flags)
 	}
+	if !dstFDInVirtualRange(fd) {
+		return nil, 0, false
+	}
+	if !dstFSActive() {
+		return nil, syscall.EBADF, true
+	}
+	if length <= 0 || offset&(dstMMapPageSize-1) != 0 {
+		return nil, syscall.EINVAL, true
+	}
 	entry, handled, errno := dstFDLookup(fd)
 	if !handled || errno != 0 {
 		return nil, errno, handled
 	}
-	if length <= 0 || offset < 0 {
-		return nil, syscall.EINVAL, true
-	}
-	if offset%dstMMapPageSize != 0 {
+	if offset < 0 {
 		return nil, syscall.EINVAL, true
 	}
 	if !dstMMapProtValid(prot) {
@@ -343,7 +349,7 @@ func dstMMapLiveThroughLocked(file *dstFile) int {
 // release is now due. Returns it for the caller to perform once the locks
 // are dropped (the release announces to the explorer, which yields). The
 // mapping registry's lock is held; the decision is atomic against
-// dstFlockReleaseFD, which records the pending release under the same lock.
+// finishReleaseLocked, which records the pending release under the same lock.
 func dstMMapReleaseFileLocked(file *dstFile) *dstFlockPending {
 	if file == nil || dstMMapLiveThroughLocked(file) > 0 || (!file.mntReleased && file.refs > 0) {
 		return nil
@@ -432,12 +438,20 @@ func dstMMapReleaseProc(proc uint32) {
 }
 
 func dstMMapHasMountOrFlockForProc(proc uint32) bool {
+	epoch := dstFSEpoch()
+	dstMMapRegistry.mu.Lock()
+	empty := dstMMapRegistry.maps == nil || dstMMapRegistry.epoch != epoch
+	dstMMapRegistry.mu.Unlock()
+	if empty {
+		return false
+	}
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstMMapRegistry.mu.Lock()
 	defer dstMMapRegistry.mu.Unlock()
-	dstMMapRollLocked()
-	epoch := dstFSEpoch()
+	if dstMMapRegistry.maps == nil || dstMMapRegistry.epoch != epoch {
+		return false
+	}
 	for _, bucket := range dstMMapRegistry.maps {
 		for _, entry := range bucket {
 			if entry.epoch != epoch || entry.proc != proc {
