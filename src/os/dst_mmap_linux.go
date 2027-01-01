@@ -184,7 +184,7 @@ func dstFDMmap(fd int, offset int64, length int, prot int, flags int) ([]byte, s
 	if flags&syscall.MAP_ANON != 0 {
 		return dstAnonMmap(offset, length, prot, flags)
 	}
-	if !dstFDInVirtualRange(fd) {
+	if fd >= 0 && !dstFDInVirtualRange(fd) {
 		return nil, 0, false
 	}
 	if !dstFSActive() {

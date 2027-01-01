@@ -104,7 +104,14 @@ func (p *dstPipe) bumpIO() {
 	p.bump()
 }
 
+func (p *dstPipe) recordMetaConflict(write bool) {
+	if dstFSActive() && dstInSimBubble() && p.epoch == dstFSEpoch() {
+		dstCoarseRecord(uintptr(unsafe.Pointer(p)), write)
+	}
+}
+
 func (p *dstPipe) readMode() FileMode {
+	p.recordMetaConflict(false)
 	p.mu.Lock()
 	if dstFSActive() && p.epoch == dstFSEpoch() {
 		dstKernelRaceAcquire(unsafe.Pointer(&p.metaSync))
@@ -114,17 +121,19 @@ func (p *dstPipe) readMode() FileMode {
 	return m
 }
 
-func (p *dstPipe) statInfo(name string) *dstFileInfo {
+func (p *dstPipe) statInfoVal(name string) dstFileInfo {
+	p.recordMetaConflict(false)
 	p.mu.Lock()
 	if dstFSActive() && p.epoch == dstFSEpoch() {
 		dstKernelRaceAcquire(unsafe.Pointer(&p.metaSync))
 	}
 	mode, ctime := p.mode, p.ctime
 	p.mu.Unlock()
-	return dstFileInfoForAnonPipe(name, p, mode, ctime)
+	return dstFileInfoValForAnonPipe(name, p, mode, ctime)
 }
 
 func (p *dstPipe) chmod(mode FileMode) {
+	p.recordMetaConflict(true)
 	p.mu.Lock()
 	p.mode = p.mode&^dstFSModeMask | mode&dstFSModeMask
 	if dstFSActive() && p.epoch == dstFSEpoch() {
@@ -134,6 +143,7 @@ func (p *dstPipe) chmod(mode FileMode) {
 }
 
 func (p *dstPipe) chown(uid, gid int) syscall.Errno {
+	p.recordMetaConflict(true)
 	p.mu.Lock()
 	cerr := dstCheckChownCred(dstSimUID, uid, gid)
 	if cerr == 0 {
@@ -147,12 +157,19 @@ func (p *dstPipe) chown(uid, gid int) syscall.Errno {
 }
 
 func (p *dstPipe) chtimes(mtime time.Time) {
+	if mtime.IsZero() {
+		p.recordMetaConflict(true)
+		return
+	}
+	p.setCtime(mtime)
+}
+
+func (p *dstPipe) setCtime(t time.Time) {
+	p.recordMetaConflict(true)
 	p.mu.Lock()
-	if !mtime.IsZero() {
-		p.ctime = mtime
-		if dstFSActive() && p.epoch == dstFSEpoch() {
-			dstKernelRaceReleaseMerge(unsafe.Pointer(&p.metaSync))
-		}
+	p.ctime = t
+	if dstFSActive() && p.epoch == dstFSEpoch() {
+		dstKernelRaceReleaseMerge(unsafe.Pointer(&p.metaSync))
 	}
 	p.mu.Unlock()
 }
@@ -822,8 +839,8 @@ func (e *dstPipeEnd) syncForState(s *dstFileState, afterDep bool) error {
 	return syscall.EINVAL
 }
 
-func (e *dstPipeEnd) chdirForState(s *dstFileState) error {
-	e.coarseStateStep(s, false, false)
+func (e *dstPipeEnd) chdirForState(s *dstFileState, afterDep bool) error {
+	e.coarseStateStep(s, false, afterDep)
 	if err := e.enterForState(s); err != nil {
 		return err
 	}
@@ -846,8 +863,8 @@ func (e *dstPipeEnd) readdirForState(s *dstFileState) ([]string, []DirEntry, []F
 	return nil, nil, nil, syscall.ENOTDIR
 }
 
-func (e *dstPipeEnd) chmodForState(s *dstFileState, mode FileMode) error {
-	e.coarseStateStep(s, true, false)
+func (e *dstPipeEnd) chmodForState(s *dstFileState, mode FileMode, afterDep bool) error {
+	e.coarseStateStep(s, true, afterDep)
 	if err := s.pipeHandleErr(); err != nil {
 		return err
 	}
@@ -876,8 +893,8 @@ func (e *dstPipeEnd) chmodForState(s *dstFileState, mode FileMode) error {
 	return nil
 }
 
-func (e *dstPipeEnd) chownForState(s *dstFileState, uid, gid int) error {
-	e.coarseStateStep(s, true, false)
+func (e *dstPipeEnd) chownForState(s *dstFileState, uid, gid int, afterDep bool) error {
+	e.coarseStateStep(s, true, afterDep)
 	if err := s.pipeHandleErr(); err != nil {
 		return err
 	}
@@ -908,8 +925,8 @@ func (e *dstPipeEnd) chownForState(s *dstFileState, uid, gid int) error {
 	return nil
 }
 
-func dstFileInfoForAnonPipe(name string, p *dstPipe, mode FileMode, modTime time.Time) *dstFileInfo {
-	return &dstFileInfo{
+func dstFileInfoValForAnonPipe(name string, p *dstPipe, mode FileMode, modTime time.Time) dstFileInfo {
+	return dstFileInfo{
 		name:     name,
 		size:     0,
 		mode:     ModeNamedPipe | mode,
@@ -925,16 +942,13 @@ func dstFileInfoForAnonPipe(name string, p *dstPipe, mode FileMode, modTime time
 	}
 }
 
-func (e *dstPipeEnd) statForState(s *dstFileState, afterDep bool) (FileInfo, error) {
+func (e *dstPipeEnd) statValForState(s *dstFileState, afterDep bool) (dstFileInfo, error) {
 	e.coarseStateStep(s, false, afterDep)
 	if err := e.enterForState(s); err != nil {
-		return nil, err
+		return dstFileInfo{}, err
 	}
 	defer e.p.mu.Unlock()
-	name := "|0"
-	if !e.canRead && e.canWrite {
-		name = "|1"
-	}
+	var name string
 	if s != nil {
 		name = filepathlite.Base(s.name)
 	}
@@ -942,16 +956,13 @@ func (e *dstPipeEnd) statForState(s *dstFileState, afterDep bool) (FileInfo, err
 		dstFS.mu.Lock()
 		defer dstFS.mu.Unlock()
 		if errno := e.mnt.checkConnectedLocked(false); errno != 0 {
-			return nil, errno
+			return dstFileInfo{}, errno
 		}
 		dstCoarseNodeRecord(e.p.node, false)
-		if s == nil && e.dentry != nil && e.dentry.name != "" {
-			name = e.dentry.name
-		}
-		return dstFileInfoForNode(name, e.p.node), nil
+		return dstFileInfoValForNode(name, e.p.node), nil
 	}
 	dstKernelRaceAcquire(unsafe.Pointer(&e.p.metaSync))
-	return dstFileInfoForAnonPipe(name, e.p, e.p.mode, e.p.ctime), nil
+	return dstFileInfoValForAnonPipe(name, e.p, e.p.mode, e.p.ctime), nil
 }
 
 func (e *dstPipeEnd) setDeadlineForState(s *dstFileState, rd, wd bool, t time.Time) error {

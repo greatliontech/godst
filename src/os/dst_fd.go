@@ -73,7 +73,7 @@ func dstSetFlockHook(func(fd int, how int) (err syscall.Errno, handled bool))
 func dstSetOFDFlockHook(func(fd int, cmd int, lk *syscall.Flock_t) (err syscall.Errno, handled bool))
 
 //go:linkname dstSetRenameat2Hook syscall.dstSetRenameat2Hook
-func dstSetRenameat2Hook(func(oldpath, newpath string, flags int) (err syscall.Errno, handled bool))
+func dstSetRenameat2Hook(func(olddirfd int, oldUseCwd, oldInVirtRange bool, oldpath string, oldPathErr syscall.Errno, newdirfd int, newUseCwd, newInVirtRange bool, newpath string, newPathErr syscall.Errno, flags uint32) (err syscall.Errno, handled bool))
 
 //go:linkname dstSetFallocateHook syscall.dstSetFallocateHook
 func dstSetFallocateHook(func(fd int, mode int, off, length int64) (err syscall.Errno, handled bool))
@@ -135,6 +135,54 @@ func dstSetFcntlHook(func(fd, cmd, arg int) (val int, err syscall.Errno, handled
 //go:linkname dstSetPipe2Hook syscall.dstSetPipe2Hook
 func dstSetPipe2Hook(func(flags int) (rfd, wfd int, err syscall.Errno, handled bool))
 
+//go:linkname dstSetFstatatHook syscall.dstSetFstatatHook
+func dstSetFstatatHook(func(dirfd int, useCwd, inVirtRange bool, path string, pathErr syscall.Errno, stat *syscall.Stat_t, flags int) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetStatxHook syscall.dstSetStatxHook
+func dstSetStatxHook(func(dirfd int, useCwd, inVirtRange bool, path string, pathErr syscall.Errno, flags int, mask uint32, buf *[256]byte) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetFaccessatHook syscall.dstSetFaccessatHook
+func dstSetFaccessatHook(func(dirfd int, useCwd, inVirtRange bool, path string, pathErr syscall.Errno, mode uint32, flags int) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetChdirHook syscall.dstSetChdirHook
+func dstSetChdirHook(func(path string, pathErr syscall.Errno) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetFchdirHook syscall.dstSetFchdirHook
+func dstSetFchdirHook(func(fd int) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetGetcwdHook syscall.dstSetGetcwdHook
+func dstSetGetcwdHook(func(out []byte, hasBuf bool, reqSize uintptr) (n int, err syscall.Errno, handled bool))
+
+//go:linkname dstSetFchmodatHook syscall.dstSetFchmodatHook
+func dstSetFchmodatHook(func(dirfd int, useCwd, inVirtRange bool, path string, pathErr syscall.Errno, mode uint32, flags int) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetFchmodHook syscall.dstSetFchmodHook
+func dstSetFchmodHook(func(fd int, mode uint32) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetUtimensatHook syscall.dstSetUtimensatHook
+func dstSetUtimensatHook(func(dirfd int, useCwd, inVirtRange, pathIsNull bool, path string, pathErr syscall.Errno, hasTimes bool, sec0, nsec0, sec1, nsec1 int64, flags int) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetFchownatHook syscall.dstSetFchownatHook
+func dstSetFchownatHook(func(dirfd int, useCwd, inVirtRange bool, path string, pathErr syscall.Errno, uid, gid, flags int) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetFchownHook syscall.dstSetFchownHook
+func dstSetFchownHook(func(fd, uid, gid int) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetLinkatHook syscall.dstSetLinkatHook
+func dstSetLinkatHook(func(olddirfd int, oldUseCwd, oldInVirtRange bool, oldpath string, oldPathErr syscall.Errno, newdirfd int, newUseCwd, newInVirtRange bool, newpath string, newPathErr syscall.Errno, flags int) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetSymlinkatHook syscall.dstSetSymlinkatHook
+func dstSetSymlinkatHook(func(oldpath string, oldPathErr syscall.Errno, newdirfd int, newUseCwd, newInVirtRange bool, newpath string, newPathErr syscall.Errno) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetReadlinkatHook syscall.dstSetReadlinkatHook
+func dstSetReadlinkatHook(func(dirfd int, useCwd, inVirtRange bool, path string, pathErr syscall.Errno, out []byte, hasBuf bool, reqMax int) (n int, err syscall.Errno, handled bool))
+
+//go:linkname dstSetUnlinkatHook syscall.dstSetUnlinkatHook
+func dstSetUnlinkatHook(func(dirfd int, useCwd, inVirtRange bool, path string, pathErr syscall.Errno, flags int) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetMkdiratHook syscall.dstSetMkdiratHook
+func dstSetMkdiratHook(func(dirfd int, useCwd, inVirtRange bool, path string, pathErr syscall.Errno, mode uint32) (err syscall.Errno, handled bool))
+
 func init() {
 	dstSetReadHook(dstFDRead)
 	dstSetWriteHook(dstFDWrite)
@@ -149,7 +197,7 @@ func init() {
 	dstSetFdatasyncHook(dstFDFdatasync)
 	dstSetFlockHook(dstFDFlock)
 	dstSetOFDFlockHook(dstFDOFDFlock)
-	dstSetRenameat2Hook(dstRenameat2)
+	dstSetRenameat2Hook(dstSysRenameat2)
 	dstSetFallocateHook(dstFDFallocate)
 	dstSetFutexHook(dstFutexOp)
 	dstSetMountHook(dstSysMount)
@@ -170,6 +218,22 @@ func init() {
 	dstSetDup3Hook(dstSysDup3)
 	dstSetFcntlHook(dstSysFcntl)
 	dstSetPipe2Hook(dstSysPipe2)
+	dstSetFstatatHook(dstSysFstatat)
+	dstSetStatxHook(dstSysStatx)
+	dstSetFaccessatHook(dstSysFaccessat)
+	dstSetChdirHook(dstSysChdir)
+	dstSetFchdirHook(dstSysFchdir)
+	dstSetGetcwdHook(dstSysGetcwd)
+	dstSetFchmodatHook(dstSysFchmodat)
+	dstSetFchmodHook(dstSysFchmod)
+	dstSetUtimensatHook(dstSysUtimensat)
+	dstSetFchownatHook(dstSysFchownat)
+	dstSetFchownHook(dstSysFchown)
+	dstSetLinkatHook(dstSysLinkat)
+	dstSetSymlinkatHook(dstSysSymlinkat)
+	dstSetReadlinkatHook(dstSysReadlinkat)
+	dstSetUnlinkatHook(dstSysUnlinkat)
+	dstSetMkdiratHook(dstSysMkdirat)
 }
 
 type dstFDEntry struct {
@@ -203,13 +267,20 @@ func (t *dstProcFDTable) empty() bool {
 	return len(t.slots) == 0 && len(t.rawPins) == 0
 }
 
+type dstFDSlotKey struct {
+	host uint32
+	proc uint32
+	fd   int
+}
+
 // dstFDRegistry is the per-(epoch, host, proc) virtual file descriptor table.
 // dstFDRegistry.mu is a leaf lock: callers never acquire d.mu, dstFS.mu,
 // dstMMapRegistry.mu, or dstOpenFiles.mu while holding dstFDRegistry.mu.
 var dstFDRegistry struct {
-	mu    isync.KernelMutex
-	epoch uint64
-	procs map[dstFDKey]*dstProcFDTable
+	mu         isync.KernelMutex
+	epoch      uint64
+	procs      map[dstFDKey]*dstProcFDTable
+	closedSync map[dstFDSlotKey]*uint64
 }
 
 func dstFDCurrentEpochLocked() bool {
@@ -220,6 +291,34 @@ func dstFDRollLocked() {
 	if e := dstFSEpoch(); e != dstFDRegistry.epoch || dstFDRegistry.procs == nil {
 		dstFDRegistry.epoch = e
 		dstFDRegistry.procs = make(map[dstFDKey]*dstProcFDTable)
+		dstFDRegistry.closedSync = nil
+	}
+}
+
+func dstReleaseSlotCloseSyncLocked(host, proc uint32, fd int) {
+	if !dstFSActive() || !dstFDCurrentEpochLocked() {
+		return
+	}
+	sk := dstFDSlotKey{host: host, proc: proc, fd: fd}
+	if dstFDRegistry.closedSync == nil {
+		dstFDRegistry.closedSync = make(map[dstFDSlotKey]*uint64)
+	}
+	sp := dstFDRegistry.closedSync[sk]
+	if sp == nil {
+		sp = new(uint64)
+		dstFDRegistry.closedSync[sk] = sp
+	}
+	dstKernelRaceReleaseMerge(unsafe.Pointer(sp))
+}
+
+func dstAcquireAllProcCloseSyncLocked(host, proc uint32) {
+	if !dstFSActive() || !dstFDCurrentEpochLocked() || dstFDRegistry.closedSync == nil {
+		return
+	}
+	for sk, sp := range dstFDRegistry.closedSync {
+		if sk.host == host && sk.proc == proc && sp != nil {
+			dstKernelRaceAcquire(unsafe.Pointer(sp))
+		}
 	}
 }
 
@@ -537,6 +636,7 @@ func dstCloseSlotAndCollectLocked(host, proc uint32, tbl *dstProcFDTable, fd int
 		return false
 	}
 	delete(tbl.slots, fd)
+	dstReleaseSlotCloseSyncLocked(host, proc, fd)
 	if fd < tbl.lowestFree {
 		tbl.lowestFree = fd
 	}
@@ -1002,11 +1102,20 @@ func dstDropClosedNodeForce(backend dstOpenDesc) {
 	}
 }
 
+func dstAcquireSlotCloseSyncLocked(host, proc uint32, fd int) {
+	if !dstFSActive() || !dstFDCurrentEpochLocked() || dstFDRegistry.closedSync == nil {
+		return
+	}
+	if sp := dstFDRegistry.closedSync[dstFDSlotKey{host: host, proc: proc, fd: fd}]; sp != nil {
+		dstKernelRaceAcquire(unsafe.Pointer(sp))
+	}
+}
+
 func dstFDInVirtualRange(fd int) bool {
 	return fd >= dstVirtualFDBase && fd < dstVirtualFDBase+dstVirtualFDCount
 }
 
-func dstFDLookupProcSlot(host, proc uint32, fd int) (dstOpenDesc, bool) {
+func dstFDLookupProcSlot(host, proc uint32, fd int, acquireCloseRace bool) (dstOpenDesc, bool) {
 	curHost, curProc := dstFSCurrentNode()
 	sameProc := curHost == host && curProc == proc
 	key := dstFDKey{epoch: dstFSEpoch(), host: host, proc: proc}
@@ -1017,6 +1126,9 @@ func dstFDLookupProcSlot(host, proc uint32, fd int) (dstOpenDesc, bool) {
 			if slot := tbl.slots[fd]; slot != nil && !slot.reserved && slot.desc != nil && (sameProc || slot.auxOwner == nil) {
 				desc = slot.desc
 			}
+		}
+		if desc == nil && sameProc && acquireCloseRace {
+			dstAcquireSlotCloseSyncLocked(host, proc, fd)
 		}
 	}
 	dstFDRegistry.mu.Unlock()
@@ -1043,6 +1155,9 @@ func dstFDListProc(host, proc uint32) []dstProcFDInfo {
 				}
 			}
 		}
+		if sameProc {
+			dstAcquireAllProcCloseSyncLocked(host, proc)
+		}
 	}
 	dstFDRegistry.mu.Unlock()
 	slices.SortFunc(out, func(a, b dstProcFDInfo) int {
@@ -1062,6 +1177,9 @@ func dstFDLookupCurrentMode(fd int, allowOPath bool) (dstFDEntry, syscall.Errno)
 			if slot := tbl.slots[fd]; slot != nil && !slot.reserved && slot.desc != nil {
 				desc = slot.desc
 			}
+		}
+		if desc == nil {
+			dstAcquireSlotCloseSyncLocked(host, proc, fd)
 		}
 	}
 	dstFDRegistry.mu.Unlock()
@@ -1084,6 +1202,12 @@ func dstFDLookupCurrent(fd int) (dstFDEntry, bool) {
 // reachable orderings regardless of goroutine spawn order. When allowOPath is
 // false (Linux fdget vs fdget_raw), O_PATH descriptors return EBADF.
 func dstFDLookupMode(fd int, allowOPath bool) (entry dstFDEntry, handled bool, errno syscall.Errno) {
+	if fd < 0 {
+		if !dstFSActive() {
+			return dstFDEntry{}, false, 0
+		}
+		return dstFDEntry{}, true, syscall.EBADF
+	}
 	if !dstFDInVirtualRange(fd) {
 		return dstFDEntry{}, false, 0
 	}
@@ -1334,6 +1458,9 @@ func dstNewFileFromFD(fdi int, name string) (*File, bool) {
 					slot.bound = append(slot.bound, state)
 				}
 			}
+			if adopted == nil {
+				dstAcquireSlotCloseSyncLocked(host, proc, fdi)
+			}
 		}
 		dstFDRegistry.mu.Unlock()
 		if adopted != nil {
@@ -1567,6 +1694,9 @@ func (c *dstRawConn) Write(fn func(uintptr) bool) error {
 // DUP / DUP2 / DUP3 and FCNTL on virtual FDs.
 
 func dstDupMinFD(oldfd, minFD int, cloexec bool) (int, syscall.Errno, bool) {
+	if oldfd < 0 {
+		return -1, syscall.EBADF, true
+	}
 	dstCoarseDep(dstCoarseFDID(oldfd), false)
 	dstKernelSectionEnter()
 	defer dstKernelSectionExit()
@@ -1583,6 +1713,7 @@ func dstDupMinFD(oldfd, minFD int, cloexec bool) (int, syscall.Errno, bool) {
 		}
 	}
 	if oldSlot == nil || oldSlot.reserved || oldSlot.desc == nil {
+		dstAcquireSlotCloseSyncLocked(host, proc, oldfd)
 		dstFDRegistry.mu.Unlock()
 		return -1, syscall.EBADF, true
 	}
@@ -1611,7 +1742,7 @@ func dstSysDup(oldfd int) (int, syscall.Errno, bool) {
 }
 
 func dstDupToTarget(oldfd, newfd int, cloexec, isDup3 bool) (int, syscall.Errno, bool) {
-	if newfd < 0 || newfd >= dstVirtualFDBase+dstVirtualFDCount {
+	if oldfd < 0 || newfd < 0 || newfd >= dstVirtualFDBase+dstVirtualFDCount {
 		return -1, syscall.EBADF, true
 	}
 	if newfd < dstVirtualFDBase {
@@ -1640,6 +1771,7 @@ func dstDupToTarget(oldfd, newfd int, cloexec, isDup3 bool) (int, syscall.Errno,
 		}
 	}
 	if oldSlot == nil || oldSlot.reserved || oldSlot.desc == nil {
+		dstAcquireSlotCloseSyncLocked(host, proc, oldfd)
 		dstFDRegistry.mu.Unlock()
 		return -1, syscall.EBADF, true
 	}
@@ -1822,6 +1954,9 @@ func dstDescSetStatusFlags(desc dstOpenDesc, arg int) (syscall.Errno, bool) {
 }
 
 func dstSysFcntl(fd, cmd, arg int) (int, syscall.Errno, bool) {
+	if fd < 0 {
+		return -1, syscall.EBADF, true
+	}
 	switch cmd {
 	case syscall.F_DUPFD:
 		return dstDupMinFD(fd, arg, false)
@@ -1839,6 +1974,9 @@ func dstSysFcntl(fd, cmd, arg int) (int, syscall.Errno, bool) {
 					ok = true
 					cloexec = slot.cloexec
 				}
+			}
+			if !ok {
+				dstAcquireSlotCloseSyncLocked(host, proc, fd)
 			}
 		}
 		dstFDRegistry.mu.Unlock()
@@ -1861,6 +1999,9 @@ func dstSysFcntl(fd, cmd, arg int) (int, syscall.Errno, bool) {
 					ok = true
 					slot.cloexec = arg&syscall.FD_CLOEXEC != 0
 				}
+			}
+			if !ok {
+				dstAcquireSlotCloseSyncLocked(host, proc, fd)
 			}
 		}
 		dstFDRegistry.mu.Unlock()
@@ -2165,6 +2306,9 @@ func dstFDClose(fd int) (syscall.Errno, bool) {
 				delete(dstFDRegistry.procs, key)
 			}
 		}
+		if !ok {
+			dstAcquireSlotCloseSyncLocked(host, proc, fd)
+		}
 	}
 	dstFDRegistry.mu.Unlock()
 	if !ok {
@@ -2212,25 +2356,4 @@ func dstFDFallocate(fd int, mode int, off, length int64) (syscall.Errno, bool) {
 		}
 		return syscall.EBADF, true
 	}
-}
-
-func dstRenameat2(oldpath, newpath string, flags int) (syscall.Errno, bool) {
-	const dstRenameNoreplace = 0x1
-	if flags&^dstRenameNoreplace != 0 {
-		return syscall.EINVAL, true
-	}
-	handled, err := dstRenameFlags(oldpath, newpath, flags&dstRenameNoreplace != 0)
-	if !handled {
-		return 0, false
-	}
-	if err == nil {
-		return 0, true
-	}
-	if le, ok := err.(*LinkError); ok {
-		err = le.Err
-	}
-	if e, ok := err.(syscall.Errno); ok {
-		return e, true
-	}
-	return syscall.EPERM, true
 }

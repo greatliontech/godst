@@ -2126,24 +2126,36 @@ func TestDSTFSRenameat2(t *testing.T) {
 		if e := r2("/tmp/b", "/tmp/c/", noreplace); e != syscall.EEXIST {
 			t.Fatalf("NOREPLACE onto slashed existing = %v, want EEXIST", e)
 		}
-		// The dirfd-relative form is not the simulation's: it meets the
-		// raw fence (the clock tests' recover pattern).
+		// Virtual directory fds resolve relative renameat2 paths on the
+		// simulated tree, while a real host dirfd with a relative path meets
+		// the raw fence.
 		d, err := os.Open("/tmp")
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer d.Close()
-		ob, _ := syscall.BytePtrFromString("/tmp/b")
-		nb, _ := syscall.BytePtrFromString("/tmp/z")
+		ob, _ := syscall.BytePtrFromString("b")
+		nb, _ := syscall.BytePtrFromString("z")
+		if _, _, e := syscall.Syscall6(renameat2Num(), d.Fd(),
+			uintptr(unsafe.Pointer(ob)), d.Fd(),
+			uintptr(unsafe.Pointer(nb)), noreplace, 0); e != 0 {
+			t.Fatalf("virtual dirfd renameat2 = %v, want 0", e)
+		}
+		if got, err := os.ReadFile("/tmp/z"); err != nil || string(got) != "copy" {
+			t.Fatalf("ReadFile /tmp/z after virtual dirfd renameat2 = (%q, %v), want \"copy\"", got, err)
+		}
+		if _, err := os.Stat("/tmp/b"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Stat /tmp/b after virtual dirfd renameat2 = %v, want ErrNotExist", err)
+		}
 		fencePanic := func() (p any) {
 			defer func() { p = recover() }()
-			syscall.Syscall6(renameat2Num(), d.Fd(),
-				uintptr(unsafe.Pointer(ob)), d.Fd(),
-				uintptr(unsafe.Pointer(nb)), noreplace, 0)
+			syscall.Syscall6(renameat2Num(), 3,
+				uintptr(unsafe.Pointer(nb)), 3,
+				uintptr(unsafe.Pointer(ob)), noreplace, 0)
 			return nil
 		}()
 		if fencePanic == nil || !strings.Contains(fmt.Sprint(fencePanic), "unsupported under deterministic simulation") {
-			t.Fatalf("dirfd-relative renameat2 = %v, want the fence refusal", fencePanic)
+			t.Fatalf("host dirfd-relative renameat2 = %v, want the fence refusal", fencePanic)
 		}
 	})
 }

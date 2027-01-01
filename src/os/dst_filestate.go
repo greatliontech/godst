@@ -373,27 +373,33 @@ func (s *dstFileState) sync() error {
 func (s *dstFileState) chdirHandle() error {
 	switch d := s.backend.(type) {
 	case *dstFile:
-		return d.chdirForState(s)
+		return d.chdirForState(s, false)
 	case *dstProcFile:
-		return d.chdirForState(s)
+		return d.chdirForState(s, false)
 	case *dstPipeEnd:
-		return d.chdirForState(s)
+		return d.chdirForState(s, false)
 	default:
 		return s.backend.(dstFileBackend).chdirHandle()
 	}
 }
 
 func (s *dstFileState) stat() (FileInfo, error) {
+	var fi dstFileInfo
+	var err error
 	switch d := s.backend.(type) {
 	case *dstFile:
-		return d.statForState(s, false)
+		fi, err = d.statValForState(s, false)
 	case *dstProcFile:
-		return d.statForState(s, false)
+		fi, err = d.statValForState(s, false)
 	case *dstPipeEnd:
-		return d.statForState(s, false)
+		fi, err = d.statValForState(s, false)
 	default:
 		return s.backend.(dstFileBackend).stat()
 	}
+	if err != nil {
+		return nil, err
+	}
+	return &fi, nil
 }
 
 func (s *dstFileState) readdir(n int, mode readdirMode, inRoot bool) ([]string, []DirEntry, []FileInfo, error) {
@@ -412,11 +418,11 @@ func (s *dstFileState) readdir(n int, mode readdirMode, inRoot bool) ([]string, 
 func (s *dstFileState) chmodHandle(mode FileMode) error {
 	switch d := s.backend.(type) {
 	case *dstFile:
-		return d.chmodForState(s, mode)
+		return d.chmodForState(s, mode, false)
 	case *dstProcFile:
-		return d.chmodForState(s, mode)
+		return d.chmodForState(s, mode, false)
 	case *dstPipeEnd:
-		return d.chmodForState(s, mode)
+		return d.chmodForState(s, mode, false)
 	default:
 		return s.backend.(dstFileBackend).chmodHandle(mode)
 	}
@@ -425,11 +431,11 @@ func (s *dstFileState) chmodHandle(mode FileMode) error {
 func (s *dstFileState) chownHandle(uid, gid int) error {
 	switch d := s.backend.(type) {
 	case *dstFile:
-		return d.chownForState(s, uid, gid)
+		return d.chownForState(s, uid, gid, false)
 	case *dstProcFile:
-		return d.chownForState(s, uid, gid)
+		return d.chownForState(s, uid, gid, false)
 	case *dstPipeEnd:
-		return d.chownForState(s, uid, gid)
+		return d.chownForState(s, uid, gid, false)
 	default:
 		return s.backend.(dstFileBackend).chownHandle(uid, gid)
 	}

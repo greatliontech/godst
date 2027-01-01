@@ -75,6 +75,8 @@ type dstProcEntry struct {
 	fdDirPID      int
 	fdDirHost     uint32
 	fdDirProc     uint32
+	fdLinkVFD     int
+	isFDLink      bool
 	taskStart     uint64
 	seqLeaf       string
 }
@@ -234,6 +236,10 @@ func dstProcEntryFromFile(pf *dstProcFile) dstProcEntry {
 	if pf.isFDDir {
 		permMode = dstProcFDDirPermMode(pf.fdDirHost, pf.fdDirProc)
 	}
+	linkTarget := pf.linkTarget
+	if pf.isFDLink {
+		linkTarget = ""
+	}
 	return dstProcEntry{
 		kind:          pf.entryKind,
 		mnt:           pf.mnt,
@@ -245,9 +251,12 @@ func dstProcEntryFromFile(pf *dstProcFile) dstProcEntry {
 		ownerUID:      pf.ownerUID,
 		ownerGID:      pf.ownerGID,
 		immutable:     pf.immutable,
+		linkTarget:    linkTarget,
 		fdDirPID:      pf.fdDirPID,
 		fdDirHost:     pf.fdDirHost,
 		fdDirProc:     pf.fdDirProc,
+		fdLinkVFD:     pf.fdLinkVFD,
+		isFDLink:      pf.isFDLink,
 		taskStart:     pf.taskStart,
 		seqLeaf:       pf.seqLeaf,
 	}
@@ -467,7 +476,7 @@ func dstProcLookupChildLocked(disk *dstFSDisk, procMnt *dstVFSMount, cur dstProc
 		if !probe {
 			dstCoarseRecord(dstCoarseFDIDFor(host, cur.fdDirProc, vfd), false)
 		}
-		desc, openOK := dstFDLookupProcSlot(host, cur.fdDirProc, vfd)
+		desc, openOK := dstFDLookupProcSlot(host, cur.fdDirProc, vfd, !probe)
 		if !openOK {
 			return dstProcEntry{}, dstProcEntry{}, nil, false, true, syscall.ENOENT
 		}
@@ -487,6 +496,12 @@ func dstProcLookupChildLocked(disk *dstFSDisk, procMnt *dstVFSMount, cur dstProc
 			ownerUID:      dstSimUID,
 			ownerGID:      dstSimGID,
 			linkTarget:    target,
+			fdDirPID:      cur.fdDirPID,
+			fdDirHost:     host,
+			fdDirProc:     cur.fdDirProc,
+			fdLinkVFD:     vfd,
+			isFDLink:      true,
+			taskStart:     cur.taskStart,
 		}
 		return sym, dstProcEntry{}, desc, true, true, 0
 	}
@@ -523,10 +538,13 @@ func dstProcBuildOpenBackendLocked(disk *dstFSDisk, displayPath string, res dstN
 			fdDirPID:      entry.fdDirPID,
 			fdDirHost:     entry.fdDirHost,
 			fdDirProc:     entry.fdDirProc,
+			fdLinkVFD:     entry.fdLinkVFD,
+			isFDLink:      entry.isFDLink,
 			taskStart:     entry.taskStart,
 			seqLeaf:       entry.seqLeaf,
 			fileMode:      entry.mode,
 			fileSize:      entry.size,
+			linkTarget:    entry.linkTarget,
 			canonicalPath: entry.canonicalPath,
 		}, nil
 	}
@@ -577,6 +595,8 @@ func dstProcBuildOpenBackendLocked(disk *dstFSDisk, displayPath string, res dstN
 			fdDirPID:      entry.fdDirPID,
 			fdDirHost:     entry.fdDirHost,
 			fdDirProc:     entry.fdDirProc,
+			fdLinkVFD:     entry.fdLinkVFD,
+			isFDLink:      entry.isFDLink,
 			taskStart:     entry.taskStart,
 			fileMode:      entry.mode,
 			canonicalPath: entry.canonicalPath,
@@ -616,6 +636,7 @@ func dstProcBuildOpenBackendLocked(disk *dstFSDisk, displayPath string, res dstN
 		return &dstProcFile{
 			entryKind:     entry.kind,
 			hostDisk:      disk,
+			immutable:     entry.immutable,
 			data:          initData,
 			name:          displayPath,
 			ident:         entry.ident,
@@ -638,17 +659,17 @@ func dstProcBuildOpenBackendLocked(disk *dstFSDisk, displayPath string, res dstN
 	}
 }
 
-func dstProcStatInfoResLocked(displayBase string, res dstNameiRes) (FileInfo, error) {
+func dstProcStatInfoValResLocked(displayBase string, res dstNameiRes) (dstFileInfo, error) {
 	entry := *res.procEntry
 	if entry.kind == dstProcEntryFDDir && !dstProcObserveTaskAlive(entry.fdDirHost, entry.fdDirPID, entry.fdDirProc) {
-		return nil, syscall.ENOENT
+		return dstFileInfo{}, syscall.ENOENT
 	}
 	isDir := entry.mode.IsDir()
 	nlink := 1
 	if isDir {
 		nlink = 2
 	}
-	return &dstFileInfo{
+	return dstFileInfo{
 		name:  displayBase,
 		size:  entry.size,
 		mode:  entry.mode,
@@ -658,6 +679,45 @@ func dstProcStatInfoResLocked(displayBase string, res dstNameiRes) (FileInfo, er
 		uid:   entry.ownerUID,
 		gid:   entry.ownerGID,
 	}, nil
+}
+
+func dstProcStatInfoResLocked(displayBase string, res dstNameiRes) (FileInfo, error) {
+	fi, err := dstProcStatInfoValResLocked(displayBase, res)
+	if err != nil {
+		return nil, err
+	}
+	return &fi, nil
+}
+
+func dstProcCheckEntryPerm(entry dstProcEntry, wantRWX uint32) syscall.Errno {
+	switch entry.kind {
+	case dstProcEntryTaskDir:
+		if wantRWX&dstAccessWrite != 0 {
+			return syscall.EPERM
+		}
+		if !dstProcObserveTaskAlive(entry.fdDirHost, entry.fdDirPID, entry.fdDirProc) {
+			return syscall.ESRCH
+		}
+		if wantRWX == 0 {
+			return 0
+		}
+		return dstCheckModeDAC(entry.ownerUID, entry.permMode, wantRWX)
+	case dstProcEntryFDDir:
+		if wantRWX == 0 {
+			return 0
+		}
+		permMode := FileMode(ModeDir | 0o500)
+		host, curProc := dstFSCurrentNode()
+		if entry.fdDirHost == host && entry.fdDirProc == curProc && dstProcObserveTaskAlive(entry.fdDirHost, entry.fdDirPID, entry.fdDirProc) {
+			permMode = ModeDir | 0o700
+		}
+		return dstCheckModeDAC(entry.ownerUID, permMode, wantRWX)
+	default:
+		if wantRWX == 0 {
+			return 0
+		}
+		return dstCheckModeDAC(entry.ownerUID, entry.permMode, wantRWX)
+	}
 }
 
 func dstProcChownRes(res dstNameiRes, uid, gid int) error {
@@ -690,11 +750,34 @@ func dstFormatProcFDPathLocked(disk *dstFSDisk, mnt *dstVFSMount, canonicalPath 
 	return parentPath + "/" + mpName + suffix
 }
 
-func dstProcReadlinkRes(res dstNameiRes) (string, error) {
-	if res.procEntry != nil && res.procEntry.kind == dstProcEntrySymlink {
-		return res.procEntry.linkTarget, nil
+func dstProcReadlinkEntryLocked(disk *dstFSDisk, entry *dstProcEntry, notSymErr syscall.Errno) (string, syscall.Errno) {
+	if entry == nil || entry.kind != dstProcEntrySymlink {
+		return "", notSymErr
 	}
-	return "", syscall.EINVAL
+	target := entry.linkTarget
+	if entry.isFDLink && target == "" {
+		if !dstProcObserveTaskAlive(entry.fdDirHost, entry.fdDirPID, entry.fdDirProc) {
+			return "", syscall.ENOENT
+		}
+		dstCoarseRecord(dstCoarseFDIDFor(entry.fdDirHost, entry.fdDirProc, entry.fdLinkVFD), false)
+		desc, openOK := dstFDLookupProcSlot(entry.fdDirHost, entry.fdDirProc, entry.fdLinkVFD, true)
+		if !openOK {
+			return "", syscall.ENOENT
+		}
+		target = dstProcFormatDescTargetLocked(disk, desc, false)
+	}
+	if len(target) >= 4096 {
+		return "", syscall.ENAMETOOLONG
+	}
+	return target, 0
+}
+
+func dstProcReadlinkRes(res dstNameiRes) (string, error) {
+	target, errno := dstProcReadlinkEntryLocked(dstFSDiskHere(), res.procEntry, syscall.EINVAL)
+	if errno != 0 {
+		return "", errno
+	}
+	return target, nil
 }
 
 // dstProcBootIDContents renders the boot_id leaf: the canonical lowercase
@@ -762,8 +845,11 @@ type dstProcFile struct {
 	fdDirPID      int
 	fdDirHost     uint32
 	fdDirProc     uint32
+	fdLinkVFD     int
+	isFDLink      bool
 	fileMode      FileMode
 	fileSize      int64
+	linkTarget    string
 	canonicalPath string
 	closed        bool
 	closeSync     uint64
@@ -1088,8 +1174,8 @@ func (f *dstProcFile) readdirForState(s *dstFileState, n int, mode readdirMode, 
 	return nil, dirents, infos, nil
 }
 
-func (f *dstProcFile) chdirForState(s *dstFileState) error {
-	if err := f.checkLiveForState(s, false, false, true); err != nil {
+func (f *dstProcFile) chdirForState(s *dstFileState, afterDep bool) error {
+	if err := f.checkLiveForState(s, false, afterDep, true); err != nil {
 		return err
 	}
 	if !f.isDir {
@@ -1101,16 +1187,19 @@ func (f *dstProcFile) chdirForState(s *dstFileState) error {
 	return dstErrUnsupportedFS
 }
 
-func (f *dstProcFile) chmodForState(s *dstFileState, _ FileMode) error {
-	if err := f.checkLiveForState(s, false, false, false); err != nil {
+func (f *dstProcFile) chmodForState(s *dstFileState, _ FileMode, afterDep bool) error {
+	if err := f.checkLiveForState(s, false, afterDep, false); err != nil {
 		return err
 	}
 	return syscall.EPERM
 }
 
-func (f *dstProcFile) chownForState(s *dstFileState, uid, gid int) error {
-	if err := f.checkLiveForState(s, false, false, false); err != nil {
+func (f *dstProcFile) chownForState(s *dstFileState, uid, gid int, afterDep bool) error {
+	if err := f.checkLiveForState(s, false, afterDep, false); err != nil {
 		return err
+	}
+	if f.immutable && (uint32(uid) != dstNoChangeID || uint32(gid) != dstNoChangeID) {
+		return syscall.EPERM
 	}
 	if errno := dstCheckChownCred(f.ownerUID, uid, gid); errno != 0 {
 		return errno
@@ -1161,23 +1250,23 @@ func (f *dstProcFile) seekForState(s *dstFileState, offset int64, whence int, af
 	return pos, nil
 }
 
-func (f *dstProcFile) statForState(s *dstFileState, afterDep bool) (FileInfo, error) {
+func (f *dstProcFile) statValForState(s *dstFileState, afterDep bool) (dstFileInfo, error) {
 	if err := f.checkLiveForState(s, false, afterDep, true); err != nil {
-		return nil, err
+		return dstFileInfo{}, err
 	}
 	if f.isFDDir && !dstProcObserveTaskAlive(f.fdDirHost, f.fdDirPID, f.fdDirProc) {
-		return nil, syscall.ENOENT
+		return dstFileInfo{}, syscall.ENOENT
 	}
 	nlink := 1
 	if f.isDir {
 		nlink = 2
 	}
-	pathName := f.name
+	var baseName string
 	if s != nil {
-		pathName = s.name
+		baseName = filepathlite.Base(s.name)
 	}
-	return &dstFileInfo{
-		name:  filepathlite.Base(pathName),
+	return dstFileInfo{
+		name:  baseName,
 		size:  f.fileSize,
 		mode:  f.fileMode,
 		isDir: f.isDir,

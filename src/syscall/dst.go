@@ -56,7 +56,7 @@ type dstMunmapHook func(data []byte) (err Errno, handled bool)
 type dstMprotectHook func(data []byte, prot int) (err Errno, handled bool)
 type dstMadviseHook func(data []byte, advice int) (err Errno, handled bool)
 type dstKillHook func(pid int, sig Signal) (err Errno, handled bool)
-type dstRenameat2Hook func(oldpath, newpath string, flags int) (err Errno, handled bool)
+type dstRenameat2Hook func(olddirfd int, oldUseCwd, oldInVirtRange bool, oldpath string, oldPathErr Errno, newdirfd int, newUseCwd, newInVirtRange bool, newpath string, newPathErr Errno, flags uint32) (err Errno, handled bool)
 type dstFallocateHook func(fd int, mode int, off, length int64) (err Errno, handled bool)
 type dstFutexHook func(addr *uint32, op int, val uint32, timeoutNs int64, hasTimeout bool) (ret int, err Errno, handled bool)
 type dstSetsockoptHook func(fd, level, opt int, val []byte) (err Errno, handled bool)
@@ -168,11 +168,11 @@ func dstTryFutex(addr *uint32, op int, val uint32, timeoutNs int64, hasTimeout b
 	return dstFutexHookFn(addr, op, val, timeoutNs, hasTimeout)
 }
 
-func dstTryRenameat2(oldpath, newpath string, flags int) (err Errno, handled bool) {
+func dstTryRenameat2(olddirfd int, oldUseCwd, oldInVirtRange bool, oldpath string, oldPathErr Errno, newdirfd int, newUseCwd, newInVirtRange bool, newpath string, newPathErr Errno, flags uint32) (err Errno, handled bool) {
 	if !dstHookActive() || dstRenameat2HookFn == nil {
 		return 0, false
 	}
-	return dstRenameat2HookFn(oldpath, newpath, flags)
+	return dstRenameat2HookFn(olddirfd, oldUseCwd, oldInVirtRange, oldpath, oldPathErr, newdirfd, newUseCwd, newInVirtRange, newpath, newPathErr, flags)
 }
 
 func dstHookActive() bool {

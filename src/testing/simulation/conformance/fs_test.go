@@ -1854,21 +1854,6 @@ func fsAllowlist() []allowEntry {
 			},
 		},
 		{
-			key:  "fs-rawfd-fence-loud",
-			cite: `design.md §In-memory deterministic filesystem (the virtual-fd paragraph): "Fd() on a CLOSED simulated file reports -1 ... so a raw syscall naming that -1 meets the raw boundary's fence (the loud unsupported refusal) where the host kernel answers EBADF for a closed real descriptor: a deliberate loud-refusal divergence"`,
-			match: func(o op, host, sim outcome) bool {
-				return (strings.HasPrefix(o.name, "fdatasync-") ||
-					strings.HasPrefix(o.name, "flock(") ||
-					strings.HasPrefix(o.name, "ofdflock(") ||
-					strings.HasPrefix(o.name, "fsetxattr(") ||
-					strings.HasPrefix(o.name, "fgetxattr(") ||
-					strings.HasPrefix(o.name, "flistxattr(") ||
-					strings.HasPrefix(o.name, "fremovexattr(") ||
-					strings.HasPrefix(o.name, "mknodat(")) &&
-					host.Err == "errno:EBADF" && sim.Err == "panic:dst-unsupported"
-			},
-		},
-		{
 			key:        "fs-sock-user-xattr",
 			cite:       `Linux >= 6.13 permits user.* xattrs on S_IFSOCK whereas simulated VFS enforces pre-6.13 / container-FS !S_ISREG && !S_ISDIR user.* EPERM/ENODATA stand-in semantics`,
 			applicable: func() bool { return sockUserXattrHostSupported() },
@@ -2221,8 +2206,7 @@ func fsCoverageOps() []op {
 	add(fsWrite(sy, pat(32, 10)))
 	add(fsWrite(sy, nil))
 	add(fsClose(sy))
-	// Raw op on a closed file's stale descriptor: host EBADF, sim
-	// fence (the recorded loud-refusal divergence).
+	// Raw op on a closed file's stale descriptor (-1): both host and sim answer EBADF.
 	add(fsFdatasync("fdatasync-file", sy))
 	// O_DSYNC write path (the data-only per-write barrier, distinct from
 	// full O_SYNC; same unobservable-commit caveat).

@@ -42,6 +42,22 @@ type dstDup2Hook func(oldfd, newfd int) (fd int, err Errno, handled bool)
 type dstDup3Hook func(oldfd, newfd, flags int) (fd int, err Errno, handled bool)
 type dstFcntlHook func(fd, cmd, arg int) (val int, err Errno, handled bool)
 type dstPipe2Hook func(flags int) (rfd, wfd int, err Errno, handled bool)
+type dstFstatatHook func(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, stat *Stat_t, flags int) (err Errno, handled bool)
+type dstStatxHook func(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, flags int, mask uint32, buf *[256]byte) (err Errno, handled bool)
+type dstFaccessatHook func(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, mode uint32, flags int) (err Errno, handled bool)
+type dstChdirHook func(path string, pathErr Errno) (err Errno, handled bool)
+type dstFchdirHook func(fd int) (err Errno, handled bool)
+type dstGetcwdHook func(out []byte, hasBuf bool, reqSize uintptr) (n int, err Errno, handled bool)
+type dstFchmodatHook func(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, mode uint32, flags int) (err Errno, handled bool)
+type dstFchmodHook func(fd int, mode uint32) (err Errno, handled bool)
+type dstUtimensatHook func(dirfd int, useCwd, inVirtRange, pathIsNull bool, path string, pathErr Errno, hasTimes bool, sec0, nsec0, sec1, nsec1 int64, flags int) (err Errno, handled bool)
+type dstFchownatHook func(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, uid, gid, flags int) (err Errno, handled bool)
+type dstFchownHook func(fd, uid, gid int) (err Errno, handled bool)
+type dstLinkatHook func(olddirfd int, oldUseCwd, oldInVirtRange bool, oldpath string, oldPathErr Errno, newdirfd int, newUseCwd, newInVirtRange bool, newpath string, newPathErr Errno, flags int) (err Errno, handled bool)
+type dstSymlinkatHook func(oldpath string, oldPathErr Errno, newdirfd int, newUseCwd, newInVirtRange bool, newpath string, newPathErr Errno) (err Errno, handled bool)
+type dstReadlinkatHook func(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, out []byte, hasBuf bool, reqMax int) (n int, err Errno, handled bool)
+type dstUnlinkatHook func(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, flags int) (err Errno, handled bool)
+type dstMkdiratHook func(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, mode uint32) (err Errno, handled bool)
 
 var dstStatfsHookFn dstStatfsHook
 var dstFstatfsHookFn dstFstatfsHook
@@ -64,6 +80,22 @@ var dstDup2HookFn dstDup2Hook
 var dstDup3HookFn dstDup3Hook
 var dstFcntlHookFn dstFcntlHook
 var dstPipe2HookFn dstPipe2Hook
+var dstFstatatHookFn dstFstatatHook
+var dstStatxHookFn dstStatxHook
+var dstFaccessatHookFn dstFaccessatHook
+var dstChdirHookFn dstChdirHook
+var dstFchdirHookFn dstFchdirHook
+var dstGetcwdHookFn dstGetcwdHook
+var dstFchmodatHookFn dstFchmodatHook
+var dstFchmodHookFn dstFchmodHook
+var dstUtimensatHookFn dstUtimensatHook
+var dstFchownatHookFn dstFchownatHook
+var dstFchownHookFn dstFchownHook
+var dstLinkatHookFn dstLinkatHook
+var dstSymlinkatHookFn dstSymlinkatHook
+var dstReadlinkatHookFn dstReadlinkatHook
+var dstUnlinkatHookFn dstUnlinkatHook
+var dstMkdiratHookFn dstMkdiratHook
 
 //go:linkname dstSetStatfsHook
 func dstSetStatfsHook(fn dstStatfsHook) { dstStatfsHookFn = fn }
@@ -127,6 +159,54 @@ func dstSetFcntlHook(fn dstFcntlHook) { dstFcntlHookFn = fn }
 
 //go:linkname dstSetPipe2Hook
 func dstSetPipe2Hook(fn dstPipe2Hook) { dstPipe2HookFn = fn }
+
+//go:linkname dstSetFstatatHook
+func dstSetFstatatHook(fn dstFstatatHook) { dstFstatatHookFn = fn }
+
+//go:linkname dstSetStatxHook
+func dstSetStatxHook(fn dstStatxHook) { dstStatxHookFn = fn }
+
+//go:linkname dstSetFaccessatHook
+func dstSetFaccessatHook(fn dstFaccessatHook) { dstFaccessatHookFn = fn }
+
+//go:linkname dstSetChdirHook
+func dstSetChdirHook(fn dstChdirHook) { dstChdirHookFn = fn }
+
+//go:linkname dstSetFchdirHook
+func dstSetFchdirHook(fn dstFchdirHook) { dstFchdirHookFn = fn }
+
+//go:linkname dstSetGetcwdHook
+func dstSetGetcwdHook(fn dstGetcwdHook) { dstGetcwdHookFn = fn }
+
+//go:linkname dstSetFchmodatHook
+func dstSetFchmodatHook(fn dstFchmodatHook) { dstFchmodatHookFn = fn }
+
+//go:linkname dstSetFchmodHook
+func dstSetFchmodHook(fn dstFchmodHook) { dstFchmodHookFn = fn }
+
+//go:linkname dstSetUtimensatHook
+func dstSetUtimensatHook(fn dstUtimensatHook) { dstUtimensatHookFn = fn }
+
+//go:linkname dstSetFchownatHook
+func dstSetFchownatHook(fn dstFchownatHook) { dstFchownatHookFn = fn }
+
+//go:linkname dstSetFchownHook
+func dstSetFchownHook(fn dstFchownHook) { dstFchownHookFn = fn }
+
+//go:linkname dstSetLinkatHook
+func dstSetLinkatHook(fn dstLinkatHook) { dstLinkatHookFn = fn }
+
+//go:linkname dstSetSymlinkatHook
+func dstSetSymlinkatHook(fn dstSymlinkatHook) { dstSymlinkatHookFn = fn }
+
+//go:linkname dstSetReadlinkatHook
+func dstSetReadlinkatHook(fn dstReadlinkatHook) { dstReadlinkatHookFn = fn }
+
+//go:linkname dstSetUnlinkatHook
+func dstSetUnlinkatHook(fn dstUnlinkatHook) { dstUnlinkatHookFn = fn }
+
+//go:linkname dstSetMkdiratHook
+func dstSetMkdiratHook(fn dstMkdiratHook) { dstMkdiratHookFn = fn }
 
 func dstTryStatfs(path string, buf *Statfs_t) (err Errno, handled bool) {
 	if !dstHookActive() || dstStatfsHookFn == nil {
@@ -275,6 +355,118 @@ func dstTryPipe2(flags int) (rfd, wfd int, err Errno, handled bool) {
 	return dstPipe2HookFn(flags)
 }
 
+func dstTryFstatat(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, stat *Stat_t, flags int) (err Errno, handled bool) {
+	if !dstHookActive() || dstFstatatHookFn == nil {
+		return 0, false
+	}
+	return dstFstatatHookFn(dirfd, useCwd, inVirtRange, path, pathErr, stat, flags)
+}
+
+func dstTryStatx(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, flags int, mask uint32, buf *[256]byte) (err Errno, handled bool) {
+	if !dstHookActive() || dstStatxHookFn == nil {
+		return 0, false
+	}
+	return dstStatxHookFn(dirfd, useCwd, inVirtRange, path, pathErr, flags, mask, buf)
+}
+
+func dstTryFaccessat(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, mode uint32, flags int) (err Errno, handled bool) {
+	if !dstHookActive() || dstFaccessatHookFn == nil {
+		return 0, false
+	}
+	return dstFaccessatHookFn(dirfd, useCwd, inVirtRange, path, pathErr, mode, flags)
+}
+
+func dstTryChdir(path string, pathErr Errno) (err Errno, handled bool) {
+	if !dstHookActive() || dstChdirHookFn == nil {
+		return 0, false
+	}
+	return dstChdirHookFn(path, pathErr)
+}
+
+func dstTryFchdir(fd int) (err Errno, handled bool) {
+	if !dstHookActive() || dstFchdirHookFn == nil {
+		return 0, false
+	}
+	return dstFchdirHookFn(fd)
+}
+
+func dstTryGetcwd(out []byte, hasBuf bool, reqSize uintptr) (n int, err Errno, handled bool) {
+	if !dstHookActive() || dstGetcwdHookFn == nil {
+		return 0, 0, false
+	}
+	return dstGetcwdHookFn(out, hasBuf, reqSize)
+}
+
+func dstTryFchmodat(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, mode uint32, flags int) (err Errno, handled bool) {
+	if !dstHookActive() || dstFchmodatHookFn == nil {
+		return 0, false
+	}
+	return dstFchmodatHookFn(dirfd, useCwd, inVirtRange, path, pathErr, mode, flags)
+}
+
+func dstTryFchmod(fd int, mode uint32) (err Errno, handled bool) {
+	if !dstHookActive() || dstFchmodHookFn == nil {
+		return 0, false
+	}
+	return dstFchmodHookFn(fd, mode)
+}
+
+func dstTryUtimensat(dirfd int, useCwd, inVirtRange, pathIsNull bool, path string, pathErr Errno, hasTimes bool, sec0, nsec0, sec1, nsec1 int64, flags int) (err Errno, handled bool) {
+	if !dstHookActive() || dstUtimensatHookFn == nil {
+		return 0, false
+	}
+	return dstUtimensatHookFn(dirfd, useCwd, inVirtRange, pathIsNull, path, pathErr, hasTimes, sec0, nsec0, sec1, nsec1, flags)
+}
+
+func dstTryFchownat(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, uid, gid, flags int) (err Errno, handled bool) {
+	if !dstHookActive() || dstFchownatHookFn == nil {
+		return 0, false
+	}
+	return dstFchownatHookFn(dirfd, useCwd, inVirtRange, path, pathErr, uid, gid, flags)
+}
+
+func dstTryFchown(fd, uid, gid int) (err Errno, handled bool) {
+	if !dstHookActive() || dstFchownHookFn == nil {
+		return 0, false
+	}
+	return dstFchownHookFn(fd, uid, gid)
+}
+
+func dstTryLinkat(olddirfd int, oldUseCwd, oldInVirtRange bool, oldpath string, oldPathErr Errno, newdirfd int, newUseCwd, newInVirtRange bool, newpath string, newPathErr Errno, flags int) (err Errno, handled bool) {
+	if !dstHookActive() || dstLinkatHookFn == nil {
+		return 0, false
+	}
+	return dstLinkatHookFn(olddirfd, oldUseCwd, oldInVirtRange, oldpath, oldPathErr, newdirfd, newUseCwd, newInVirtRange, newpath, newPathErr, flags)
+}
+
+func dstTrySymlinkat(oldpath string, oldPathErr Errno, newdirfd int, newUseCwd, newInVirtRange bool, newpath string, newPathErr Errno) (err Errno, handled bool) {
+	if !dstHookActive() || dstSymlinkatHookFn == nil {
+		return 0, false
+	}
+	return dstSymlinkatHookFn(oldpath, oldPathErr, newdirfd, newUseCwd, newInVirtRange, newpath, newPathErr)
+}
+
+func dstTryReadlinkat(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, out []byte, hasBuf bool, reqMax int) (n int, err Errno, handled bool) {
+	if !dstHookActive() || dstReadlinkatHookFn == nil {
+		return 0, 0, false
+	}
+	return dstReadlinkatHookFn(dirfd, useCwd, inVirtRange, path, pathErr, out, hasBuf, reqMax)
+}
+
+func dstTryUnlinkat(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, flags int) (err Errno, handled bool) {
+	if !dstHookActive() || dstUnlinkatHookFn == nil {
+		return 0, false
+	}
+	return dstUnlinkatHookFn(dirfd, useCwd, inVirtRange, path, pathErr, flags)
+}
+
+func dstTryMkdirat(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, mode uint32) (err Errno, handled bool) {
+	if !dstHookActive() || dstMkdiratHookFn == nil {
+		return 0, false
+	}
+	return dstMkdiratHookFn(dirfd, useCwd, inVirtRange, path, pathErr, mode)
+}
+
 // dstSyscallHostClose reports whether a bubble goroutine is closing a real
 // (non-virtual) fd number. Such a close must NEVER reach the real kernel: the
 // harness and the simulated process share the one real fd table, so a close
@@ -302,6 +494,18 @@ func dstTryPipe2(flags int) (rfd, wfd int, err Errno, handled bool) {
 func dstVirtFDArg(a uintptr) (fd int, ok bool) {
 	fd = int(int32(a))
 	return fd, fd >= dstVirtualFDBase && fd < dstVirtualFDBase+dstVirtualFDCount
+}
+
+// dstSimFDArg reports whether a 32-bit descriptor argument belongs to the
+// simulated descriptor layer rather than a real non-negative host fd: either
+// an in-range virtual descriptor or a negative descriptor such as -1 from a
+// closed simulated *os.File.Fd(), which can never name a host descriptor and
+// returns EBADF cleanly instead of panicking at the raw fence.
+//
+//go:nosplit
+func dstSimFDArg(a uintptr) (fd int, ok bool) {
+	fd, inVirt := dstVirtFDArg(a)
+	return fd, fd < 0 || inVirt
 }
 
 //go:nosplit

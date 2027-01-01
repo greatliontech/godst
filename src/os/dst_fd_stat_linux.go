@@ -23,28 +23,32 @@ func dstStatfsVal[T ~int32 | ~uint32 | ~int64](_ T, v int64) T {
 	return T(v)
 }
 
+func dstTimespecVal[T ~int32 | ~int64](_ T, v int64) T {
+	return T(v)
+}
+
 func dstFDFstat(fd int, stat *syscall.Stat_t) (syscall.Errno, bool) {
 	entry, handled, errno := dstFDLookupMode(fd, true)
 	if !handled || errno != 0 {
 		return errno, handled
 	}
-	if stat == nil {
-		return syscall.EFAULT, true
-	}
-	var info FileInfo
+	var dfi dstFileInfo
 	var err error
 	switch b := entry.backend.(type) {
 	case *dstFile:
-		info, err = b.statForState(nil, true)
+		dfi, err = b.statValForState(nil, true)
 	case *dstPipeEnd:
-		info, err = b.statForState(nil, true)
+		dfi, err = b.statValForState(nil, true)
 	default:
-		info, err = entry.backend.(*dstProcFile).statForState(nil, true)
+		dfi, err = entry.backend.(*dstProcFile).statValForState(nil, true)
 	}
 	if errno := dstFDErr(err); errno != 0 {
 		return errno, true
 	}
-	dstFillStatFromInfo(stat, info.(*dstFileInfo))
+	if stat == nil {
+		return syscall.EFAULT, true
+	}
+	dstFillStatFromInfo(stat, &dfi)
 	return 0, true
 }
 
@@ -56,13 +60,12 @@ func dstFillStatFromInfo(stat *syscall.Stat_t, dfi *dstFileInfo) {
 	stat.Uid = dfi.uid
 	stat.Gid = dfi.gid
 	if dfi.hasTree {
-		// (st_dev, st_ino) is the file-identity pair inode-keyed SUTs (the
-		// SQLite/LMDB per-file lock-dedup pattern) require: dev derives from the
-		// owning host's id (+1 so no simulated device is 0), ino is the node's
-		// synthetic inode. Proc-overlay and anonymous-pipe FileInfos carry no
-		// tree node and keep (dev, ino) zero.
+		// (st_dev, st_ino) is the file-identity pair inode-keyed SUTs require.
+		// VFS nodes and anonymous pipefs pipes populate synthetic device and
+		// inode numbers, whereas /proc overlay entries keep (dev, ino) zero.
 		stat.Dev = dstStatDev(stat.Dev, dstEncodeDev(0, dfi.devMinor))
 		stat.Ino = dfi.ino
+		dstSetStatIno32(stat, dfi.ino)
 		stat.Blocks = dfi.blocks
 		if !dfi.isDir {
 			// The live hard-link count; 0 for an unlinked-but-open file,
@@ -95,10 +98,15 @@ func dstFillStatFromInfo(stat *syscall.Stat_t, dfi *dstFileInfo) {
 	}
 	if !dfi.modTime.IsZero() {
 		// Proc-overlay entries keep zero timestamps so a synthetic zero
-		// time.Time never turns into UnixNano's negative epoch offset.
-		stat.Mtim = syscall.NsecToTimespec(dfi.modTime.UnixNano())
-		stat.Atim = stat.Mtim
-		stat.Ctim = stat.Mtim
+		// time.Time never turns into a negative epoch offset, while extreme
+		// 64-bit timestamps convert via Unix and Nanosecond without int64
+		// UnixNano overflow.
+		var ts syscall.Timespec
+		ts.Sec = dstTimespecVal(ts.Sec, dfi.modTime.Unix())
+		ts.Nsec = dstTimespecVal(ts.Nsec, int64(dfi.modTime.Nanosecond()))
+		stat.Mtim = ts
+		stat.Atim = ts
+		stat.Ctim = ts
 	}
 }
 

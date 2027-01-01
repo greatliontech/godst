@@ -186,12 +186,16 @@ func TestDSTOFDLockFencesUnsupportedFcntlAndRawSyscall(t *testing.T) {
 			lk := syscall.Flock_t{Type: syscall.F_WRLCK, Len: 1}
 			_, _, _ = syscall.RawSyscall(fcntlTrap, vfd, testFcntlOFDSetlk, uintptr(unsafe.Pointer(&lk)))
 		})
-		// Host / closed (-1) fd meets the raw fence.
-		_ = f.Close()
-		expectFence("closed File.Fd() (-1) F_OFD_SETLK", func() {
+		// Real host fd >= 0 meets the raw fence, while closed File.Fd() (-1) answers EBADF.
+		expectFence("host fd 1 F_OFD_SETLK", func() {
 			lk := syscall.Flock_t{Type: syscall.F_WRLCK, Len: 1}
-			_ = syscall.FcntlFlock(f.Fd(), testFcntlOFDSetlk, &lk)
+			_ = syscall.FcntlFlock(1, testFcntlOFDSetlk, &lk)
 		})
+		_ = f.Close()
+		lk := syscall.Flock_t{Type: syscall.F_WRLCK, Len: 1}
+		if err := syscall.FcntlFlock(f.Fd(), testFcntlOFDSetlk, &lk); !errors.Is(err, syscall.EBADF) {
+			t.Fatalf("closed File.Fd() (-1) F_OFD_SETLK = %v, want EBADF", err)
+		}
 	})
 }
 

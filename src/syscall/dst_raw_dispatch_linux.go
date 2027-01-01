@@ -68,6 +68,9 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 	if r1, err, handled := dstRawNbDispatch(trap, a1, a2); handled {
 		return r1, err, true
 	}
+	if r1, err, handled := dstRawAtDispatch(trap, a1, a2, a3, a4, a5); handled {
+		return r1, err, true
+	}
 	if trap == SYS_MOUNT {
 		var srcp, tgtp, fsp, datap *byte
 		if a1 != 0 {
@@ -156,21 +159,21 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		return dstRawOpenat2(dirfd, useCwd, inVirtRange, pathp, howSlice)
 	}
 	if trap == SYS_DUP {
-		fd, ok := dstVirtFDArg(a1)
+		fd, ok := dstSimFDArg(a1)
 		if !ok {
 			return 0, 0, false
 		}
 		return dstRawDup(fd)
 	}
 	if trap == dstSysDup2 {
-		fd, ok := dstVirtFDArg(a1)
+		fd, ok := dstSimFDArg(a1)
 		if !ok {
 			return 0, 0, false
 		}
 		return dstRawDup2(trap, fd, int(int32(a2)))
 	}
 	if trap == SYS_DUP3 {
-		fd, ok := dstVirtFDArg(a1)
+		fd, ok := dstSimFDArg(a1)
 		if !ok {
 			return 0, 0, false
 		}
@@ -194,7 +197,7 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		}
 		return dstRawSetxattr(trap, pathp, (*byte)(unsafe.Pointer(a2)), valp, a4, flags, trap == SYS_LSETXATTR)
 	case SYS_FSETXATTR:
-		fd, ok := dstVirtFDArg(a1)
+		fd, ok := dstSimFDArg(a1)
 		if !ok {
 			return 0, 0, false
 		}
@@ -223,7 +226,7 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		}
 		return dstRawGetxattr(trap, pathp, (*byte)(unsafe.Pointer(a2)), valp, a4, trap == SYS_LGETXATTR)
 	case SYS_FGETXATTR:
-		fd, ok := dstVirtFDArg(a1)
+		fd, ok := dstSimFDArg(a1)
 		if !ok {
 			return 0, 0, false
 		}
@@ -245,7 +248,7 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		}
 		return dstRawListxattr(trap, (*byte)(unsafe.Pointer(a1)), listp, a3, trap == SYS_LLISTXATTR)
 	case SYS_FLISTXATTR:
-		fd, ok := dstVirtFDArg(a1)
+		fd, ok := dstSimFDArg(a1)
 		if !ok {
 			return 0, 0, false
 		}
@@ -264,7 +267,7 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		}
 		return dstRawRemovexattr(trap, pathp, (*byte)(unsafe.Pointer(a2)), trap == SYS_LREMOVEXATTR)
 	case SYS_FREMOVEXATTR:
-		fd, ok := dstVirtFDArg(a1)
+		fd, ok := dstSimFDArg(a1)
 		if !ok {
 			return 0, 0, false
 		}
@@ -272,18 +275,6 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 			return 0, EFAULT, true
 		}
 		return dstRawFremovexattr(fd, (*byte)(unsafe.Pointer(a2)))
-	}
-	if trap == dstSysRenameat2 {
-		// renameat2(olddirfd, oldpath, newdirfd, newpath, flags): only the
-		// AT_FDCWD-relative form is the simulation's — a dirfd-relative form
-		// names a virtual directory fd the model does not resolve renames
-		// relative to; the fence decides those. The path
-		// pointers convert here, in nosplit code, so the splittable helper
-		// receives real pointers a stack copy adjusts.
-		if int(int32(a1)) != _AT_FDCWD || int(int32(a3)) != _AT_FDCWD || a2 == 0 || a4 == 0 {
-			return 0, 0, false
-		}
-		return dstRawRenameat2((*byte)(unsafe.Pointer(a2)), (*byte)(unsafe.Pointer(a4)), a5)
 	}
 	if trap == SYS_FUTEX {
 		// futex(uaddr, op, val, timeout, uaddr2, val3): only the SHARED
@@ -330,7 +321,7 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		return dstRawStatfs((*byte)(unsafe.Pointer(a1)), buf)
 	}
 	if trap == dstSysFstatfs {
-		fd, ok := dstVirtFDArg(a1)
+		fd, ok := dstSimFDArg(a1)
 		if !ok {
 			return 0, 0, false
 		}
@@ -348,7 +339,7 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		return dstRawFstatfs(fd, buf)
 	}
 	if trap == SYS_FCNTL || trap == fcntl64Syscall {
-		fd, ok := dstVirtFDArg(a1)
+		fd, ok := dstSimFDArg(a1)
 		if !ok {
 			return 0, 0, false
 		}
@@ -404,10 +395,16 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		// pointer and adjusts it if the stack moves under the helper.
 		data := unsafe.Slice((*byte)(unsafe.Pointer(a1)), int(a2))
 		return dstRawMapping(trap, data, a3)
-	case SYS_FSYNC, SYS_FDATASYNC, SYS_FLOCK, SYS_CLOSE:
-		fd, ok := dstVirtFDArg(a1)
+	case SYS_FSYNC, SYS_FDATASYNC, SYS_FLOCK:
+		fd, ok := dstSimFDArg(a1)
 		if !ok {
 			return 0, 0, false // a host descriptor: the fence decides
+		}
+		return dstRawFD(trap, fd, uintptr(int32(a2)))
+	case SYS_CLOSE:
+		fd, ok := dstVirtFDArg(a1)
+		if !ok {
+			return 0, 0, false // a host or negative descriptor: dstSyscallHostClose handles it
 		}
 		return dstRawFD(trap, fd, uintptr(int32(a2)))
 	case SYS_FALLOCATE:
@@ -417,7 +414,7 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		// and len into lo/hi register pairs (x/sys and the named wrapper agree).
 		// Register tests and arithmetic only — nosplit-safe — before the
 		// splittable helper.
-		fd, ok := dstVirtFDArg(a1)
+		fd, ok := dstSimFDArg(a1)
 		if !ok {
 			return 0, 0, false // a host descriptor: the fence decides
 		}
@@ -430,11 +427,9 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		}
 		return dstRawFallocate(fd, int(int32(a2)), off, length)
 	}
-	// Everything else on a virtual fd — read/write/pread/pwrite/lseek/fstat —
-	// stays fenced at the raw boundary. Their argument shapes are not uniform
-	// across the trampolines (offsets ride the 6-argument form; fstat's buffer
-	// layout is arch-specific), and a SUT reaches them through os.File, whose
-	// named wrappers already dispatch.
+	// Everything else on a virtual fd, including read, write, pread, pwrite,
+	// and lseek, stays fenced at the raw boundary until raw data traps land,
+	// while named os.File and syscall wrappers already dispatch.
 	return 0, 0, false
 }
 
@@ -656,35 +651,10 @@ func dstRawFallocate(fd int, mode int, off, length int64) (r1 uintptr, err Errno
 	return 0, 0, true
 }
 
-// dstRawRenameat2 performs an AT_FDCWD renameat2 the simulation owns. Like
-// dstRawMapping it never falls through: the fence would refuse the operation
-// anyway, and refusing here preserves the no-splittable-call-before-fall-
-// through rule. The flags allowlist lives in the os backend (0 and
-// RENAME_NOREPLACE modeled; RENAME_EXCHANGE / RENAME_WHITEOUT answer EINVAL,
-// the kernel's own shape for a filesystem without the capability).
-//
-//go:noinline
-func dstRawRenameat2(old, new *byte, flags uintptr) (r1 uintptr, err Errno, handled bool) {
-	oldpath, ok := dstCString(old)
-	if !ok {
-		return 0, ENAMETOOLONG, true
-	}
-	newpath, ok := dstCString(new)
-	if !ok {
-		return 0, ENAMETOOLONG, true
-	}
-	if e, ok := dstTryRenameat2(oldpath, newpath, int(flags)); ok {
-		return 0, e, true
-	}
-	dstSyscallRefuse(dstSysRenameat2)
-	return 0, 0, true
-}
-
 // dstCString reads a NUL-terminated C string into a Go string, bounded the
 // way the kernel's getname bounds a path copy: no NUL within PATH_MAX (4096)
-// answers ok=false (the caller's ENAMETOOLONG), never an unbounded walk into
-// unmapped memory a real kernel would refuse with a recoverable errno.
-// Splittable — callers hold real pointers, adjusted on stack growth.
+// answers ok=false, returning ENAMETOOLONG rather than walking unboundedly
+// into unmapped memory. Callers hold real pointers adjusted on stack growth.
 func dstCString(p *byte) (string, bool) {
 	const pathMax = 4096
 	n := 0
@@ -695,29 +665,6 @@ func dstCString(p *byte) (string, bool) {
 	}
 	return "", false
 }
-
-// dstSysRenameat2 is renameat2(2)'s number for the running architecture. The
-// frozen zsysnum tables predate the syscall (Linux 3.15) on several arches,
-// so the dst dispatch carries it for the dst-supported set. Arches outside
-// the set cannot build -tags dst at all (compile-time refusal), so the
-// switch is total.
-var dstSysRenameat2 = func() uintptr {
-	switch goarch.GOARCH {
-	case "amd64":
-		return 316
-	case "386":
-		return 353
-	case "arm":
-		return 382
-	case "arm64", "riscv64":
-		return 276
-	case "ppc64", "ppc64le":
-		return 357
-	case "s390x":
-		return 347
-	}
-	panic("dst: renameat2 number unknown for " + goarch.GOARCH)
-}()
 
 // dstRawFutex performs a shared FUTEX_WAIT/FUTEX_WAKE the simulation owns.
 // Like the other noinline helpers it never falls through after the arm has

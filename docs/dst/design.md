@@ -951,9 +951,10 @@ truncate would grant durability real disks do not, hiding exactly the bug class 
 catch). The metadata-CHANGE operations (Chmod/Chtimes, named Truncate) are implemented with the same
 contract — they mutate current state only; `TestDSTFSMetadata` pins that post-sync Chmod, Chtimes,
 and named Truncate all leave the durable image untouched, and that Chmod does not move mtime
-(chmod(2) updates only ctime, which is not modeled). One deliberate shape: `Chtimes` on a missing
-path is ENOENT even with both times zero — Linux's utimensat both-OMIT-succeeds quirk is not
-reproduced.
+(chmod(2) updates only ctime, which is not modeled). One deliberate shape on `os.Chtimes` and
+`(*os.Root).Chtimes`: `Chtimes` on a missing path is ENOENT even with both times zero — Linux's
+utimensat both-OMIT-succeeds quirk is not reproduced in `os.Chtimes`, whereas raw `utimensat` and
+`utimensat_time64` reproduce `[UTIME_OMIT, UTIME_OMIT]` immediate `0` return directly.
 
 **The file handle is a backend with a virtual fd.** `os.File` gains a dst backing chosen when the
 File is created: the tree-file backend here, and the pipe feature's `os.Pipe` landed exactly there
@@ -990,7 +991,14 @@ all 12 `*xattr` traps across `set*`, `get*`, `list*`, and `remove*`, `mknod` and
 `S_IFIFO`, `S_IFSOCK`, and regular files while returning `EPERM` on character and block devices,
 `statfs` and `fstatfs` across `EXT4_SUPER_MAGIC`, `TMPFS_MAGIC`, `PROC_SUPER_MAGIC`,
 `NSFS_MAGIC`, and `PIPEFS_MAGIC` (`0x50495045`), `pipe` and `pipe2` (`O_CLOEXEC`, `O_NONBLOCK`),
-`madvise`, `mprotect`, `munmap`, `renameat2`, `fallocate`, and shared `futex`.
+64-bit and 32-bit `*stat*` (`newfstatat`/`fstatat64`, `stat`/`stat64`, `lstat`/`lstat64`,
+`fstat`/`fstat64`, and `statx` reporting `stx_mnt_id` and `STATX_ATTR_MOUNT_ROOT`, while keeping
+legacy 32-bit 64-byte old-`stat` traps refused), `faccessat`/`faccessat2`/`access`,
+`chdir`/`fchdir`/`getcwd`, `fchmodat`/`fchmodat2`/`chmod`/`fchmod`,
+`utimensat`/`utimensat_time64`, `fchownat`/`chown*`/`lchown*`/`fchown*` (including 32-bit `uid16`
+traps), `linkat`/`link`, `symlinkat`/`symlink`, `readlinkat`/`readlink`,
+`renameat2`/`renameat`/`rename`, `unlinkat`/`unlink`/`rmdir`, `mkdirat`/`mkdir`,
+`madvise`, `mprotect`, `munmap`, `fallocate`, and shared `futex`.
 `fallocate` dispatches mode 0:
 it preallocates every unallocated 4 KB page in `[offset, offset+len)` and grows the file with zeros
 when `offset+len` exceeds EOF, checked all-or-nothing against the disk's free 4 KB blocks up front
@@ -1019,10 +1027,9 @@ when a regular file loses its last live link, durable parent entry, open handle,
 mapping (closing its host `memfd` at the same instant). Only SUT mappings retain unmapped/crashed
 tombstones in the `2^40`-byte region so stale-slice touches preserve deterministic fault/abort
 diagnostics, leaving simultaneously live views plus SUT mappings/tombstones as the remaining
-aggregate region ceiling. `renameat2` dispatches only its `AT_FDCWD`-relative form (a virtual directory
-fd exists — `os.Open(dir).Fd()` — but the model does not resolve renames relative to it, so a
-dirfd-relative form meets the fence) and routes to the modeled
-rename: flags `0` and `RENAME_NOREPLACE` are modeled — `RENAME_NOREPLACE` refuses ANY positive
+aggregate region ceiling. `renameat2`, `renameat`, and `rename` resolve both `AT_FDCWD` and virtual
+directory descriptors (including `O_PATH` directory FDs, while real host directory FDs meet the raw
+fence) and route to the modeled rename: flags `0` and `RENAME_NOREPLACE` are modeled — `RENAME_NOREPLACE` refuses ANY positive
 target with `EEXIST`, including the same-node case, ahead of the same-file no-op (the kernel's
 lookup order) — while `RENAME_EXCHANGE`/`RENAME_WHITEOUT` (and unknown bits) answer `EINVAL`, the
 kernel's own shape for a filesystem without the capability, so a caller's degradation ladder sees
@@ -1052,10 +1059,10 @@ process's simulated mappings meet the fence.
 "Split-safe" is the constraint that fixes the set: the dispatch allocates and takes locks, so it can grow
 the stack, which is fatal once a trampoline has called `entersyscall` (no P) — `Syscall`/`Syscall6` fence
 BEFORE that and therefore dispatch, while `RawSyscall`/`RawSyscall6` (reached post-`entersyscall`, and
-post-fork with no P) still refuse. Everything else on a virtual fd — `read`/`write`/`pread`/`pwrite`/
-`lseek`/`fstat`, whose argument shapes ride the 6-argument form or vary per arch — stays fenced at the
-raw boundary and is reached through `os.File`, whose named wrappers dispatch. A raw operation on a HOST
-fd, on a non-mapping address, or outside this set meets the fence exactly as before. The virtual fd
+post-fork with no P) still refuse. Unmodeled raw data and directory-stream traps on a virtual fd —
+`read`/`write`/`pread`/`pwrite`/`lseek`/`getdents64`, whose argument shapes ride the 6-argument form or
+vary per arch — stay fenced at the raw boundary until their per-arch dispatch lands and are reached
+through `os.File` and named `syscall` wrappers. A raw operation on a HOST fd, on a non-mapping address, or outside this set meets the fence exactly as before. The virtual fd
 table in `[2^30, 2^30+2^20)` carries per-slot `FD_CLOEXEC` per process and is separated from
 multi-process-refcounted open descriptions `*dstFile`, `*dstProcFile`, and `*dstPipeEnd` owning
 `(vfsmount, dentry)`, the shared cursor or stream end, `O_APPEND`/`O_NONBLOCK` status flags, the
@@ -1069,8 +1076,7 @@ pipe, and FIFO handles without clearing `O_NONBLOCK`, and returns `poll.ErrFileC
 `readlink` (`"pipe:[<ino>]"` on anonymous pipes, VFS path appending `" (deleted)"` when unlinked on
 tree files and named FIFOs), and `namei` magic-link traversal across reopen, directory walks, and
 path-following metadata/xattr calls. `Fd()` on a closed or leaked post-run simulated
-file, `/proc`, pipe, or FIFO handle reports `^uintptr(0)` (`-1`), so a raw syscall naming `-1` meets the raw boundary's
-fence where a closed virtual FD slot returns `EBADF`. Process teardown on crash or normal exit drops
+file, `/proc`, pipe, or FIFO handle reports `^uintptr(0)` (`-1`); negative 32-bit descriptors (`fd < 0`, and `dirfd < 0 && dirfd != AT_FDCWD`, which can never name a non-negative host descriptor) return `EBADF` on modeled raw FD and `*at` operations just like a closed virtual FD slot, whereas non-negative descriptors outside `[2^30, 2^30+2^20)` meet the raw boundary's fence. Process teardown on crash or normal exit drops
 only that process's virtual FD slots and `*os.File` handles while descriptions still referenced by peer
 processes stay live until their last FD slot, `*os.File`, in-flight `fdget` pin, and `MAP_SHARED`
 mapping close, whereas `CrashHost` tears down all open descriptions and ephemeral mounts on the host.
@@ -1232,9 +1238,9 @@ MISSING new ENOENT. Cross-`vfsmount` hard links and renames return `EXDEV` (incl
 mounts), and removing or renaming an active mountpoint returns `EBUSY`. Durability is per-dirent like
 every namespace edge: each link lands durably at its parent's fsync, an unsynced link dies with the
 page cache, an unsynced removal resurrects, and the reboot's link count is exactly the number of
-durable dirents reaching the node, so linked names share one inode across power loss. Raw
-`SYS_LINK`/`SYS_LINKAT` stay fenced until the metadata/namespace raw-trap increment lands, while
-`os.Link` and `(*os.Root).Link` are modeled.
+durable dirents reaching the node, so linked names share one inode across power loss. Both `os.Link`
+and `(*os.Root).Link` as well as split-safe raw `SYS_LINK` and `SYS_LINKAT` (`AT_SYMLINK_FOLLOW` and
+`AT_EMPTY_PATH` across `AT_FDCWD` and virtual `dirfd`s) are modeled.
 
 **Symbolic links (`S_IFLNK`), VFS mounts, xattrs, and special metadata nodes (`S_IFIFO`, `S_IFSOCK`)**
 are modeled over the unified physical component-wise `namei` kernel: `os.Symlink`, `os.Readlink`,
@@ -1623,8 +1629,12 @@ build probes across all five). Untagged builds remain valid upstream ports every
   `fsync`, `fdatasync`, `flock`, `fcntl` `F_OFD_GETLK` / `F_OFD_SETLK` / `F_OFD_SETLKW` / `F_DUPFD` /
   `F_DUPFD_CLOEXEC` / `F_GETFD` / `F_SETFD` / `F_GETFL` / `F_SETFL`, `openat` / `open` / `creat` /
   `openat2`, `pipe` / `pipe2`, `dup` / `dup2` / `dup3`, `close`, `mount`, `umount` / `umount2`, the 12 `*xattr` traps,
-  `mknod` / `mknodat`, `statfs`, `fstatfs`, `madvise`, `mprotect`, `munmap`, `renameat2`,
-  `fallocate`, `futex`, and virtual-socket `setsockopt` / `getsockopt` for `golang.org/x/sys/unix`.
+  `mknod` / `mknodat`, `statfs`, `fstatfs`, `*stat*` / `statx`, `faccessat` / `faccessat2` / `access`,
+  `chdir` / `fchdir` / `getcwd`, `fchmodat` / `fchmodat2` / `chmod` / `fchmod`,
+  `utimensat` / `utimensat_time64`, `fchownat` / `chown*` / `lchown*` / `fchown*`,
+  `linkat` / `link`, `symlinkat` / `symlink`, `readlinkat` / `readlink`,
+  `renameat2` / `renameat` / `rename`, `unlinkat` / `unlink` / `rmdir`, `mkdirat` / `mkdir`,
+  `madvise`, `mprotect`, `munmap`, `fallocate`, `futex`, and virtual-socket `setsockopt` / `getsockopt` for `golang.org/x/sys/unix`.
   Unissued or closed `[2^30, 2^30+2^20)` descriptors passed to those modeled `Syscall`/`Syscall6`
   traps return `EBADF`, while every unmodeled raw trap on an in-range number is refused outright,
   issued or not. `RawSyscall`/`RawSyscall6` refuse the
@@ -2310,7 +2320,10 @@ later steps add, never rewrite.
   `S_IFSOCK`), per-process virtual FD tables with multi-process shared open descriptions across VFS,
   `/proc`, anonymous pipes (`os.Pipe`, `syscall.Pipe`, `syscall.Pipe2`), and named FIFOs,
   `OPENAT`/`OPENAT2`/`O_PATH`, `os.NewFile`, `(*os.File).SyscallConn()`, `DUP*`/`fcntl`,
-  `/proc/self/fd`, and `syscall.Flock` + OFD locks.
+  `/proc/self/fd`, split-safe virtual-`dirfd` `*at` and path metadata/namespace traps
+  (`*stat*`/`statx`, `faccessat*`/`access`, `chdir`/`fchdir`/`getcwd`, `fchmodat*`/`chmod`/`fchmod`,
+  `utimensat*`, `fchownat*`/`*chown*`, `link*`, `symlink*`, `readlink*`, `rename*`,
+  `unlink*`/`rmdir`, and `mkdir*`), and `syscall.Flock` + OFD locks.
 
 - **I/O (deterministic pipes + the stdio stance). LANDED (third I/O feature).** `os.Pipe` under DST
   is an in-memory stream behind the `os.File` backend seam the disk feature built — Linux anonymous

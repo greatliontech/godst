@@ -231,6 +231,7 @@ func (disk *dstFSDisk) initMountsLocked() {
 		isProc:   true,
 	}
 	nsMnt := &dstVFSMount{
+		id:     disk.allocMountIDLocked(),
 		sb:     nsSB,
 		source: "nsfs",
 		flags:  dstMntNosuid | dstMntNodev | dstMntNoexec | dstMntRelatime,
@@ -239,6 +240,15 @@ func (disk *dstFSDisk) initMountsLocked() {
 	disk.rootMnt = rootMnt
 	disk.procMnt = procMnt
 	disk.nsMnt = nsMnt
+	disk.pipeMntID = disk.allocMountIDLocked()
+	disk.procMPNode = &dstFSNode{
+		disk:  disk,
+		sb:    rootSB,
+		isDir: true,
+		mode:  ModeDir | 0o755,
+		uid:   dstSimUID,
+		gid:   dstSimGID,
+	}
 }
 
 func (mnt *dstVFSMount) isReadonlyLocked() bool {

@@ -384,10 +384,9 @@ func dstDoSysOpenat(dirfd int, useCwd, inVirtRange bool, path string, rawFlag in
 	}
 	isAbs := len(path) > 0 && path[0] == '/'
 	needStart := !isAbs || resFlags&dstResolveInRoot != 0
-	if path != "" && !(resFlags&dstResolveBeneath != 0 && isAbs) && needStart && !useCwd && !inVirtRange {
+	if path != "" && !(resFlags&dstResolveBeneath != 0 && isAbs) && needStart && dstIsHostDirFD(dirfd, inVirtRange) {
 		return 0, 0, false
 	}
-	useDirFD := needStart && !useCwd
 	cloexec := rawFlag&syscall.O_CLOEXEC != 0
 
 	mutates := !opath && effFlag&(O_CREATE|O_TRUNC) != 0
@@ -415,99 +414,9 @@ func dstDoSysOpenat(dirfd int, useCwd, inVirtRange bool, path string, rawFlag in
 		return -1, syscall.EXDEV, true
 	}
 
-	var dirFile *dstFile
-	var dirProc *dstProcFile
-	if needStart {
-		if useCwd {
-			dstCoarseRecord(dstCoarseCwdID(), false)
-		} else {
-			dstCoarseRecord(dstCoarseFDID(dirfd), false)
-			entry, ok := dstFDLookupCurrent(dirfd)
-			if !ok {
-				return -1, syscall.EBADF, true
-			}
-			switch b := entry.backend.(type) {
-			case *dstProcFile:
-				dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
-				if !b.isDir {
-					return -1, syscall.ENOTDIR, true
-				}
-				dirProc = b
-			case *dstPipeEnd:
-				dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
-				b.p.mu.Lock()
-				cerr := b.checkMountConnectedLocked()
-				b.p.mu.Unlock()
-				if cerr != 0 {
-					return -1, cerr, true
-				}
-				return -1, syscall.ENOTDIR, true
-			default:
-				dirFile = entry.backend.(*dstFile)
-				dstCoarseRecord(uintptr(unsafe.Pointer(dirFile)), false)
-			}
-		}
-	}
-
-	lookupFlags := dstOpenLookupFlags(effFlag, opath)
-	if dstDiskSlow.Load() {
-		var dirStart dstPath
-		var dirStartProc *dstProcFile
-		var dirStartOK bool
-		if useDirFD {
-			dstKernelSectionEnter()
-			dirStart, dirStartProc, dirStartOK = dstProbeDirFDStart(dirFile, dirProc)
-			dstKernelSectionExit()
-		}
-		dstDiskDelayCheck(func(d *dstFSDisk) bool {
-			start := dstPath{mnt: d.rootMnt, dentry: d.rootDentry}
-			var startProc *dstProcFile
-			if needStart {
-				if useCwd {
-					start = dstFSCwdHere()
-				} else {
-					if !dirStartOK {
-						return true
-					}
-					if dirStartProc != nil {
-						start = dirStart
-						startProc = dirStartProc
-					} else {
-						if dirStart.mnt.isDisconnectedLocked(false) != 0 {
-							return true
-						}
-						start = dirStart
-					}
-				}
-			}
-			res, _ := dstNameiLocked(path, dstNameiReq{
-				disk:        d,
-				start:       start,
-				startProc:   startProc,
-				maxSymlinks: dstMaxSymlinks,
-				flags:       dstLookupProbe | lookupFlags,
-				resolve:     resFlags,
-			})
-			return dstResIsNonDisk(res, start.mnt)
-		})
-	}
-
-	disk, start, startProc, locked, ferr := dstLockDirFDStart(dirFile, dirProc, useDirFD, isAbs && !needStart)
+	disk, res, locked, walkErr, _ := dstAtResolvePathAfterDep(dirfd, useCwd, needStart, path, dstOpenLookupFlags(effFlag, opath), resFlags, false)
 	if !locked {
-		return -1, ferr, true
-	}
-
-	res, err := dstNameiLocked(path, dstNameiReq{
-		disk:        disk,
-		start:       start,
-		startProc:   startProc,
-		maxSymlinks: dstMaxSymlinks,
-		flags:       lookupFlags,
-		resolve:     resFlags,
-	})
-	if err != nil {
-		dstFS.mu.Unlock()
-		return -1, err.(syscall.Errno), true
+		return -1, walkErr, true
 	}
 
 	backend, needsPipeRendezvous, openErr := dstPrepareOpenBackendLocked(disk, path, path, res, effFlag, perm, opath, false, vfd)

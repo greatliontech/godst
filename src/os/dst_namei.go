@@ -151,11 +151,13 @@ type dstNameiRes struct {
 	nodeDentry         *dstFSDentry
 	anonPipe           *dstPipe      // non-nil when magic link jumped to an anonymous pipe
 	procAbs            string        // non-empty when dstLookupAllowProc resolved inside procfs or nsfs
-	procEntry          *dstProcEntry // resolved entry when procAbs != "" (nil only on missing slashed LAST_NORM O_CREAT/mknod)
+	parentProcEntry    *dstProcEntry // parent /proc directory entry when procAbs != "" resolved a child component
+	procEntry          *dstProcEntry // resolved entry when procAbs != "" (nil only on missing LAST_NORM leaf)
 	trailingSlash      bool
 	finalDot           bool // true iff resolution terminated at a "." component
 	lastNorm           bool // true iff resolution terminated at a normal directory entry component (Linux LAST_NORM)
 	isMountpoint       bool // true when dstLookupNoTerminalMount stopped at an active mountpoint entry
+	isMountRoot        bool // true when resolved target sits at the root of its vfsmount
 	touchedDiskSymlink bool // true if resolution expanded at least one physical root-disk VFS symlink
 }
 
@@ -346,6 +348,10 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 		return dstNameiRes{mnt: m, procAbs: pa, touchedDiskSymlink: touchedDiskSymlink}, e
 	}
 
+	isMntRoot := func(m *dstVFSMount, d *dstFSDentry) bool {
+		return m != nil && d != nil && d == m.root
+	}
+
 	terminalDir := func(finalDot bool) (dstNameiRes, error) {
 		cur := stack[len(stack)-1]
 		if cur.isProc {
@@ -354,6 +360,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 				mnt:                cur.mnt,
 				trailingSlash:      endsInSlash,
 				finalDot:           finalDot,
+				isMountRoot:        cur.procEntry.canonicalPath == "/proc",
 				touchedDiskSymlink: touchedDiskSymlink,
 			}, nil
 		}
@@ -374,6 +381,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 				nodeDentry:         outDentry(cur.dentry),
 				trailingSlash:      endsInSlash,
 				finalDot:           finalDot,
+				isMountRoot:        isMntRoot(cur.mnt, cur.dentry),
 				touchedDiskSymlink: touchedDiskSymlink,
 			}, nil
 		}
@@ -388,6 +396,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 			nodeDentry:         outDentry(cur.dentry),
 			trailingSlash:      endsInSlash,
 			finalDot:           finalDot,
+			isMountRoot:        isMntRoot(cur.mnt, cur.dentry),
 			touchedDiskSymlink: touchedDiskSymlink,
 		}, nil
 	}
@@ -524,11 +533,18 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 				needFDLinkTarget := readlink || (confined && shouldFollow)
 				child, magicTarget, fdTarget, isMagicLink, modeledShape, stepErrno := dstProcLookupChildLocked(req.disk, procMnt, cur.procEntry, part, probe, needFDLinkTarget)
 				if stepErrno != 0 {
-					if last && endsInSlash && noFollowFinalSlash && allowProc {
+					if last && allowProc && ((endsInSlash && noFollowFinalSlash) || (stepErrno == syscall.ENOENT && noTerminalMount)) {
+						suffix := part
+						if endsInSlash {
+							suffix += "/"
+						}
+						parentCopy := cur.procEntry
 						return dstNameiRes{
+							parentMnt:          procMnt,
+							parentProcEntry:    &parentCopy,
 							mnt:                procMnt,
-							procAbs:            cur.procEntry.canonicalPath + "/" + part + "/",
-							trailingSlash:      true,
+							procAbs:            cur.procEntry.canonicalPath + "/" + suffix,
+							trailingSlash:      endsInSlash,
 							lastNorm:           true,
 							touchedDiskSymlink: touchedDiskSymlink,
 						}, nil
@@ -619,6 +635,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 							nodeDentry:         outDentry(targetDentry),
 							trailingSlash:      endsInSlash,
 							lastNorm:           false,
+							isMountRoot:        isMntRoot(targetMnt, targetDentry),
 							touchedDiskSymlink: touchedDiskSymlink,
 						}, nil
 					case *dstPipeEnd:
@@ -647,6 +664,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 								nodeDentry:         outDentry(targetDentry),
 								trailingSlash:      endsInSlash,
 								lastNorm:           false,
+								isMountRoot:        isMntRoot(targetMnt, targetDentry),
 								touchedDiskSymlink: touchedDiskSymlink,
 							}, nil
 						}
@@ -692,6 +710,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 							procEntry:          &jumpedEntry,
 							trailingSlash:      endsInSlash,
 							lastNorm:           false,
+							isMountRoot:        target.canonicalPath == "/proc",
 							touchedDiskSymlink: touchedDiskSymlink,
 						}, nil
 					}
@@ -710,13 +729,17 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 				if !allowProc {
 					return failAt(child.mnt, true, dstErrUnsupportedFS)
 				}
+				parentCopy := cur.procEntry
 				entryCopy := child
 				return dstNameiRes{
+					parentMnt:          procMnt,
+					parentProcEntry:    &parentCopy,
 					mnt:                child.mnt,
 					procAbs:            child.canonicalPath,
 					procEntry:          &entryCopy,
 					trailingSlash:      endsInSlash,
 					lastNorm:           true,
+					isMountRoot:        child.canonicalPath == "/proc",
 					touchedDiskSymlink: touchedDiskSymlink,
 				}, nil
 			}
@@ -817,7 +840,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 					procChildMnt = c
 				}
 			}
-			if isProcMount {
+			if isProcMount && !(allowProc && last && noTerminalMount && !createDirs) {
 				if createDirs {
 					return failAt(procChildMnt, true, &PathError{Op: "mkdirat", Path: name, Err: dstErrUnsupportedFS})
 				}
@@ -842,7 +865,12 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 			var childDentry *dstFSDentry
 			isMP := false
 
-			if !noMounts && cur.mnt != nil && cur.dentry != nil && child != nil {
+			if isProcMount {
+				if child == nil {
+					child = req.disk.procMPNode
+				}
+				isMP = true
+			} else if !noMounts && cur.mnt != nil && cur.dentry != nil && child != nil {
 				if last && noTerminalMount && !createDirs {
 					isMP = req.disk.isLocalMountpointLocked(cur.dentry, part)
 				} else if mounted := cur.mnt.topChildAtLocked(cur.dentry, part); mounted != nil && !mounted.sb.isProc {
@@ -930,7 +958,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 				if assertFinalSlash && endsInSlash && child != nil && !child.isDir {
 					return failAt(stepMnt, false, syscall.ENOTDIR)
 				}
-				if childDentry == nil && !noDentry && child != nil && (child.isDir || (cur.dentry != nil && cur.dentry.children[part] != nil)) {
+				if !isProcMount && childDentry == nil && !noDentry && child != nil && (child.isDir || (cur.dentry != nil && cur.dentry.children[part] != nil)) {
 					childDentry = cur.dentry.childLocked(part, child)
 				}
 				return dstNameiRes{
@@ -944,6 +972,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 					trailingSlash:      endsInSlash,
 					lastNorm:           true,
 					isMountpoint:       isMP,
+					isMountRoot:        isMntRoot(stepMnt, childDentry),
 					touchedDiskSymlink: touchedDiskSymlink,
 				}, nil
 			}
@@ -1024,6 +1053,7 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 			trailingSlash:      endsInSlash,
 			finalDot:           lastPart == ".",
 			lastNorm:           lastPart != "" && lastPart != "." && lastPart != "..",
+			isMountRoot:        top.procEntry.canonicalPath == "/proc",
 			touchedDiskSymlink: touchedDiskSymlink,
 		}, nil
 	}

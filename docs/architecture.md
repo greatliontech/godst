@@ -276,7 +276,10 @@ and dynamically mid-run to model cluster membership changes, rolling restarts, a
   above multi-process-refcounted open descriptions across VFS files, `/proc` handles, anonymous
   pipes (`os.Pipe`, `syscall.Pipe`, `syscall.Pipe2`), and named FIFOs, supporting
   `OPENAT`/`OPENAT2`/`O_PATH`, `os.NewFile`, `(*os.File).Fd()`, `SyscallConn()`, `DUP*`, `fcntl`,
-  and `/proc/self/fd` magic links, alongside `MAP_SHARED` file mappings, `MAP_PRIVATE | MAP_ANON`
+  `/proc/self/fd` magic links, and split-safe virtual-`dirfd` `*at` metadata and namespace traps
+  covering `*stat*`/`statx`, `faccessat*`, `fchdir`/`getcwd`, `fchmodat*`, `utimensat*`, `fchownat*`,
+  `link*`, `symlink*`, `readlink*`, `rename*`, `unlink*`/`rmdir`, and `mkdir*`, alongside `MAP_SHARED`
+  file mappings, `MAP_PRIVATE | MAP_ANON`
   reservations (`PROT_NONE`, `MADV_DONTNEED`), BSD `flock`, Linux OFD byte-range locks, `fallocate`,
   `SEEK_DATA`/`SEEK_HOLE`, and shared `futex`. On `CrashProcess`, only that process's FD slots close
   while shared descriptions held by peer processes remain live. On `CrashHost`, all processes die
@@ -292,8 +295,8 @@ entropy leaks. Two dedicated suites in `src/testing/simulation/` enforce both co
 
 1. **Differential Linux Conformance (`testing/simulation/conformance`):** Exploiting build-mode
    inertness, each test generates seeded operation grammars for **pipes, named FIFOs, TCP, UDP,
-   `os` VFS, and `os.Root`**, covering symlinks, mounts, `xattrs`, owner DAC, virtual FDs, and
-   `O_PATH`/`openat2`.
+   `os` VFS, `os.Root`, and raw `*at` metadata and namespace traps**, covering symlinks, mounts,
+   `xattrs`, owner DAC, virtual FDs, `statx`, and `O_PATH`/`openat2`.
    It runs them against the **real Linux kernel** outside `simulation.Run`, replays the identical
    sequence inside `simulation.Run`, and diffs normalized error identities (`syscall.Errno`), byte
    counts, and observable state. Every intentional model simplification must appear in a checked

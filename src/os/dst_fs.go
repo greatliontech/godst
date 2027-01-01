@@ -402,6 +402,8 @@ type dstFSDisk struct {
 	rootMnt     *dstVFSMount
 	procMnt     *dstVFSMount
 	nsMnt       *dstVFSMount
+	pipeMntID   int
+	procMPNode  *dstFSNode
 	mounts      []*dstVFSMount
 	nextMountID int
 	nextSubDev  uint32
@@ -1053,6 +1055,41 @@ func dstFSNameiHereFlagsLocked(name string, flags dstLookupFlags) (dstNameiRes, 
 	})
 }
 
+func dstMkdirResLocked(disk *dstFSDisk, causalName string, res dstNameiRes, perm FileMode) syscall.Errno {
+	if res.procAbs != "" {
+		if res.procEntry == nil {
+			return syscall.ENOENT
+		}
+		return syscall.EEXIST
+	}
+	parentDentry, base, node := res.parentDentry, res.base, res.node
+	if !res.lastNorm || node != nil {
+		return syscall.EEXIST
+	}
+	if errno := res.parentMnt.checkWriteLocked(); errno != 0 {
+		return errno
+	}
+	sb := disk.rootSB
+	if res.parentMnt != nil && res.parentMnt.sb != nil {
+		sb = res.parentMnt.sb
+	}
+	sb.recordCapDepLocked(false)
+	if parentDentry.isDeadLocked() {
+		return syscall.ENOENT
+	}
+	if errno := parentDentry.node.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
+		return errno
+	}
+	if sb.diskFullForCreate(0) {
+		dstRecordCausalCaller(dstCausalFSENOSPC, dstFSOpMkdir, 0, 0, 0, 0, causalName)
+		return syscall.ENOSPC
+	}
+	parent := parentDentry.node
+	parent.attachEntryLocked(base, dstFSNewNodeWithSB(disk, sb, ModeDir, perm))
+	parent.touchModTimeLocked()
+	return 0
+}
+
 // dstMkdir implements Mkdir on the simulated tree.
 func dstMkdir(name string, perm FileMode) (handled bool, err error) {
 	if !dstFSActive() {
@@ -1064,39 +1101,13 @@ func dstMkdir(name string, perm FileMode) (handled bool, err error) {
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	wrap := func(e error) (bool, error) { return true, &PathError{Op: "mkdir", Path: name, Err: e} }
-	// mkdir(2) looks up the final component without following symlinks (even
-	// when slashed) or crossing a terminal mountpoint, reporting any positive
-	// dentry as EEXIST ahead of trailing-slash and EROFS checks.
 	res, errno := dstFSNameiHereFlagsLocked(name, dstLookupNoFollow|dstLookupNoFollowFinalSlash|dstLookupNoTerminalMount)
 	if errno != nil {
 		return wrap(errno)
 	}
-	parentDentry, base, node := res.parentDentry, res.base, res.node
-	if !res.lastNorm || node != nil {
-		return wrap(syscall.EEXIST)
+	if mErr := dstMkdirResLocked(dstFSDiskHere(), name, res, perm); mErr != 0 {
+		return wrap(mErr)
 	}
-	if errno := res.parentMnt.checkWriteLocked(); errno != 0 {
-		return wrap(errno)
-	}
-	disk := dstFSDiskHere()
-	sb := disk.rootSB
-	if res.parentMnt != nil && res.parentMnt.sb != nil {
-		sb = res.parentMnt.sb
-	}
-	sb.recordCapDepLocked(false)
-	if parentDentry.isDeadLocked() {
-		return wrap(syscall.ENOENT)
-	}
-	if errno := parentDentry.node.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
-		return wrap(errno)
-	}
-	if sb.diskFullForCreate(0) {
-		dstRecordCausalCaller(dstCausalFSENOSPC, dstFSOpMkdir, 0, 0, 0, 0, name)
-		return wrap(syscall.ENOSPC)
-	}
-	parent := parentDentry.node
-	parent.attachEntryLocked(base, dstFSNewNodeWithSB(disk, sb, ModeDir, perm))
-	parent.touchModTimeLocked()
 	return true, nil
 }
 
@@ -1251,8 +1262,83 @@ func dstFSDropLink(node *dstFSNode) {
 	}
 }
 
-// dstRemove implements Remove: files, symlinks, and empty directories. The node
-// outlives the entry while open handles reference it (unlinked-but-open).
+func dstUnlinkatResLocked(rawPath string, res dstNameiRes, removeDir bool) syscall.Errno {
+	if !res.lastNorm {
+		if !removeDir {
+			return syscall.EISDIR
+		}
+		switch path.Base(rawPath) {
+		case ".":
+			return syscall.EINVAL
+		case "..":
+			return syscall.ENOTEMPTY
+		default:
+			return syscall.EBUSY
+		}
+	}
+	if errno := res.dirMnt().checkWriteLocked(); errno != 0 {
+		return errno
+	}
+	if res.procAbs != "" {
+		if res.procEntry == nil {
+			return syscall.ENOENT
+		}
+		if !removeDir && res.trailingSlash && !res.procEntry.mode.IsDir() {
+			return syscall.ENOTDIR
+		}
+		if res.parentProcEntry != nil {
+			if errno := dstProcCheckEntryPerm(*res.parentProcEntry, dstAccessWrite|dstAccessExec); errno != 0 {
+				return errno
+			}
+		}
+		if removeDir {
+			return syscall.ENOTDIR
+		}
+		return syscall.EPERM
+	}
+	parent, base, node := res.parentNode, res.base, res.node
+	if node == nil {
+		return syscall.ENOENT
+	}
+	if !removeDir {
+		if res.trailingSlash {
+			if node.isDir {
+				return syscall.EISDIR
+			}
+			return syscall.ENOTDIR
+		}
+		if errno := parent.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
+			return errno
+		}
+		if node.isDir {
+			return syscall.EISDIR
+		}
+		if res.isMountpoint {
+			return syscall.EBUSY
+		}
+		dstFSUnlinkEntryLocked(parent, base, node)
+		parent.touchModTimeLocked()
+		return 0
+	}
+	if errno := parent.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
+		return errno
+	}
+	if !node.isDir {
+		return syscall.ENOTDIR
+	}
+	if res.isMountpoint {
+		return syscall.EBUSY
+	}
+	if len(node.entries) > 0 {
+		return syscall.ENOTEMPTY
+	}
+	dstFSUnlinkEntryLocked(parent, base, node)
+	parent.touchModTimeLocked()
+	return 0
+}
+
+// dstRemove implements Remove across files, symlinks, and empty directories.
+// Open handles retain the unlinked node until closed.
 func dstRemove(name string) (handled bool, err error) {
 	if !dstFSActive() {
 		return false, nil
@@ -1263,38 +1349,22 @@ func dstRemove(name string) (handled bool, err error) {
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	wrap := func(e error) (bool, error) { return true, &PathError{Op: "remove", Path: name, Err: e} }
-	res, errno := dstFSNameiHereFlagsLocked(name, dstLookupNoFollow|dstLookupNoFollowFinalSlash|dstLookupAssertFinalSlash|dstLookupNoTerminalMount)
+	res, errno := dstFSNameiHereFlagsLocked(name, dstLookupNoFollow|dstLookupNoFollowFinalSlash|dstLookupNoTerminalMount)
 	if errno != nil {
 		return wrap(errno)
 	}
-	switch path.Base(name) {
-	case ".":
-		return wrap(syscall.EINVAL)
-	case "..":
-		return wrap(syscall.ENOTEMPTY)
+	e := dstUnlinkatResLocked(name, res, false)
+	if e == 0 {
+		return true, nil
 	}
-	if !res.lastNorm {
-		return wrap(syscall.EBUSY)
+	e1 := dstUnlinkatResLocked(name, res, true)
+	if e1 == 0 {
+		return true, nil
 	}
-	if errno := res.dirMnt().checkWriteLocked(); errno != 0 {
-		return wrap(errno)
+	if e1 != syscall.ENOTDIR {
+		e = e1
 	}
-	parent, base, node := res.parentNode, res.base, res.node
-	if node == nil {
-		return wrap(syscall.ENOENT)
-	}
-	if errno := parent.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
-		return wrap(errno)
-	}
-	if res.isMountpoint {
-		return wrap(syscall.EBUSY)
-	}
-	if node.isDir && len(node.entries) > 0 {
-		return wrap(syscall.ENOTEMPTY)
-	}
-	dstFSUnlinkEntryLocked(parent, base, node)
-	parent.touchModTimeLocked()
-	return true, nil
+	return wrap(e)
 }
 
 func dstSortedEntryNamesMapLocked(entries map[string]*dstFSNode) []string {
@@ -1502,6 +1572,53 @@ func dstRemoveAll(name string) (handled bool, err error) {
 	return true, nil
 }
 
+func dstLinkCheckOldLocked(oldRes dstNameiRes) syscall.Errno {
+	if oldRes.anonPipe == nil && oldRes.procAbs == "" && oldRes.node == nil {
+		return syscall.ENOENT
+	}
+	return 0
+}
+
+func dstLinkResLocked(oldRes, newRes dstNameiRes) syscall.Errno {
+	if newRes.procAbs != "" {
+		if newRes.procEntry == nil {
+			return syscall.ENOENT
+		}
+		return syscall.EEXIST
+	}
+	newParentDentry, newBase, newNode := newRes.parentDentry, newRes.base, newRes.node
+	if !newRes.lastNorm || newNode != nil {
+		return syscall.EEXIST
+	}
+	if newRes.trailingSlash {
+		return syscall.ENOENT
+	}
+	if errno := newRes.parentMnt.checkWriteLocked(); errno != 0 {
+		return errno
+	}
+	if oldRes.anonPipe != nil || oldRes.procAbs != "" || oldRes.mnt != newRes.parentMnt {
+		return syscall.EXDEV
+	}
+	if newParentDentry.isDeadLocked() {
+		return syscall.ENOENT
+	}
+	if errno := newParentDentry.node.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
+		return errno
+	}
+	oldNode := oldRes.node
+	if oldNode.isDir {
+		return syscall.EPERM
+	}
+	if oldNode.nlink == 0 {
+		return syscall.ENOENT
+	}
+	newParent := newParentDentry.node
+	newParent.attachEntryLocked(newBase, oldNode)
+	oldNode.addLinkLocked()
+	newParent.touchModTimeLocked()
+	return 0
+}
+
 // dstLink implements link(2) on the tree.
 func dstLink(oldname, newname string) (handled bool, err error) {
 	if !dstFSActive() {
@@ -1512,11 +1629,11 @@ func dstLink(oldname, newname string) (handled bool, err error) {
 		if stringslite.IndexByte(oldname, 0) >= 0 || stringslite.IndexByte(newname, 0) >= 0 {
 			return true
 		}
-		oldRes, oldErr, oldNonDisk := dstProbePathLocked(d, oldname, dstLookupNoFollow)
+		oldRes, oldErr, oldNonDisk := dstProbePathLocked(d, oldname, dstLookupNoFollow|dstLookupAssertFinalSlash)
 		if !oldNonDisk {
 			return false
 		}
-		if oldErr != nil || oldRes.procAbs != "" || oldRes.node == nil || (oldRes.trailingSlash && !oldRes.node.isDir) {
+		if oldErr != nil || oldRes.procAbs != "" || oldRes.node == nil {
 			return true
 		}
 		_, _, newNonDisk := dstProbePathLocked(d, newname, dstLookupNoFollow|dstLookupNoFollowFinalSlash|dstLookupNoTerminalMount)
@@ -1532,48 +1649,63 @@ func dstLink(oldname, newname string) (handled bool, err error) {
 	if oldname == "" || newname == "" {
 		return wrap(syscall.ENOENT)
 	}
-	oldRes, errno := dstFSNameiHereFlagsLocked(oldname, dstLookupNoFollow)
+	oldRes, errno := dstFSNameiHereFlagsLocked(oldname, dstLookupNoFollow|dstLookupAssertFinalSlash)
 	if errno != nil {
 		return wrap(errno)
 	}
-	oldNode := oldRes.node
-	if oldNode == nil {
-		return wrap(syscall.ENOENT)
-	}
-	if oldRes.trailingSlash && !oldNode.isDir {
-		return wrap(syscall.ENOTDIR)
+	if oErr := dstLinkCheckOldLocked(oldRes); oErr != 0 {
+		return wrap(oErr)
 	}
 	newRes, errno := dstFSNameiHereFlagsLocked(newname, dstLookupNoFollow|dstLookupNoFollowFinalSlash|dstLookupNoTerminalMount)
 	if errno != nil {
 		return wrap(errno)
 	}
-	newParentDentry, newBase, newNode := newRes.parentDentry, newRes.base, newRes.node
-	if !newRes.lastNorm || newNode != nil {
-		return wrap(syscall.EEXIST)
+	if lErr := dstLinkResLocked(oldRes, newRes); lErr != 0 {
+		return wrap(lErr)
 	}
-	if newRes.trailingSlash {
-		return wrap(syscall.ENOENT)
-	}
-	if errno := newRes.parentMnt.checkWriteLocked(); errno != 0 {
-		return wrap(errno)
-	}
-	if oldRes.mnt != newRes.parentMnt {
-		return wrap(syscall.EXDEV)
-	}
-	if newParentDentry.isDeadLocked() {
-		return wrap(syscall.ENOENT)
-	}
-	if errno := newParentDentry.node.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
-		return wrap(errno)
-	}
-	if oldNode.isDir {
-		return wrap(syscall.EPERM)
-	}
-	newParent := newParentDentry.node
-	newParent.attachEntryLocked(newBase, oldNode)
-	oldNode.addLinkLocked()
-	newParent.touchModTimeLocked()
 	return true, nil
+}
+
+func dstSymlinkResLocked(disk *dstFSDisk, oldname, causalNew string, res dstNameiRes) syscall.Errno {
+	if res.procAbs != "" {
+		if res.procEntry == nil {
+			return syscall.ENOENT
+		}
+		return syscall.EEXIST
+	}
+	parentDentry, base, node := res.parentDentry, res.base, res.node
+	if !res.lastNorm || node != nil {
+		return syscall.EEXIST
+	}
+	if res.trailingSlash {
+		return syscall.ENOENT
+	}
+	if errno := res.parentMnt.checkWriteLocked(); errno != 0 {
+		return errno
+	}
+	sb := disk.rootSB
+	if res.parentMnt != nil && res.parentMnt.sb != nil {
+		sb = res.parentMnt.sb
+	}
+	needPages := int64(0)
+	if sb.isTmpfs && len(oldname) > dstTmpfsInlineSymlinkMax {
+		needPages = 1
+	}
+	sb.recordCapDepLocked(needPages > 0)
+	if parentDentry.isDeadLocked() {
+		return syscall.ENOENT
+	}
+	if errno := parentDentry.node.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
+		return errno
+	}
+	if sb.diskFullForCreate(needPages) {
+		dstRecordCausalCaller(dstCausalFSENOSPC, dstFSOpSymlink, 0, 0, 0, 0, causalNew)
+		return syscall.ENOSPC
+	}
+	parent := parentDentry.node
+	parent.attachEntryLocked(base, dstFSNewSymlinkNode(disk, sb, oldname))
+	parent.touchModTimeLocked()
+	return 0
 }
 
 // dstSymlink implements symlink(2) on the simulated tree.
@@ -1599,40 +1731,32 @@ func dstSymlink(oldname, newname string) (handled bool, err error) {
 	if errno != nil {
 		return wrap(errno)
 	}
-	parentDentry, base, node := res.parentDentry, res.base, res.node
-	if !res.lastNorm || node != nil {
-		return wrap(syscall.EEXIST)
+	if sErr := dstSymlinkResLocked(dstFSDiskHere(), oldname, newname, res); sErr != 0 {
+		return wrap(sErr)
 	}
-	if res.trailingSlash {
-		return wrap(syscall.ENOENT)
-	}
-	if errno := res.parentMnt.checkWriteLocked(); errno != 0 {
-		return wrap(errno)
-	}
-	disk := dstFSDiskHere()
-	sb := disk.rootSB
-	if res.parentMnt != nil && res.parentMnt.sb != nil {
-		sb = res.parentMnt.sb
-	}
-	needPages := int64(0)
-	if sb.isTmpfs && len(oldname) > dstTmpfsInlineSymlinkMax {
-		needPages = 1
-	}
-	sb.recordCapDepLocked(needPages > 0)
-	if parentDentry.isDeadLocked() {
-		return wrap(syscall.ENOENT)
-	}
-	if errno := parentDentry.node.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
-		return wrap(errno)
-	}
-	if sb.diskFullForCreate(needPages) {
-		dstRecordCausalCaller(dstCausalFSENOSPC, dstFSOpSymlink, 0, 0, 0, 0, newname)
-		return wrap(syscall.ENOSPC)
-	}
-	parent := parentDentry.node
-	parent.attachEntryLocked(base, dstFSNewSymlinkNode(disk, sb, oldname))
-	parent.touchModTimeLocked()
 	return true, nil
+}
+
+func dstReadlinkResLocked(res dstNameiRes, emptyPath bool) (string, syscall.Errno) {
+	notSymErr := syscall.EINVAL
+	if emptyPath {
+		notSymErr = syscall.ENOENT
+	}
+	if res.anonPipe != nil {
+		return "", notSymErr
+	}
+	if res.procAbs != "" {
+		return dstProcReadlinkEntryLocked(dstFSDiskHere(), res.procEntry, notSymErr)
+	}
+	node := res.node
+	if node == nil {
+		return "", syscall.ENOENT
+	}
+	if !node.isSymlink() {
+		return "", notSymErr
+	}
+	dstCoarseNodeRecord(node, false)
+	return node.symlinkTarget, 0
 }
 
 // dstReadlink implements readlink(2) across VFS symbolic links and modeled
@@ -1653,36 +1777,114 @@ func dstReadlink(name string) (string, bool, error) {
 	if errno != nil {
 		return wrap(errno)
 	}
-	if res.procAbs != "" {
-		target, procErr := dstProcReadlinkRes(res)
-		if procErr != nil {
-			return wrap(procErr)
-		}
-		return target, true, nil
+	target, rErr := dstReadlinkResLocked(res, false)
+	if rErr != 0 {
+		return wrap(rErr)
 	}
-	node := res.node
-	if node == nil {
-		return wrap(syscall.ENOENT)
-	}
-	if !node.isSymlink() {
-		return wrap(syscall.EINVAL)
-	}
-	dstCoarseNodeRecord(node, false)
-	return node.symlinkTarget, true, nil
+	return target, true, nil
 }
 
 // dstRename implements the rename syscall's semantics on the tree: atomic in
-// the namespace (observers under the same lock see old or new, never
-// neither), replacing a file target, requiring an empty directory target for
-// a directory source, and refusing ancestor moves.
+// the namespace, replacing a file target, requiring an empty directory target
+// for a directory source, and refusing ancestor moves.
 func dstRename(oldname, newname string) (handled bool, err error) {
 	return dstRenameFlags(oldname, newname, false)
 }
 
-// dstRenameFlags is dstRename with renameat2's RENAME_NOREPLACE arm: when
-// noreplace is set, an existing newname answers EEXIST — including the
-// same-node case, which the kernel refuses before its same-file no-op check
-// (the NOREPLACE lookup fails on any positive target dentry).
+func dstRenameResLocked(oldRes, newRes dstNameiRes, noreplace bool) syscall.Errno {
+	if oldRes.dirMnt() != newRes.dirMnt() {
+		return syscall.EXDEV
+	}
+	if !oldRes.lastNorm || !newRes.lastNorm {
+		return syscall.EBUSY
+	}
+	if errno := oldRes.dirMnt().checkWriteLocked(); errno != 0 {
+		return errno
+	}
+	if oldRes.procAbs != "" || newRes.procAbs != "" {
+		if oldRes.procEntry == nil || newRes.procEntry == nil {
+			return syscall.ENOENT
+		}
+		if noreplace {
+			return syscall.EEXIST
+		}
+		oldIsDir := oldRes.procEntry.mode.IsDir()
+		if !oldIsDir && (oldRes.trailingSlash || newRes.trailingSlash) {
+			return syscall.ENOTDIR
+		}
+		if oldRes.procEntry.canonicalPath == newRes.procEntry.canonicalPath {
+			return 0
+		}
+		if oldRes.parentProcEntry != nil {
+			if errno := dstProcCheckEntryPerm(*oldRes.parentProcEntry, dstAccessWrite|dstAccessExec); errno != 0 {
+				return errno
+			}
+		}
+		if newRes.parentProcEntry != nil {
+			if errno := dstProcCheckEntryPerm(*newRes.parentProcEntry, dstAccessWrite|dstAccessExec); errno != 0 {
+				return errno
+			}
+		}
+		return syscall.EPERM
+	}
+	oldParentDentry, oldBase, oldNode, oldTrailingSlash := oldRes.parentDentry, oldRes.base, oldRes.node, oldRes.trailingSlash
+	newParentDentry, newBase, newNode, newTrailingSlash := newRes.parentDentry, newRes.base, newRes.node, newRes.trailingSlash
+	if oldNode == nil {
+		return syscall.ENOENT
+	}
+	if noreplace && newNode != nil {
+		return syscall.EEXIST
+	}
+	if newParentDentry != nil && newParentDentry.isDeadLocked() {
+		return syscall.ENOENT
+	}
+	if !oldNode.isDir && (oldTrailingSlash || newTrailingSlash) {
+		return syscall.ENOTDIR
+	}
+	if newNode == oldNode {
+		return 0
+	}
+	oldParent := oldParentDentry.node
+	newParent := newParentDentry.node
+	if oldNode.isDir && dstNodeContains(oldNode, newParent) {
+		return syscall.EINVAL
+	}
+	if newNode != nil && newNode.isDir && dstNodeContains(newNode, oldParent) {
+		return syscall.ENOTEMPTY
+	}
+	if errno := oldParent.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
+		return errno
+	}
+	if errno := newParent.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
+		return errno
+	}
+	if newNode != nil {
+		switch {
+		case newNode.isDir && !oldNode.isDir:
+			return syscall.EISDIR
+		case !newNode.isDir && oldNode.isDir:
+			return syscall.ENOTDIR
+		}
+	}
+	if oldNode.isDir && oldParent != newParent {
+		if errno := oldNode.checkPermLocked(dstPermWrite); errno != 0 {
+			return errno
+		}
+	}
+	if oldRes.isMountpoint || newRes.isMountpoint {
+		return syscall.EBUSY
+	}
+	if newNode != nil && newNode.isDir && len(newNode.entries) > 0 {
+		return syscall.ENOTEMPTY
+	}
+	dstFSMoveEntryLocked(oldParentDentry, oldBase, oldNode, newParentDentry, newBase, newNode)
+	now := time.Now()
+	oldParent.touchModTimeAtLocked(now)
+	newParent.touchModTimeAtLocked(now)
+	return 0
+}
+
+// dstRenameFlags implements rename and renameat2 RENAME_NOREPLACE on the tree.
 func dstRenameFlags(oldname, newname string, noreplace bool) (handled bool, err error) {
 	if !dstFSActive() {
 		return false, nil
@@ -1713,91 +1915,17 @@ func dstRenameFlags(oldname, newname string, noreplace bool) (handled bool, err 
 	if oldname == "" || newname == "" {
 		return wrap(syscall.ENOENT)
 	}
-	// Check order mirrors rename(2), which resolves BOTH parent walks
-	// (old first, then new) and the terminal-dot restrictions before it
-	// looks up the old final component: a destination walk error
-	// (ENOTDIR through a file, ENOENT through a missing directory)
-	// precedes the missing-source ENOENT, and either path's "." / ".."
-	// terminal is EBUSY ahead of it too. Trailing slashes on EITHER
-	// path's final component are checked against the SOURCE's type,
-	// after the old final's existence check (fs/namei.c do_renameat2:
-	// "unless the source is a directory trailing slashes give
-	// -ENOTDIR") — so rename("missing", "x/") is ENOENT, not ENOTDIR,
-	// and a DIRECTORY source renames onto a trailing-slash missing
-	// newpath successfully (host-probed on ext4 and tmpfs alike). The
-	// final-slash walk assertion is therefore suppressed here and
-	// applied at the source-type stage below.
 	oldRes, errno := dstFSNameiHereFlagsLocked(oldname, dstLookupNoFollow|dstLookupNoFollowFinalSlash|dstLookupNoTerminalMount)
 	if errno != nil {
 		return wrap(errno)
 	}
-	oldParentDentry, oldBase, oldNode, oldTrailingSlash := oldRes.parentDentry, oldRes.base, oldRes.node, oldRes.trailingSlash
 	newRes, errno := dstFSNameiHereFlagsLocked(newname, dstLookupNoFollow|dstLookupNoFollowFinalSlash|dstLookupNoTerminalMount)
 	if errno != nil {
 		return wrap(errno)
 	}
-	newParentDentry, newBase, newNode, newTrailingSlash := newRes.parentDentry, newRes.base, newRes.node, newRes.trailingSlash
-	if oldRes.dirMnt() != newRes.dirMnt() {
-		return wrap(syscall.EXDEV)
+	if rErr := dstRenameResLocked(oldRes, newRes, noreplace); rErr != 0 {
+		return wrap(rErr)
 	}
-	if !oldRes.lastNorm || !newRes.lastNorm {
-		return wrap(syscall.EBUSY)
-	}
-	if errno := oldRes.dirMnt().checkWriteLocked(); errno != 0 {
-		return wrap(errno)
-	}
-	if oldNode == nil {
-		return wrap(syscall.ENOENT)
-	}
-	if noreplace && newNode != nil {
-		return wrap(syscall.EEXIST)
-	}
-	if newParentDentry != nil && newParentDentry.isDeadLocked() {
-		return wrap(syscall.ENOENT)
-	}
-	if !oldNode.isDir && (oldTrailingSlash || newTrailingSlash) {
-		return wrap(syscall.ENOTDIR)
-	}
-	if newNode == oldNode {
-		return true, nil // same file: POSIX no-op success
-	}
-	oldParent := oldParentDentry.node
-	newParent := newParentDentry.node
-	if oldNode.isDir && dstNodeContains(oldNode, newParent) {
-		return wrap(syscall.EINVAL) // new is inside old (old_dentry == trap)
-	}
-	if newNode != nil && newNode.isDir && dstNodeContains(newNode, oldParent) {
-		return wrap(syscall.ENOTEMPTY) // old is inside new (new_dentry == trap)
-	}
-	if errno := oldParent.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
-		return wrap(errno)
-	}
-	if errno := newParent.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
-		return wrap(errno)
-	}
-	if newNode != nil {
-		switch {
-		case newNode.isDir && !oldNode.isDir:
-			return wrap(syscall.EISDIR)
-		case !newNode.isDir && oldNode.isDir:
-			return wrap(syscall.ENOTDIR)
-		}
-	}
-	if oldNode.isDir && oldParent != newParent {
-		if errno := oldNode.checkPermLocked(dstPermWrite); errno != 0 {
-			return wrap(errno)
-		}
-	}
-	if oldRes.isMountpoint || newRes.isMountpoint {
-		return wrap(syscall.EBUSY)
-	}
-	if newNode != nil && newNode.isDir && len(newNode.entries) > 0 {
-		return wrap(syscall.ENOTEMPTY)
-	}
-	dstFSMoveEntryLocked(oldParentDentry, oldBase, oldNode, newParentDentry, newBase, newNode)
-	now := time.Now()
-	oldParent.touchModTimeAtLocked(now)
-	newParent.touchModTimeAtLocked(now)
 	return true, nil
 }
 
@@ -1821,6 +1949,28 @@ func dstNodeContainsSeen(root, node *dstFSNode, seen map[*dstFSNode]bool) bool {
 	return false
 }
 
+func dstStatValResConsumeLocked(displayBase string, res dstNameiRes) (dstFileInfo, syscall.Errno) {
+	if res.anonPipe != nil {
+		ap := res.anonPipe
+		dstFS.mu.Unlock()
+		return ap.statInfoVal(displayBase), 0
+	}
+	defer dstFS.mu.Unlock()
+	if res.procAbs != "" {
+		fi, procErr := dstProcStatInfoValResLocked(displayBase, res)
+		if procErr != nil {
+			return dstFileInfo{}, procErr.(syscall.Errno)
+		}
+		return fi, 0
+	}
+	node := res.node
+	if node == nil {
+		return dstFileInfo{}, syscall.ENOENT
+	}
+	dstCoarseNodeRecord(node, false)
+	return dstFileInfoValForNode(displayBase, node), 0
+}
+
 // dstStatName implements named Stat and Lstat on the simulated tree and
 // modeled /proc leaves.
 func dstStatName(op, name string) (FileInfo, bool, error) {
@@ -1840,25 +1990,11 @@ func dstStatName(op, name string) (FileInfo, bool, error) {
 		dstFS.mu.Unlock()
 		return nil, true, &PathError{Op: op, Path: name, Err: errno}
 	}
-	if res.anonPipe != nil {
-		ap := res.anonPipe
-		dstFS.mu.Unlock()
-		return ap.statInfo(filepathlite.Base(name)), true, nil
+	dfi, sErr := dstStatValResConsumeLocked(filepathlite.Base(name), res)
+	if sErr != 0 {
+		return nil, true, &PathError{Op: op, Path: name, Err: sErr}
 	}
-	defer dstFS.mu.Unlock()
-	if res.procAbs != "" {
-		fi, procErr := dstProcStatInfoResLocked(filepathlite.Base(name), res)
-		if procErr != nil {
-			return nil, true, &PathError{Op: op, Path: name, Err: procErr}
-		}
-		return fi, true, nil
-	}
-	node := res.node
-	if node == nil {
-		return nil, true, &PathError{Op: op, Path: name, Err: syscall.ENOENT}
-	}
-	dstCoarseNodeRecord(node, false)
-	return dstFileInfoForNode(filepathlite.Base(name), node), true, nil
+	return &dfi, true, nil
 }
 
 // dstTempDir reports the fixed simulated temp directory while a run is
@@ -1966,6 +2102,34 @@ func (node *dstFSNode) chmodLocked(mode FileMode) {
 	node.mode = node.mode&^dstFSModeMask | mode&dstFSModeMask
 }
 
+func dstChmodResConsumeLocked(res dstNameiRes, mode FileMode) syscall.Errno {
+	if res.anonPipe != nil {
+		ap := res.anonPipe
+		dstFS.mu.Unlock()
+		ap.chmod(mode)
+		return 0
+	}
+	defer dstFS.mu.Unlock()
+	if res.procAbs == "" && res.node == nil {
+		return syscall.ENOENT
+	}
+	if errno := res.mnt.checkWriteLocked(); errno != 0 {
+		return errno
+	}
+	if res.procAbs != "" {
+		if res.procEntry.kind == dstProcEntrySymlink {
+			return syscall.EOPNOTSUPP
+		}
+		return syscall.EPERM
+	}
+	node := res.node
+	if node.isSymlink() {
+		return syscall.EOPNOTSUPP
+	}
+	node.chmodLocked(mode)
+	return 0
+}
+
 // dstChmod implements the named Chmod.
 func dstChmod(name string, mode FileMode) (handled bool, err error) {
 	if !dstFSActive() {
@@ -1976,35 +2140,20 @@ func dstChmod(name string, mode FileMode) (handled bool, err error) {
 	dstFS.mu.Lock()
 	dstFSRoll()
 	wrap := func(e error) (bool, error) { return true, &PathError{Op: "chmod", Path: name, Err: e} }
-	res, errno := dstFSNameiHereLocked(name, true)
+	res, errno := dstFSNameiHereFlagsLocked(name, dstLookupAssertFinalSlash|dstLookupNoDentry)
 	if errno != nil {
 		dstFS.mu.Unlock()
 		return wrap(errno)
 	}
-	if res.anonPipe != nil {
-		ap := res.anonPipe
-		dstFS.mu.Unlock()
-		ap.chmod(mode)
-		return true, nil
+	if cErr := dstChmodResConsumeLocked(res, mode); cErr != 0 {
+		return wrap(cErr)
 	}
-	defer dstFS.mu.Unlock()
-	node := res.node
-	if node == nil {
-		return wrap(syscall.ENOENT)
-	}
-	if errno := res.mnt.checkWriteLocked(); errno != 0 {
-		return wrap(errno)
-	}
-	if node.isSymlink() {
-		return wrap(syscall.EOPNOTSUPP)
-	}
-	node.chmodLocked(mode)
 	return true, nil
 }
 
-// chmodForState implements File.Chmod on a simulated handle.
-func (d *dstFile) chmodForState(s *dstFileState, mode FileMode) error {
-	d.coarseOp(false, !d.opath)
+// chmodForState implements File.Chmod and fchmod on a simulated handle.
+func (d *dstFile) chmodForState(s *dstFileState, mode FileMode, afterDep bool) error {
+	d.coarseStep(false, !d.opath, afterDep)
 	if err := s.closedErr(); err != nil {
 		return err
 	}
@@ -2023,10 +2172,8 @@ func (d *dstFile) chmodForState(s *dstFileState, mode FileMode) error {
 	return nil
 }
 
-// chownLocked validates unprivileged 7777:7777 ownership semantics (with
-// 32-bit kernel uid_t/gid_t truncation) and drops non-directory S_ISUID and
-// (when S_IXGRP 0o010 is set) S_ISGID per Linux fs/open.c chown_common
-// (ATTR_KILL_SUID | setattr_should_drop_sgid, including uid == -1 && gid == -1).
+// chownLocked validates unprivileged 7777:7777 ownership semantics and drops
+// non-directory S_ISUID and group-executable S_ISGID bits.
 func (node *dstFSNode) chownLocked(uid, gid int) error {
 	if errno := dstCheckChownCred(node.uid, uid, gid); errno != 0 {
 		return errno
@@ -2042,6 +2189,31 @@ func (node *dstFSNode) chownLocked(uid, gid int) error {
 		node.mode = dstDropChownPrivBits(node.mode)
 	}
 	return nil
+}
+
+func dstChownResConsumeLocked(res dstNameiRes, uid, gid int) syscall.Errno {
+	if res.anonPipe != nil {
+		ap := res.anonPipe
+		dstFS.mu.Unlock()
+		return ap.chown(uid, gid)
+	}
+	defer dstFS.mu.Unlock()
+	if res.procAbs == "" && res.node == nil {
+		return syscall.ENOENT
+	}
+	if errno := res.mnt.checkWriteLocked(); errno != 0 {
+		return errno
+	}
+	if res.procAbs != "" {
+		if procErr := dstProcChownRes(res, uid, gid); procErr != nil {
+			return procErr.(syscall.Errno)
+		}
+		return 0
+	}
+	if err := res.node.chownLocked(uid, gid); err != nil {
+		return err.(syscall.Errno)
+	}
+	return 0
 }
 
 // dstChown implements named Chown and Lchown on the simulated tree and
@@ -2064,37 +2236,15 @@ func dstChown(op, name string, uid, gid int) (handled bool, err error) {
 		dstFS.mu.Unlock()
 		return wrap(errno)
 	}
-	if res.anonPipe != nil {
-		ap := res.anonPipe
-		dstFS.mu.Unlock()
-		if cerr := ap.chown(uid, gid); cerr != 0 {
-			return wrap(cerr)
-		}
-		return true, nil
-	}
-	defer dstFS.mu.Unlock()
-	if res.procAbs != "" {
-		if procErr := dstProcChownRes(res, uid, gid); procErr != nil {
-			return wrap(procErr)
-		}
-		return true, nil
-	}
-	node := res.node
-	if node == nil {
-		return wrap(syscall.ENOENT)
-	}
-	if errno := res.mnt.checkWriteLocked(); errno != 0 {
-		return wrap(errno)
-	}
-	if err := node.chownLocked(uid, gid); err != nil {
-		return wrap(err)
+	if cErr := dstChownResConsumeLocked(res, uid, gid); cErr != 0 {
+		return wrap(cErr)
 	}
 	return true, nil
 }
 
-// chownForState implements File.Chown on a simulated handle.
-func (d *dstFile) chownForState(s *dstFileState, uid, gid int) error {
-	d.coarseOp(false, !d.opath)
+// chownForState implements File.Chown and fchown on a simulated handle.
+func (d *dstFile) chownForState(s *dstFileState, uid, gid int, afterDep bool) error {
+	d.coarseStep(false, !d.opath, afterDep)
 	if err := s.closedErr(); err != nil {
 		return err
 	}
@@ -2152,7 +2302,40 @@ func dstChtimes(name string, atime, mtime time.Time) (handled bool, err error) {
 	return true, nil
 }
 
-// dstGetwd / dstChdir: the per-process working directory (vfsmount, dentry).
+func dstGetwdStringLocked() (string, bool) {
+	disk := dstFSDiskHere()
+	cwd := dstFSCwdHere()
+	if cwd.dentry.isDeadLocked() {
+		return "", false
+	}
+	return dstFormatMountPathLocked(disk, cwd)
+}
+
+func dstChdirResLocked(res dstNameiRes) (syscall.Errno, bool) {
+	if res.anonPipe != nil {
+		return syscall.ENOTDIR, true
+	}
+	if res.procAbs != "" {
+		if !res.procEntry.mode.IsDir() {
+			return syscall.ENOTDIR, true
+		}
+		return 0, false
+	}
+	node, nodeDentry := res.node, res.nodeDentry
+	if node == nil {
+		return syscall.ENOENT, true
+	}
+	if !node.isDir {
+		return syscall.ENOTDIR, true
+	}
+	if errno := node.checkPermLocked(dstPermExec); errno != 0 {
+		return errno, true
+	}
+	dstFSSetCwdHere(dstPath{mnt: res.mnt, dentry: nodeDentry})
+	return 0, true
+}
+
+// dstGetwd and dstChdir manage the per-process working directory.
 func dstGetwd() (string, bool, error) {
 	if !dstFSActive() {
 		return "", false, nil
@@ -2162,12 +2345,8 @@ func dstGetwd() (string, bool, error) {
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
-	disk := dstFSDiskHere()
-	cwd := dstFSCwdHere()
-	if !cwd.dentry.isDeadLocked() {
-		if p, ok := dstFormatMountPathLocked(disk, cwd); ok {
-			return p, true, nil
-		}
+	if p, ok := dstGetwdStringLocked(); ok {
+		return p, true, nil
 	}
 	return "", true, NewSyscallError("getwd", syscall.ENOENT)
 }
@@ -2187,20 +2366,10 @@ func dstChdir(dir string) (handled bool, err error) {
 	if errno != nil {
 		return wrap(errno)
 	}
-	if res.anonPipe != nil {
-		return wrap(syscall.ENOTDIR)
+	cErr, _ := dstChdirResLocked(res)
+	if cErr != 0 {
+		return wrap(cErr)
 	}
-	node, nodeDentry := res.node, res.nodeDentry
-	if node == nil {
-		return wrap(syscall.ENOENT)
-	}
-	if !node.isDir {
-		return wrap(syscall.ENOTDIR)
-	}
-	if errno := node.checkPermLocked(dstPermExec); errno != 0 {
-		return wrap(errno)
-	}
-	dstFSSetCwdHere(dstPath{mnt: res.mnt, dentry: nodeDentry})
 	return true, nil
 }
 
@@ -2213,14 +2382,14 @@ var _ dstOpenDesc = (*dstFile)(nil)
 type dstFile struct {
 	mu          isync.KernelMutex
 	node        *dstFSNode
-	dentry      *dstFSDentry // non-nil on VFS handles (for fchdir and /proc/<pid>/fd/<n>)
-	mnt         *dstVFSMount // the vfsmount this handle was opened through
-	mntWriter   bool         // true when mnt.writers / sb.writers was incremented for this handle
+	dentry      *dstFSDentry   // non-nil on VFS handles (for fchdir and /proc/<pid>/fd/<n>)
+	mnt         *dstVFSMount   // the vfsmount this handle was opened through
+	mntWriter   bool           // true when mnt.writers / sb.writers was incremented for this handle
 	openRefs    int            // live virtual-FD slots referencing this description (guarded by dstFDRegistry.mu)
 	refs        int            // active fdget references held by blocking syscalls (guarded by dstFS.mu)
 	procRefs    map[uint32]int // per-process breakdown of refs for killed-waiter cleanup (guarded by dstFS.mu)
 	mntReleased bool           // true once open-description mount/node/lock refs have dropped (guarded by dstFS.mu)
-	disk        *dstFSDisk   // the host disk this handle was opened on (for disk faults)
+	disk        *dstFSDisk     // the host disk this handle was opened on (for disk faults)
 	path        string
 	off         int64
 	dirpos      int // directory read cursor (sorted-name index)
@@ -2616,6 +2785,10 @@ func dstCoarsePathDep2(a, b string, write bool) {
 // device handle (/dev/null is not on the disk): a delay on either would be one a
 // real slow disk never imposes (DST-FAULT-SOUND).
 func (d *dstFile) diskDelay() {
+	d.diskDelayMode(false)
+}
+
+func (d *dstFile) diskDelayMode(allowOPath bool) {
 	dstKernelSectionEnter()
 	if !dstDiskSlow.Load() {
 		dstKernelSectionExit()
@@ -2627,7 +2800,7 @@ func (d *dstFile) diskDelay() {
 		return
 	}
 	d.mu.Lock()
-	skip := d.opath || d.closed || !dstFSActive() || d.epoch != dstFSEpoch() || (d.node != nil && (d.node.isDevice() || d.node.isEphemeralSB()))
+	skip := (!allowOPath && d.opath) || d.closed || !dstFSActive() || d.epoch != dstFSEpoch() || (d.node != nil && (d.node.isDevice() || d.node.isEphemeralSB()))
 	d.mu.Unlock()
 	dstKernelSectionExit()
 	if !skip {
@@ -3452,9 +3625,9 @@ func (d *dstFile) readdirForState(s *dstFileState, n int, mode readdirMode, inRo
 	return nil, dirents, infos, nil
 }
 
-// chdirForState implements File.Chdir for a simulated directory handle.
-func (d *dstFile) chdirForState(s *dstFileState) error {
-	d.coarseHandleOnly(false)
+// chdirForState implements File.Chdir and fchdir for a simulated directory handle.
+func (d *dstFile) chdirForState(s *dstFileState, afterDep bool) error {
+	d.coarseHandleStep(false, afterDep)
 	if dstFSActive() {
 		dstCoarseRecord(dstCoarseCwdID(), true)
 	}
@@ -3929,7 +4102,7 @@ func (node *dstFSNode) dstMarkRedirtiedLocked(off, n int64) {
 	}
 }
 
-func dstFileInfoForNode(name string, node *dstFSNode) *dstFileInfo {
+func dstFileInfoValForNode(name string, node *dstFSNode) dstFileInfo {
 	var host uint32
 	if node.disk != nil {
 		host = node.disk.host
@@ -3942,7 +4115,7 @@ func dstFileInfoForNode(name string, node *dstFSNode) *dstFileInfo {
 	if node.isSymlink() {
 		size = int64(len(node.symlinkTarget))
 	}
-	return &dstFileInfo{
+	return dstFileInfo{
 		name:     name,
 		size:     size,
 		mode:     node.mode,
@@ -3960,24 +4133,29 @@ func dstFileInfoForNode(name string, node *dstFSNode) *dstFileInfo {
 	}
 }
 
-func (d *dstFile) statForState(s *dstFileState, afterDep bool) (FileInfo, error) {
+func dstFileInfoForNode(name string, node *dstFSNode) *dstFileInfo {
+	fi := dstFileInfoValForNode(name, node)
+	return &fi
+}
+
+func (d *dstFile) statValForState(s *dstFileState, afterDep bool) (dstFileInfo, error) {
 	// fstat reads shared node state (size, mtime, mode) a peer's write/chmod
 	// moves — a coarse read-conflict on the node (no disk delay: fstat stays
 	// an in-core read; the announce is a dependency record, not a device op).
 	d.coarseStep(false, false, afterDep)
 	if err := s.closedErr(); err != nil {
-		return nil, err
+		return dstFileInfo{}, err
 	}
 	if err := d.enter(); err != nil {
-		return nil, err
+		return dstFileInfo{}, err
 	}
 	defer d.leave()
 	dstCoarseNodeRecord(d.node, false)
-	pathName := d.path
+	var baseName string
 	if s != nil {
-		pathName = s.name
+		baseName = filepathlite.Base(s.name)
 	}
-	return dstFileInfoForNode(filepathlite.Base(pathName), d.node), nil
+	return dstFileInfoValForNode(baseName, d.node), nil
 }
 
 // setDeadline implements the deadline half of the backend seam for tree

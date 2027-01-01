@@ -302,6 +302,9 @@ func TestDSTConformanceGeneratorDeterminism(t *testing.T) {
 		if a, b := opNames(genFIFOOps(seed, 100)), opNames(genFIFOOps(seed, 100)); !slices.Equal(a, b) {
 			t.Errorf("fifo generator diverged from itself at seed %d", seed)
 		}
+		if a, b := opNames(genAtOps(seed, 100)), opNames(genAtOps(seed, 100)); !slices.Equal(a, b) {
+			t.Errorf("at generator diverged from itself at seed %d", seed)
+		}
 		if a, b := opNames(genTCPOps(seed, 80)), opNames(genTCPOps(seed, 80)); !slices.Equal(a, b) {
 			t.Errorf("tcp generator diverged from itself at seed %d", seed)
 		}
@@ -322,6 +325,9 @@ func TestDSTConformanceGeneratorDeterminism(t *testing.T) {
 	}
 	if slices.Equal(opNames(genFIFOOps(1, 100)), opNames(genFIFOOps(2, 100))) {
 		t.Error("fifo generator emitted identical sequences for different seeds")
+	}
+	if slices.Equal(opNames(genAtOps(1, 100)), opNames(genAtOps(2, 100))) {
+		t.Error("at generator emitted identical sequences for different seeds")
 	}
 }
 
@@ -345,6 +351,10 @@ func TestDSTConformanceSimSameSeedStable(t *testing.T) {
 	fifoOps := genFIFOOps(seed, 90)
 	if a, b := runOpsSim(t, seed, fifoOps), runOpsSim(t, seed, fifoOps); !slices.Equal(a, b) {
 		t.Error("fifo sim leg transcript differs across same-seed runs")
+	}
+	atOps := genAtOps(seed, 90)
+	if a, b := runOpsSim(t, seed, atOps), runOpsSim(t, seed, atOps); !slices.Equal(a, b) {
+		t.Error("at sim leg transcript differs across same-seed runs")
 	}
 	tcpOps := genTCPOps(seed, 60)
 	if a, b := runOpsSim(t, seed, tcpOps), runOpsSim(t, seed, tcpOps); !slices.Equal(a, b) {
