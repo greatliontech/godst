@@ -6,7 +6,16 @@
 
 package syscall
 
-func seekFD(fd int, offset int64, whence int) (off int64, err error) {
+func Seek(fd int, offset int64, whence int) (off int64, err error) {
+	if dstSimFenced {
+		if r0, e1, handled := dstTrySeek(fd, offset, whence); handled {
+			off = r0
+			if e1 != 0 {
+				err = errnoErr(e1)
+			}
+			return
+		}
+	}
 	r0, _, e1 := Syscall(SYS_LSEEK, uintptr(fd), uintptr(offset), uintptr(whence))
 	off = int64(r0)
 	if e1 != 0 {

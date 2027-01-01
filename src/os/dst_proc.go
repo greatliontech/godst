@@ -690,11 +690,11 @@ func dstProcStatInfoResLocked(displayBase string, res dstNameiRes) (FileInfo, er
 }
 
 func dstProcCheckEntryPerm(entry dstProcEntry, wantRWX uint32) syscall.Errno {
+	if entry.immutable && wantRWX&dstAccessWrite != 0 {
+		return syscall.EPERM
+	}
 	switch entry.kind {
 	case dstProcEntryTaskDir:
-		if wantRWX&dstAccessWrite != 0 {
-			return syscall.EPERM
-		}
 		if !dstProcObserveTaskAlive(entry.fdDirHost, entry.fdDirPID, entry.fdDirProc) {
 			return syscall.ESRCH
 		}
@@ -903,20 +903,29 @@ func (f *dstProcFile) acquireCloseSyncLocked() {
 	}
 }
 
+func (f *dstProcFile) enter() error {
+	f.mu.Lock()
+	if !f.liveLocked() {
+		f.acquireCloseSyncLocked()
+		f.mu.Unlock()
+		return poll.ErrFileClosing
+	}
+	return nil
+}
+
+func (f *dstProcFile) leave() {
+	f.mu.Unlock()
+}
+
 func (f *dstProcFile) checkLiveForState(s *dstFileState, write, afterDep, allowOPath bool) error {
 	f.coarseStep(write, afterDep)
 	if err := s.closedErr(); err != nil {
 		return err
 	}
-	f.mu.Lock()
-	live := f.liveLocked()
-	if !live {
-		f.acquireCloseSyncLocked()
+	if err := f.enter(); err != nil {
+		return err
 	}
-	f.mu.Unlock()
-	if !live {
-		return poll.ErrFileClosing
-	}
+	f.leave()
 	if !allowOPath && f.opath {
 		return syscall.EBADF
 	}
@@ -945,110 +954,103 @@ func (f *dstProcFile) refreshSeqDataLocked() ([]byte, error) {
 	}
 }
 
-func (f *dstProcFile) readForState(s *dstFileState, b []byte, afterDep bool) (n int, err error) {
-	f.coarseStep(true, afterDep)
+func (f *dstProcFile) readPreparedLocked(maxBytes int, verifyLen uint64, off int64, usePos, faultOnAvail bool, scratch []byte) (kbuf []byte, efault bool, err error) {
+	pos := f.off
+	if usePos {
+		pos = off
+	}
+	const maxInt64 = uint64(1<<63 - 1)
+	if uint64(pos) > maxInt64-verifyLen {
+		return nil, false, syscall.EINVAL
+	}
+	data := f.data
+	if f.entryKind == dstProcEntrySeqFile && (usePos || data == nil || f.off == 0) {
+		refreshed, seqErr := f.refreshSeqDataLocked()
+		if seqErr != nil {
+			return nil, false, seqErr
+		}
+		data = refreshed
+		if !usePos || f.data == nil || off == 0 {
+			f.data = refreshed
+		}
+	}
+	if pos >= int64(len(data)) {
+		return nil, false, io.EOF
+	}
+	if faultOnAvail {
+		return nil, true, nil
+	}
+	avail := int(min(int64(maxBytes), int64(len(data))-pos))
+	if avail > 0 {
+		kbuf = append(scratch[:0], data[pos:pos+int64(avail)]...)
+		if !usePos {
+			f.off = pos + int64(avail)
+		}
+	}
+	return kbuf, false, nil
+}
+
+func (f *dstProcFile) readForState(s *dstFileState, b []byte) (n int, err error) {
+	f.coarseDep(true)
 	if err := s.closedErr(); err != nil {
 		return 0, err
 	}
+	if err := f.enter(); err != nil {
+		return 0, err
+	}
+	var stackBuf [dstPageSize]byte
 	var kbuf []byte
-	err = func() error {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		if !f.liveLocked() {
-			f.acquireCloseSyncLocked()
-			return poll.ErrFileClosing
-		}
-		if len(b) == 0 && !afterDep {
-			return nil
-		}
+	if len(b) > 0 {
 		if f.opath || !f.rd {
-			return syscall.EBADF
+			err = syscall.EBADF
+		} else if f.isDir {
+			err = syscall.EISDIR
+		} else {
+			kbuf, _, err = f.readPreparedLocked(len(b), uint64(len(b)), 0, false, false, stackBuf[:0])
 		}
-		if f.isDir {
-			return syscall.EISDIR
-		}
-		if len(b) == 0 {
-			return nil
-		}
-		if f.entryKind == dstProcEntrySeqFile && (f.data == nil || f.off == 0) {
-			data, seqErr := f.refreshSeqDataLocked()
-			if seqErr != nil {
-				return seqErr
-			}
-			f.data = data
-		}
-		if f.off >= int64(len(f.data)) {
-			return io.EOF
-		}
-		avail := min(int64(len(b)), int64(len(f.data))-f.off)
-		kbuf = f.data[f.off : f.off+avail]
-		f.off += avail
-		return nil
-	}()
+	}
+	f.leave()
 	if len(kbuf) > 0 {
 		n = copy(b, kbuf)
 	}
 	return n, err
 }
 
-func (f *dstProcFile) preadForState(s *dstFileState, b []byte, off int64, afterDep bool) (n int, err error) {
-	f.coarseStep(false, afterDep)
+func (f *dstProcFile) preadForState(s *dstFileState, b []byte, off int64) (n int, err error) {
+	f.coarseDep(false)
 	if err := s.closedErr(); err != nil {
 		return 0, err
 	}
+	if err := f.enter(); err != nil {
+		return 0, err
+	}
+	var stackBuf [dstPageSize]byte
 	var kbuf []byte
-	err = func() error {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		if !f.liveLocked() {
-			f.acquireCloseSyncLocked()
-			return poll.ErrFileClosing
-		}
-		if off < 0 {
-			return syscall.EINVAL
-		}
-		if f.opath || !f.rd {
-			return syscall.EBADF
-		}
-		if f.isDir {
-			return syscall.EISDIR
-		}
-		if len(b) == 0 {
-			return nil
-		}
-		data := f.data
-		if f.entryKind == dstProcEntrySeqFile {
-			var seqErr error
-			data, seqErr = f.refreshSeqDataLocked()
-			if seqErr != nil {
-				return seqErr
-			}
-			if f.data == nil || off == 0 {
-				f.data = data
-			}
-		}
-		if off >= int64(len(data)) {
-			return io.EOF
-		}
-		avail := min(int64(len(b)), int64(len(data))-off)
-		kbuf = data[off : off+avail]
-		return nil
-	}()
+	if off < 0 {
+		err = syscall.EINVAL
+	} else if f.opath || !f.rd {
+		err = syscall.EBADF
+	} else if f.isDir {
+		err = syscall.EISDIR
+	} else if len(b) > 0 {
+		kbuf, _, err = f.readPreparedLocked(len(b), uint64(len(b)), off, true, false, stackBuf[:0])
+	}
+	f.leave()
 	if len(kbuf) > 0 {
 		n = copy(b, kbuf)
 	}
 	return n, err
 }
 
-func (f *dstProcFile) writeForState(s *dstFileState, afterDep bool) (int, error) {
-	if err := f.checkLiveForState(s, false, afterDep, false); err != nil {
+func (f *dstProcFile) writeForState(s *dstFileState) (int, error) {
+	if err := f.checkLiveForState(s, false, false, false); err != nil {
 		return 0, err
 	}
 	return 0, syscall.EBADF
 }
 
-func (f *dstProcFile) pwriteForState(s *dstFileState, off int64, afterDep bool) (int, error) {
-	if err := f.checkLiveForState(s, false, afterDep, true); err != nil {
+func (f *dstProcFile) pwriteForState(s *dstFileState, off int64) (int, error) {
+	if err := f.checkLiveForState(s, false, false, true); err != nil {
 		return 0, err
 	}
 	if off < 0 {
@@ -1063,8 +1065,8 @@ func (f *dstProcFile) pwriteForState(s *dstFileState, off int64, afterDep bool) 
 	return 0, syscall.EBADF
 }
 
-func (f *dstProcFile) truncateForState(s *dstFileState, size int64) error {
-	if err := f.checkLiveForState(s, false, false, true); err != nil {
+func (f *dstProcFile) truncateForState(s *dstFileState, size int64, afterDep bool) error {
+	if err := f.checkLiveForState(s, false, afterDep, true); err != nil {
 		return err
 	}
 	if size < 0 {
@@ -1096,31 +1098,32 @@ func (f *dstProcFile) readdirForState(s *dstFileState, n int, mode readdirMode, 
 	}
 	start := f.taskStart
 	all := dstFDListProc(f.fdDirHost, f.fdDirProc)
-	f.mu.Lock()
-	if !f.liveLocked() {
-		f.acquireCloseSyncLocked()
-		f.mu.Unlock()
-		return nil, nil, nil, poll.ErrFileClosing
+	if err := f.enter(); err != nil {
+		return nil, nil, nil, err
 	}
-	curPos := len(all)
-	if f.off <= 0 {
-		curPos = 0
-	} else if f.off < int64(len(all)) {
-		curPos = int(f.off)
+	childIdx := len(all)
+	if f.off <= 2 {
+		childIdx = 0
+	} else if f.off-2 < int64(len(all)) {
+		childIdx = int(f.off - 2)
 	}
-	rest := all[curPos:]
+	rest := all[childIdx:]
 	if n > 0 {
 		if len(rest) == 0 {
-			f.off = int64(curPos)
-			f.mu.Unlock()
+			if f.off < int64(2+childIdx) {
+				f.off = int64(2 + childIdx)
+			}
+			f.leave()
 			return nil, nil, nil, io.EOF
 		}
 		if len(rest) > n {
 			rest = rest[:n]
 		}
 	}
-	f.off = int64(curPos + len(rest))
-	f.mu.Unlock()
+	if len(rest) > 0 || f.off < int64(2+childIdx) {
+		f.off = int64(2 + childIdx + len(rest))
+	}
+	f.leave()
 
 	for _, e := range rest {
 		dstCoarseRecord(dstCoarseFDIDFor(f.fdDirHost, f.fdDirProc, e.fd), false)
@@ -1236,6 +1239,11 @@ func (f *dstProcFile) seekForState(s *dstFileState, offset int64, whence int, af
 			return 0, syscall.EINVAL
 		}
 		base = f.fileSize
+	case dstSeekData, dstSeekHole:
+		if isSeqFile {
+			return 0, syscall.EINVAL
+		}
+		return 0, syscall.ENXIO
 	default:
 		return 0, syscall.EINVAL
 	}

@@ -234,14 +234,11 @@ func dstEnterXattrFD(fd int, nodeWrite bool) (node *dstFSNode, mnt *dstVFSMount,
 	default:
 		pf := entry.backend.(*dstProcFile)
 		pf.coarseStep(false, true)
-		pf.mu.Lock()
-		if !pf.liveLocked() {
-			pf.acquireCloseSyncLocked()
-			pf.mu.Unlock()
-			return nil, nil, nil, 0, 0, false, false, syscall.EBADF, true
+		if err := pf.enter(); err != nil {
+			return nil, nil, nil, 0, 0, false, false, dstFDErr(err), true
 		}
 		uid, mode := pf.permModeLocked()
-		pf.mu.Unlock()
+		pf.leave()
 		return nil, nil, nil, uid, mode, true, true, 0, true
 	}
 }

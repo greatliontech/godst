@@ -41,13 +41,15 @@ or power-loss page tear.
   `[2^30, 2^30+2^20)` over refcounted open descriptions across VFS files, `/proc` handles,
   anonymous pipes (`os.Pipe`, `syscall.Pipe`, `syscall.Pipe2`), and named FIFOs, supporting
   `OPENAT`/`OPENAT2`/`O_PATH`, `os.NewFile`, `(*os.File).Fd()`, `SyscallConn()`, `DUP*`, `fcntl`,
-  `/proc/self/fd`, and virtual-`dirfd` `*at` metadata and namespace traps covering `*stat*`/`statx`,
-  `faccessat*`, `fchdir`/`getcwd`, `fchmodat*`, `utimensat*`, `fchownat*`, `link*`, `symlink*`,
-  `readlink*`, `rename*`, `unlink*`/`rmdir`, and `mkdir*`, alongside `MAP_SHARED` file and
-  `MAP_PRIVATE | MAP_ANON` anonymous `mmap` (`PROT_NONE`, `MADV_DONTNEED`), `flock` and OFD locks, shared `futex`, per-`(host, boot)` PID
+  `/proc/self/fd`, raw virtual-FD data and vectored I/O covering `read*`, `write*`, `pread*`,
+  `pwrite*`, `getdents64`, `lseek`/`_llseek`, `*truncate*`, and `fadvise64*`, and virtual-`dirfd` `*at` metadata
+  and namespace traps covering `*stat*`/`statx`, `faccessat*`, `fchdir`/`getcwd`, `fchmodat*`,
+  `utimensat*`, `fchownat*`, `link*`, `symlink*`, `readlink*`, `rename*`, `unlink*`/`rmdir`, and
+  `mkdir*`, alongside `MAP_SHARED` file and `MAP_PRIVATE | MAP_ANON` anonymous `mmap` (`PROT_NONE`,
+  `MADV_DONTNEED`), `flock` and OFD locks, shared `futex`, per-`(host, boot)` PID
   spaces, and deterministic STW GC with bubble-owned finalizer/`AddCleanup` drain. Storage faults
   cover power-loss tears (`CrashHost` + `CrashTear`), `fsyncgate` drops, `ENOSPC` quotas, and
-  platter bit-rot.
+  platter bit-rot reloaded on reboot or clean `FADV_DONTNEED`.
 - **Systematic schedule exploration (DPOR + `-race`):** Random and `PCT` strategies plus
   compiler-assisted shared-memory-access preemption driving stateless **Dynamic Partial-Order
   Reduction (`DPOR`)** from `ExploreTest` discovery to pinned `Replay`, paired with Go's `-race`

@@ -71,6 +71,9 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 	if r1, err, handled := dstRawAtDispatch(trap, a1, a2, a3, a4, a5); handled {
 		return r1, err, true
 	}
+	if r1, err, handled := dstRawIODispatch(trap, a1, a2, a3, a4, a5, a6); handled {
+		return r1, err, true
+	}
 	if trap == SYS_MOUNT {
 		var srcp, tgtp, fsp, datap *byte
 		if a1 != 0 {
@@ -363,22 +366,6 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		return 0, 0, false
 	}
 	switch trap {
-	case SYS_WRITE:
-		// Ungranted bubble writes to standard output/error (fd 1/2) route to
-		// the per-run off-heap stdio buffer rather than escaping to the host
-		// stream or tripping the fence. Granted capability I/O has already
-		// bypassed dstRawDispatch via dstHostIOActive() in Syscall/Syscall6.
-		if a1 != 1 && a1 != 2 {
-			return 0, 0, false
-		}
-		if a3 == 0 {
-			return 0, 0, true
-		}
-		if int(a3) < 0 || a2 == 0 {
-			return 0, EFAULT, true
-		}
-		data := unsafe.Slice((*byte)(unsafe.Pointer(a2)), int(a3))
-		return dstRawStdioWrite(int(a1), data)
 	case SYS_MADVISE, SYS_MPROTECT, SYS_MUNMAP:
 		// A zero-length range names no mapping, so neither its address nor the
 		// operation can establish simulated ownership. Match the named wrappers:
@@ -427,9 +414,7 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 		}
 		return dstRawFallocate(fd, int(int32(a2)), off, length)
 	}
-	// Everything else on a virtual fd, including read, write, pread, pwrite,
-	// and lseek, stays fenced at the raw boundary until raw data traps land,
-	// while named os.File and syscall wrappers already dispatch.
+	// Everything else on a virtual or host fd falls through to the raw fence.
 	return 0, 0, false
 }
 

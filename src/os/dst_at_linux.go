@@ -929,12 +929,14 @@ func dstFutimensFD(fd int, hasTimes bool, sec0, nsec0, sec1, nsec1 int64, flags 
 	default:
 		pf := entry.backend.(*dstProcFile)
 		pf.coarseStep(false, true)
-		pf.mu.Lock()
+		if err := pf.enter(); err != nil {
+			return dstFDErr(err), true
+		}
 		dstFS.mu.Lock()
 		uid, perm := pf.permModeLocked()
 		imm := pf.immutable
 		dstFS.mu.Unlock()
-		pf.mu.Unlock()
+		pf.leave()
 		return dstCheckUtimesPerm(imm, uid, perm, hasTimes, nsec0, nsec1), true
 	}
 }

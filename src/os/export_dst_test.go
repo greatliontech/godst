@@ -338,3 +338,20 @@ func DSTFSNodeXattrs(name string) (cur, synced map[string]string, ok bool) {
 	}
 	return cur, synced, true
 }
+
+// DSTFSNodePendingRotCount reports the count of pending platter bit-rot offsets
+// on a regular file node so tests can verify clean FADV_DONTNEED reload and
+// rewrite healing transitions.
+func DSTFSNodePendingRotCount(name string) (int, bool) {
+	if !dstFSActive() {
+		return 0, false
+	}
+	dstFS.mu.Lock()
+	defer dstFS.mu.Unlock()
+	dstFSRoll()
+	res, errno := dstFSNameiHereFlagsLocked(name, dstLookupNoFollow|dstLookupAssertFinalSlash|dstLookupBypassDAC|dstLookupNoDentry)
+	if errno != nil || res.node == nil || !res.node.isRegular() {
+		return 0, false
+	}
+	return len(res.node.rot), true
+}

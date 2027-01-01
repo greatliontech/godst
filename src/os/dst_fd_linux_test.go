@@ -78,6 +78,11 @@ func TestDSTFSVirtualFDRawSyscallDispatch(t *testing.T) {
 			_, _, e := syscall.Syscall(syscall.SYS_FLOCK, fd, syscall.LOCK_EX, 0)
 			return e
 		}},
+		{"Syscall_Read", func(fd uintptr) syscall.Errno {
+			var b [1]byte
+			_, _, e := syscall.Syscall(syscall.SYS_READ, fd, uintptr(unsafe.Pointer(&b[0])), 1)
+			return e
+		}},
 	}
 	for _, tt := range dispatched {
 		t.Run(tt.name, func(t *testing.T) {
@@ -106,9 +111,8 @@ func TestDSTFSVirtualFDRawSyscallDispatch(t *testing.T) {
 		{"Syscall6_Mmap", func(fd uintptr) {
 			syscall.Syscall6(syscall.SYS_MMAP, 0, uintptr(syscall.Getpagesize()), syscall.PROT_READ, syscall.MAP_SHARED, fd, 0)
 		}},
-		{"Syscall_Read", func(fd uintptr) {
-			var b [1]byte
-			syscall.Syscall(syscall.SYS_READ, fd, uintptr(unsafe.Pointer(&b[0])), 1)
+		{"Syscall_Ioctl", func(fd uintptr) {
+			syscall.Syscall(syscall.SYS_IOCTL, fd, 0, 0)
 		}},
 	}
 	for _, tt := range fenced {

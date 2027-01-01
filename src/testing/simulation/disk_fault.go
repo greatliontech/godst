@@ -62,17 +62,18 @@ func FailDisk(host string) {
 
 // FailWriteback makes writeback on the named host's disk fail. Every fsync and
 // fdatasync fails with EIO and drops the file's dirty pages from the writeback
-// set under the Linux fsyncgate model, just as under FailDisk. An O_SYNC or
-// O_DSYNC write applies its bytes to the page cache, fails its synchronous
-// writeback, and returns EIO without advancing the file offset, matching the
-// Linux kernel's generic_write_sync and ksys_write path. Buffered reads and
-// writes keep SUCCEEDING from the non-evicting page cache without touching the
-// failing medium, modeling media failure beneath a live kernel rather than
-// FailDisk's full filesystem shutdown. HealWriteback(host) restores writeback,
-// while dirty pages dropped by failed syncs remain unpersisted until rewritten.
-// The fault survives CrashHost because broken hardware stays broken across a
-// power cycle, and it composes independently with FailDisk and FailFile so
-// healing one does not clear the others.
+// set under the Linux fsyncgate model, just as under FailDisk. An O_SYNC,
+// O_DSYNC, RWF_SYNC, or RWF_DSYNC write applies its bytes to the page cache,
+// fails its synchronous writeback, and returns EIO without advancing the stream
+// file offset, matching the Linux kernel's generic_write_sync and ksys_write
+// path. Buffered reads and writes keep SUCCEEDING from the non-evicting page
+// cache without touching the failing medium, modeling media failure beneath a
+// live kernel rather than FailDisk's full filesystem shutdown.
+// HealWriteback(host) restores writeback, while dirty pages dropped by failed
+// syncs remain unpersisted until rewritten. The fault survives CrashHost
+// because broken hardware stays broken across a power cycle, and it composes
+// independently with FailDisk and FailFile so healing one does not clear the
+// others.
 func FailWriteback(host string) {
 	withBubbleFaultCaller("FailWriteback", func() { dstDiskFaultOp(diskOpFailWriteback, lookupHost(host), 0, "") })
 }
@@ -170,14 +171,17 @@ func UnslowDisk(host string) {
 // path is host-absolute.
 //
 // The flip lands on the durable platter rather than in the live page cache.
-// Reads while the host stays up continue serving cached bytes, and the
-// corruption surfaces when the platter is next read after CrashHost(host) and a
-// Host reboot, testing recovery-path integrity checks. Writeback heals rot page
-// by page: a successful sync clears flips in every page whose committed bytes
-// changed, whereas pages not modified since the last commit retain their flips
-// so rot in a write-once header survives later appends and syncs elsewhere in
-// the file. A byte-identical rewrite leaves existing platter flips in place
-// because content diffing tracks page dirtiness.
+// Reads while the host stays up continue serving cached bytes until the platter
+// is read back, either after CrashHost(host) and a Host reboot or on Linux when
+// fadvise64 with POSIX_FADV_DONTNEED reloads clean synced 4 KB pages from disk,
+// testing both cold-recovery and live cache-drop integrity checks. Dirty pages
+// stay resident in memory across POSIX_FADV_DONTNEED and keep their pending
+// platter flips. Writeback heals rot page by page: a successful sync clears
+// flips in every page whose committed bytes changed, whereas pages not modified
+// since the last commit retain their flips so rot in a write-once header
+// survives later appends and syncs elsewhere in the file. A byte-identical
+// rewrite leaves existing platter flips in place because content diffing tracks
+// page dirtiness.
 //
 // Corrupting a missing path, a directory or device, or a file whose durable
 // image is empty is a no-op that consumes zero draws from the fault RNG,

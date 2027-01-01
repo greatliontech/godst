@@ -183,6 +183,24 @@ func dstSetUnlinkatHook(func(dirfd int, useCwd, inVirtRange bool, path string, p
 //go:linkname dstSetMkdiratHook syscall.dstSetMkdiratHook
 func dstSetMkdiratHook(func(dirfd int, useCwd, inVirtRange bool, path string, pathErr syscall.Errno, mode uint32) (err syscall.Errno, handled bool))
 
+//go:linkname dstSetRawScalarIOHook syscall.dstSetRawScalarIOHook
+func dstSetRawScalarIOHook(func(fd int, buf []byte, hasBuf, accessOk bool, reqCount uintptr, off int64, isWrite, isPos bool) (n int, err syscall.Errno, handled bool))
+
+//go:linkname dstSetRawVecIOHook syscall.dstSetRawVecIOHook
+func dstSetRawVecIOHook(func(fd int, iovs []syscall.Iovec, hasIovPtr bool, iovcnt int, off int64, flags int, isWrite, isPos, isV2 bool) (n int, err syscall.Errno, handled bool))
+
+//go:linkname dstSetGetdents64Hook syscall.dstSetGetdents64Hook
+func dstSetGetdents64Hook(func(fd int, out []byte, hasBuf bool, cnt int) (n int, err syscall.Errno, handled bool))
+
+//go:linkname dstSetTruncateHook syscall.dstSetTruncateHook
+func dstSetTruncateHook(func(path string, pathErr syscall.Errno, length int64) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetFtruncateHook syscall.dstSetFtruncateHook
+func dstSetFtruncateHook(func(fd int, length int64) (err syscall.Errno, handled bool))
+
+//go:linkname dstSetFadvise64Hook syscall.dstSetFadvise64Hook
+func dstSetFadvise64Hook(func(fd int, off, length int64, advice int) (err syscall.Errno, handled bool))
+
 func init() {
 	dstSetReadHook(dstFDRead)
 	dstSetWriteHook(dstFDWrite)
@@ -234,6 +252,12 @@ func init() {
 	dstSetReadlinkatHook(dstSysReadlinkat)
 	dstSetUnlinkatHook(dstSysUnlinkat)
 	dstSetMkdiratHook(dstSysMkdirat)
+	dstSetRawScalarIOHook(dstSysScalarIO)
+	dstSetRawVecIOHook(dstSysVecIO)
+	dstSetGetdents64Hook(dstSysGetdents64)
+	dstSetTruncateHook(dstSysTruncate)
+	dstSetFtruncateHook(dstSysFtruncate)
+	dstSetFadvise64Hook(dstSysFadvise64)
 }
 
 type dstFDEntry struct {
@@ -1219,6 +1243,10 @@ func dstFDLookupMode(fd int, allowOPath bool) (entry dstFDEntry, handled bool, e
 	return entry, true, errno
 }
 
+func dstSimHandledFD(fd int) bool {
+	return dstFSActive() && (fd < 0 || dstFDInVirtualRange(fd))
+}
+
 func dstFDLookup(fd int) (entry dstFDEntry, handled bool, errno syscall.Errno) {
 	return dstFDLookupMode(fd, false)
 }
@@ -2058,175 +2086,20 @@ func dstFDCountResult(n int, err error) (int, syscall.Errno, bool) {
 	return n, 0, true
 }
 
-func dstFDZeroRead(entry dstFDEntry, op uint8) syscall.Errno {
-	switch b := entry.backend.(type) {
-	case *dstFile:
-		b.coarseRecordAfterDep(false, false)
-		b.diskDelay()
-		if err := b.enter(); err != nil {
-			return dstFDErr(err)
-		}
-		defer b.leave()
-		if !b.rd {
-			return syscall.EBADF
-		}
-		if b.node.isDir {
-			return syscall.EISDIR
-		}
-		if b.node.isDevice() {
-			return 0
-		}
-		if err := b.diskEIOOp(op); err != nil {
-			return dstFDErr(err)
-		}
-		return 0
-	case *dstPipeEnd:
-		if op == dstFSOpPread {
-			return syscall.ESPIPE
-		}
-		return b.zeroIO(false)
-	default:
-		_, err := entry.backend.(*dstProcFile).readForState(nil, nil, true)
-		return dstFDErr(err)
-	}
-}
-
-func dstFDZeroWrite(entry dstFDEntry, op uint8) syscall.Errno {
-	switch b := entry.backend.(type) {
-	case *dstFile:
-		b.coarseRecordAfterDep(false, false)
-		b.diskDelay()
-		if err := b.enter(); err != nil {
-			return dstFDErr(err)
-		}
-		defer b.leave()
-		if !b.wr {
-			return syscall.EBADF
-		}
-		if b.node.isDevice() {
-			return 0
-		}
-		if err := b.diskEIOOp(op); err != nil {
-			return dstFDErr(err)
-		}
-		return 0
-	case *dstPipeEnd:
-		if op == dstFSOpPwrite {
-			return syscall.ESPIPE
-		}
-		return b.zeroIO(true)
-	default:
-		_, err := entry.backend.(*dstProcFile).writeForState(nil, true)
-		return dstFDErr(err)
-	}
-}
-
 func dstFDRead(fd int, p []byte) (int, syscall.Errno, bool) {
-	entry, handled, errno := dstFDLookup(fd)
-	if !handled || errno != 0 {
-		return -1, errno, handled
-	}
-	if len(p) == 0 {
-		if errno := dstFDZeroRead(entry, dstFSOpRead); errno != 0 {
-			return -1, errno, true
-		}
-		return 0, 0, true
-	}
-	switch b := entry.backend.(type) {
-	case *dstFile:
-		read, err := b.readForState(nil, p, true)
-		return dstFDCountResult(read, err)
-	case *dstPipeEnd:
-		read, err := b.readForState(nil, p, true)
-		return dstFDCountResult(read, err)
-	default:
-		read, err := entry.backend.(*dstProcFile).readForState(nil, p, true)
-		return dstFDCountResult(read, err)
-	}
+	return dstSysScalarIO(fd, p, true, true, uintptr(len(p)), 0, false, false)
 }
 
 func dstFDWrite(fd int, p []byte) (int, syscall.Errno, bool) {
-	entry, handled, errno := dstFDLookup(fd)
-	if !handled || errno != 0 {
-		return -1, errno, handled
-	}
-	if len(p) == 0 {
-		if errno := dstFDZeroWrite(entry, dstFSOpWrite); errno != 0 {
-			return -1, errno, true
-		}
-		return 0, 0, true
-	}
-	switch b := entry.backend.(type) {
-	case *dstFile:
-		written, err := b.writeForState(nil, p, false, true)
-		return dstFDCountResult(written, err)
-	case *dstPipeEnd:
-		written, err := b.writeForState(nil, p, true)
-		return dstFDCountResult(written, err)
-	default:
-		written, err := entry.backend.(*dstProcFile).writeForState(nil, true)
-		return dstFDCountResult(written, err)
-	}
+	return dstSysScalarIO(fd, p, true, true, uintptr(len(p)), 0, true, false)
 }
 
 func dstFDPread(fd int, p []byte, off int64) (int, syscall.Errno, bool) {
-	entry, handled, errno := dstFDLookupMode(fd, true)
-	if !handled || errno != 0 {
-		return -1, errno, handled
-	}
-	if off < 0 {
-		return -1, syscall.EINVAL, true
-	}
-	if dstDescIsOPath(entry.backend) {
-		return -1, syscall.EBADF, true
-	}
-	if len(p) == 0 {
-		if errno := dstFDZeroRead(entry, dstFSOpPread); errno != 0 {
-			return -1, errno, true
-		}
-		return 0, 0, true
-	}
-	switch b := entry.backend.(type) {
-	case *dstFile:
-		read, err := b.preadForState(nil, p, off, true)
-		return dstFDCountResult(read, err)
-	case *dstPipeEnd:
-		read, err := b.preadForState(nil, off, true)
-		return dstFDCountResult(read, err)
-	default:
-		read, err := entry.backend.(*dstProcFile).preadForState(nil, p, off, true)
-		return dstFDCountResult(read, err)
-	}
+	return dstSysScalarIO(fd, p, true, true, uintptr(len(p)), off, false, true)
 }
 
 func dstFDPwrite(fd int, p []byte, off int64) (int, syscall.Errno, bool) {
-	entry, handled, errno := dstFDLookupMode(fd, true)
-	if !handled || errno != 0 {
-		return -1, errno, handled
-	}
-	if off < 0 {
-		return -1, syscall.EINVAL, true
-	}
-	if dstDescIsOPath(entry.backend) {
-		return -1, syscall.EBADF, true
-	}
-	if len(p) == 0 {
-		if errno := dstFDZeroWrite(entry, dstFSOpPwrite); errno != 0 {
-			return -1, errno, true
-		}
-		return 0, 0, true
-	}
-	switch b := entry.backend.(type) {
-	case *dstFile:
-		written, err := b.pwriteForState(nil, p, off, true)
-		return dstFDCountResult(written, err)
-	case *dstPipeEnd:
-		written, err := b.pwriteForState(nil, off, true)
-		return dstFDCountResult(written, err)
-	default:
-		written, err := entry.backend.(*dstProcFile).pwriteForState(nil, off, true)
-		return dstFDCountResult(written, err)
-	}
+	return dstSysScalarIO(fd, p, true, true, uintptr(len(p)), off, true, true)
 }
 
 func dstFDSeek(fd int, off int64, whence int) (int64, syscall.Errno, bool) {
@@ -2240,7 +2113,7 @@ func dstFDSeek(fd int, off int64, whence int) (int64, syscall.Errno, bool) {
 	case *dstFile:
 		newOff, err = b.seekForState(nil, off, whence, true)
 	case *dstPipeEnd:
-		newOff, err = b.seekForState(nil, true)
+		newOff, err = b.seekForState(nil, whence, true)
 	default:
 		newOff, err = entry.backend.(*dstProcFile).seekForState(nil, off, whence, true)
 	}

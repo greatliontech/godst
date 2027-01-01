@@ -344,8 +344,11 @@ func TestDSTFSOpenDirWithOCreateIsEISDIR(t *testing.T) {
 func TestDSTFSVirtualFDRawNeverIssuedInRangeFenced(t *testing.T) {
 	simulation.Run(1, func() {
 		neverIssued := uintptr(1<<30 + 999_999)
+		if _, _, e := syscall.Syscall(syscall.SYS_READ, neverIssued, 0, 0); e != syscall.EBADF {
+			t.Fatalf("Syscall(SYS_READ, neverIssued) = %v, want EBADF", e)
+		}
 		expectDSTRawSyscallPanic(t, func() {
-			syscall.Syscall(syscall.SYS_READ, neverIssued, 0, 0)
+			syscall.Syscall(syscall.SYS_IOCTL, neverIssued, 0, 0)
 		})
 		expectDSTRawSyscallPanic(t, func() {
 			syscall.RawSyscall(syscall.SYS_WRITE, neverIssued, 0, 0)
@@ -707,10 +710,10 @@ func TestDSTFSStaleHandleFromDeadRunRefused(t *testing.T) {
 	})
 }
 
-// TestDSTFSWriteAtHugeOffsetIsEFBIG: an offset so large the write's end
-// overflows int64 is the file-size limit, not an index computation — real
-// Linux answers EFBIG, and the overflowed arithmetic used to skip the growth
-// and panic on the slice index instead.
+// TestDSTFSWriteAtHugeOffsetIsEFBIG verifies Linux rw_verify_area vs
+// generic_write_checks at the int64 boundary: writes whose end stays within
+// MaxInt64 hit s_maxbytes EFBIG, while writes whose end overflows int64 return
+// EINVAL from rw_verify_area.
 func TestDSTFSWriteAtHugeOffsetIsEFBIG(t *testing.T) {
 	simulation.Run(1, func() {
 		f, err := os.Create("/f")
@@ -718,8 +721,11 @@ func TestDSTFSWriteAtHugeOffsetIsEFBIG(t *testing.T) {
 			t.Fatalf("Create: %v", err)
 		}
 		defer f.Close()
-		if _, err := f.WriteAt([]byte("xx"), math.MaxInt64-1); !errors.Is(err, syscall.EFBIG) {
-			t.Fatalf("WriteAt near MaxInt64 = %v, want EFBIG", err)
+		if _, err := f.WriteAt([]byte("xx"), math.MaxInt64-2); !errors.Is(err, syscall.EFBIG) {
+			t.Fatalf("WriteAt at MaxInt64-2 (end == MaxInt64) = %v, want EFBIG", err)
+		}
+		if _, err := f.WriteAt([]byte("xx"), math.MaxInt64-1); !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("WriteAt at MaxInt64-1 (end == MaxInt64+1) = %v, want EINVAL", err)
 		}
 	})
 }

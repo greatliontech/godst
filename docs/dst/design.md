@@ -998,7 +998,10 @@ legacy 32-bit 64-byte old-`stat` traps refused), `faccessat`/`faccessat2`/`acces
 `utimensat`/`utimensat_time64`, `fchownat`/`chown*`/`lchown*`/`fchown*` (including 32-bit `uid16`
 traps), `linkat`/`link`, `symlinkat`/`symlink`, `readlinkat`/`readlink`,
 `renameat2`/`renameat`/`rename`, `unlinkat`/`unlink`/`rmdir`, `mkdirat`/`mkdir`,
-`madvise`, `mprotect`, `munmap`, `fallocate`, and shared `futex`.
+`read`/`write`/`pread64`/`pwrite64`, `readv`/`writev`/`preadv`/`pwritev`/`preadv2`/`pwritev2`,
+`getdents64`, `lseek`/`_llseek`, `truncate`/`ftruncate`/`truncate64`/`ftruncate64`,
+`fadvise64`/`fadvise64_64`/`arm_fadvise64_64`, `madvise`, `mprotect`, `munmap`, `fallocate`, and
+shared `futex`.
 `fallocate` dispatches mode 0:
 it preallocates every unallocated 4 KB page in `[offset, offset+len)` and grows the file with zeros
 when `offset+len` exceeds EOF, checked all-or-nothing against the disk's free 4 KB blocks up front
@@ -1059,10 +1062,26 @@ process's simulated mappings meet the fence.
 "Split-safe" is the constraint that fixes the set: the dispatch allocates and takes locks, so it can grow
 the stack, which is fatal once a trampoline has called `entersyscall` (no P) — `Syscall`/`Syscall6` fence
 BEFORE that and therefore dispatch, while `RawSyscall`/`RawSyscall6` (reached post-`entersyscall`, and
-post-fork with no P) still refuse. Unmodeled raw data and directory-stream traps on a virtual fd —
-`read`/`write`/`pread`/`pwrite`/`lseek`/`getdents64`, whose argument shapes ride the 6-argument form or
-vary per arch — stay fenced at the raw boundary until their per-arch dispatch lands and are reached
-through `os.File` and named `syscall` wrappers. A raw operation on a HOST fd, on a non-mapping address, or outside this set meets the fence exactly as before. The virtual fd
+post-fork with no P) still refuse, except the narrow in-bubble `//sysnb` `PIPE`/`PIPE2` traps.
+Split-safe raw virtual-FD data, vectored, directory, seek, size, and page-cache advice traps dispatch
+across all 8 64-bit and 32-bit Linux architectures via per-arch `dstSys*` trap tables and `//go:nosplit`
+pointer/slice bounds conversions before entering `//go:noinline` helpers. Every caller buffer,
+`Iovec`, `linux_dirent64`, and `_llseek` result access runs outside `KernelMutex` and kernel sections so
+`-tags dst -race` tracks user buffer races accurately. Dispatched traps cover `READ` and `WRITE`
+with ungranted `fd 1`/`2` bubble stdio capture preserved, `PREAD64` and `PWRITE64` with `386` vs `arm`
+EABI register alignment, `off < 0` `EINVAL` ahead of `fdget`, and `ESPIPE` on pipes/FIFOs and `/proc`
+`seq_file` `PWRITE*`, `READV`/`WRITEV`, `PREADV`/`PWRITEV`, and `PREADV2`/`PWRITEV2` with `pos_from_hilo`
+decoding, `off == -1` stream mode, `RWF_HIPRI`, `RWF_SYNC`/`RWF_DSYNC` `fsyncgate` `EIO` drop,
+`RWF_NOWAIT`, `RWF_APPEND`/`RWF_NOAPPEND`, `RWF_DONTCACHE`, `RWF_NOSIGNAL`, atomic multi-`iov` VFS
+transfers, and mid-vector `NULL` `Base` partial transfers, `GETDENTS64` packing native-endian
+`linux_dirent64` records with `d_type` over a unified `0 = "."`, `1 = ".."`, `2+i = child[i]` cursor
+shared with `(*os.File).Readdir*` and `Seek` while resolving `".."` `parent_ino` and child `(d_ino, d_type)`
+within the open handle's superblock `dentry` tree and keeping legacy `SYS_GETDENTS` fenced, `LSEEK` and
+32-bit `_LLSEEK` plus `386`/`arm` `syscall.seek` virtual-FD routing covering `SEEK_SET`/`SEEK_CUR`/`SEEK_END`
+and `SEEK_DATA`/`SEEK_HOLE` with 32-bit `SYS_LSEEK` `EOVERFLOW` after updating `f_pos`, `TRUNCATE`/`FTRUNCATE`
+and 32-bit `TRUNCATE64`/`FTRUNCATE64` with `arm` EABI padding, and `FADVISE64`/`FADVISE64_64`/`ARM_FADVISE64_64`
+honoring `s390x` `DONTNEED=6, NOREUSE=7` and reloading clean synced `CorruptFile` pages on `FADV_DONTNEED`.
+A raw operation on a HOST fd, on a non-mapping address, or outside this set meets the fence exactly as before. The virtual fd
 table in `[2^30, 2^30+2^20)` carries per-slot `FD_CLOEXEC` per process and is separated from
 multi-process-refcounted open descriptions `*dstFile`, `*dstProcFile`, and `*dstPipeEnd` owning
 `(vfsmount, dentry)`, the shared cursor or stream end, `O_APPEND`/`O_NONBLOCK` status flags, the
@@ -1634,6 +1653,9 @@ build probes across all five). Untagged builds remain valid upstream ports every
   `utimensat` / `utimensat_time64`, `fchownat` / `chown*` / `lchown*` / `fchown*`,
   `linkat` / `link`, `symlinkat` / `symlink`, `readlinkat` / `readlink`,
   `renameat2` / `renameat` / `rename`, `unlinkat` / `unlink` / `rmdir`, `mkdirat` / `mkdir`,
+  `read` / `write` / `pread64` / `pwrite64`, `readv` / `writev` / `preadv` / `pwritev` / `preadv2` /
+  `pwritev2`, `getdents64`, `lseek` / `_llseek`, `truncate` / `ftruncate` / `truncate64` /
+  `ftruncate64`, `fadvise64` / `fadvise64_64` / `arm_fadvise64_64`,
   `madvise`, `mprotect`, `munmap`, `fallocate`, `futex`, and virtual-socket `setsockopt` / `getsockopt` for `golang.org/x/sys/unix`.
   Unissued or closed `[2^30, 2^30+2^20)` descriptors passed to those modeled `Syscall`/`Syscall6`
   traps return `EBADF`, while every unmodeled raw trap on an in-range number is refused outright,
@@ -2320,10 +2342,12 @@ later steps add, never rewrite.
   `S_IFSOCK`), per-process virtual FD tables with multi-process shared open descriptions across VFS,
   `/proc`, anonymous pipes (`os.Pipe`, `syscall.Pipe`, `syscall.Pipe2`), and named FIFOs,
   `OPENAT`/`OPENAT2`/`O_PATH`, `os.NewFile`, `(*os.File).SyscallConn()`, `DUP*`/`fcntl`,
-  `/proc/self/fd`, split-safe virtual-`dirfd` `*at` and path metadata/namespace traps
-  (`*stat*`/`statx`, `faccessat*`/`access`, `chdir`/`fchdir`/`getcwd`, `fchmodat*`/`chmod`/`fchmod`,
-  `utimensat*`, `fchownat*`/`*chown*`, `link*`, `symlink*`, `readlink*`, `rename*`,
-  `unlink*`/`rmdir`, and `mkdir*`), and `syscall.Flock` + OFD locks.
+  `/proc/self/fd`, raw virtual-FD data and vectored I/O (`read*`, `write*`, `pread*`, `pwrite*`,
+  `getdents64`, `lseek`/`_llseek`, `*truncate*`, and `fadvise64*` reloading clean synced
+  `CorruptFile` pages on `FADV_DONTNEED`), split-safe virtual-`dirfd` `*at` and path
+  metadata/namespace traps (`*stat*`/`statx`, `faccessat*`/`access`, `chdir`/`fchdir`/`getcwd`,
+  `fchmodat*`/`chmod`/`fchmod`, `utimensat*`, `fchownat*`/`*chown*`, `link*`, `symlink*`,
+  `readlink*`, `rename*`, `unlink*`/`rmdir`, and `mkdir*`), and `syscall.Flock` + OFD locks.
 
 - **I/O (deterministic pipes + the stdio stance). LANDED (third I/O feature).** `os.Pipe` under DST
   is an in-memory stream behind the `os.File` backend seam the disk feature built — Linux anonymous

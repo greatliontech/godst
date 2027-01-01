@@ -544,7 +544,7 @@ func TestDSTFSVirtualFDRawSyscallFenced(t *testing.T) {
 		name string
 		call func(fd uintptr)
 	}{
-		{"Syscall", func(fd uintptr) { syscall.Syscall(syscall.SYS_READ, fd, 0, 0) }},
+		{"Syscall", func(fd uintptr) { syscall.Syscall(syscall.SYS_IOCTL, fd, 0, 0) }},
 		{"RawSyscall", func(fd uintptr) { syscall.RawSyscall(syscall.SYS_READ, fd, 0, 0) }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1972,24 +1972,24 @@ func TestDSTFSDirectorySeek(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Readdirnames: %v", err)
 		}
-		if pos, err := dir.Seek(2, io.SeekStart); pos != 2 || err != nil {
-			t.Fatalf("Seek(2) on a directory = %d, %v; want 2, nil (Linux permits lseek on a directory fd)", pos, err)
+		if pos, err := dir.Seek(4, io.SeekStart); pos != 4 || err != nil {
+			t.Fatalf("Seek(4) on a directory = %d, %v, want 4, nil", pos, err)
 		}
 		// telldir: SEEK_CUR reads the cookie without moving it.
-		if pos, err := dir.Seek(0, io.SeekCurrent); pos != 2 || err != nil {
-			t.Fatalf("telldir Seek(0, CUR) = %d, %v; want 2, nil", pos, err)
+		if pos, err := dir.Seek(0, io.SeekCurrent); pos != 4 || err != nil {
+			t.Fatalf("telldir Seek(0, CUR) = %d, %v, want 4, nil", pos, err)
 		}
 		names, err := dir.Readdirnames(-1)
 		if err != nil {
 			t.Fatalf("Readdirnames after seek: %v", err)
 		}
 		if !slices.Equal(names, all[2:]) {
-			t.Fatalf("listing after Seek(2) = %v, want %v", names, all[2:])
+			t.Fatalf("listing after Seek(4) = %v, want %v", names, all[2:])
 		}
-		// SEEK_END: the cookie space ends at the entry count — the listing
-		// from there is empty.
-		if pos, err := dir.Seek(0, io.SeekEnd); pos != int64(len(all)) || err != nil {
-			t.Fatalf("Seek(0, END) = %d, %v; want %d, nil", pos, err, len(all))
+		// SEEK_END: the cookie space ends at 2 + len(all) after "." and "..".
+		wantEnd := int64(2 + len(all))
+		if pos, err := dir.Seek(0, io.SeekEnd); pos != wantEnd || err != nil {
+			t.Fatalf("Seek(0, END) = %d, %v, want %d, nil", pos, err, wantEnd)
 		}
 		if names, err := dir.Readdirnames(-1); (err != nil && err != io.EOF) || len(names) != 0 {
 			t.Fatalf("listing at END = %v, %v; want empty", names, err)

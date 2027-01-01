@@ -260,6 +260,10 @@ func dstDurablePageMatchesWindow(p dstDurablePage, durLen, pageLen int, cur []by
 	return dstBytesAllZero(p[common:durLen])
 }
 
+func dstDurablePageMatchesSlice(p dstDurablePage, cur []byte) bool {
+	return dstDurablePageMatchesWindow(p, len(cur), len(cur), cur)
+}
+
 // dstDurablePageEqualAt reports whether two durable pages agree on [0, n) when
 // a is valid up to aLen (0 <= aLen <= n) and b is valid up to bLen
 // (0 <= bLen <= n), with bytes beyond valid length reading as zero.

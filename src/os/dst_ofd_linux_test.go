@@ -353,8 +353,8 @@ func TestDSTOFDLockIntervalAlgebraAndFlockIndependence(t *testing.T) {
 			t.Fatalf("df1 SEEK_CUR RDLCK: %v", err)
 		}
 		qDir := syscall.Flock_t{Type: syscall.F_UNLCK, Start: 0, Len: 10}
-		if err := testOFDFlock(df1, testFcntlOFDGetlk, &qDir); err != nil || qDir.Start != 1 || qDir.Len != 2 {
-			t.Fatalf("df1 GETLK(UNLCK) after Readdirnames(1) = (%+v, %v), want Start=1 Len=2", qDir, err)
+		if err := testOFDFlock(df1, testFcntlOFDGetlk, &qDir); err != nil || qDir.Start != 3 || qDir.Len != 2 {
+			t.Fatalf("df1 GETLK(UNLCK) after Readdirnames(1) = (%+v, %v), want Start=3 Len=2", qDir, err)
 		}
 
 		root, err := os.OpenRoot("/")

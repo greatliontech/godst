@@ -813,11 +813,18 @@ disk feature built and froze monotonicity on precisely so crash could tear along
   platter flip applies directly to the cold reboot image so the next `Host` boot observes it immediately.
   Writeback heals rot page by page (the model's writeback quantum): a successful sync clears
   the masks of every page whose committed bytes CHANGED, so a full rewrite+sync heals while an
-  append's sync does not touch write-once pages' rot (the WAL shape). *Recorded bounds:* the dirty
+  append's sync does not touch write-once pages' rot (the WAL shape). On a live Linux host, calling
+  `fadvise64` (`SYS_FADVISE64` / `FADVISE64_64` / `ARM_FADVISE64_64`) with `POSIX_FADV_DONTNEED` over
+  a regular file evicts and reloads clean synced 4 KB pages from the platter, including any clean
+  partial EOF page when `length == 0` or `offset + length >= size`. That reload XORs pending `node.rot`
+  masks into both `node.data` and `node.synced.pages` copy-on-write and deletes those consumed masks
+  from `node.rot`, so repeated `FADV_DONTNEED` is idempotent and subsequent `CrashHost` + `CrashTear`
+  draws zero spurious RNG bits on already-reloaded clean pages, while dirty or `fsyncgate`-dropped
+  pages stay resident in memory and retain their platter `node.rot` masks. *Recorded bounds:* the dirty
   proxy is a content diff, so a byte-identical rewrite does not clear its page's rot — equivalent
-  to the harness re-injecting after the write, the sound direction; and there is no in-cache
-  visibility without a reboot (a cache-miss read of a rotted sector on a LIVE host needs an
-  eviction model the FS deliberately does not have — a follow-on if a consumer needs it). No-op on
+  to the harness re-injecting after the write, the sound direction, and spontaneous background cache
+  eviction without an explicit `FADV_DONTNEED` or reboot is not modeled (the FS never evicts behind
+  the caller's back). No-op on
   a missing path, a directory or device, or a durable image with zero allocated 4 KB blocks (empty
   or all-hole sparse — never materializing blocks in holes),
   drawing nothing, so a skipped target never shifts a later fault's stream. DoF: real disks rot —

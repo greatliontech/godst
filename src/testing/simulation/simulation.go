@@ -16,8 +16,9 @@
 // os.Getgid, os.Geteuid, os.Getegid, os/user.Current, runtime.NumCPU, and
 // /proc, in-memory TCP and UDP networking, and the per-host VFS covering os,
 // os.Root, owner permissions, Chown, symlinks, mounts, xattrs, virtual file
-// descriptors, *at metadata and namespace syscalls, pipes, named FIFOs, mmap,
-// advisory locks, and shared futex. Real
+// descriptors, raw virtual-FD data/vectored/directory I/O and fadvise64, *at
+// metadata and namespace syscalls, pipes, named FIFOs, mmap, advisory locks,
+// and shared futex. Real
 // wall-clock time, explicitly inherited host-file I/O, unmodeled network
 // families, subprocess execution, os/signal, and cgo are not determinized and
 // are either fenced or granted explicitly via InheritFile.

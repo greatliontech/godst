@@ -26,6 +26,7 @@ func TestDSTInheritFileCapability(t *testing.T) {
 	}
 	defer r.Close()
 	defer w.Close()
+	wFD := w.Fd()
 
 	created := make(chan struct{})
 	originalClosed := make(chan struct{})
@@ -38,7 +39,7 @@ func TestDSTInheritFileCapability(t *testing.T) {
 	var rawPanic, namedPanic, fdPanic, leakedMarkerPanic any
 	Run(1, func() {
 		rawPanic = inheritFilePanic(func() {
-			syscall.Syscall(syscall.SYS_WRITE, w.Fd(), 0, 0)
+			syscall.Syscall(syscall.SYS_WRITE, wFD, 0, 0)
 		})
 		namedPanic = inheritFilePanic(func() {
 			w.Write([]byte("ungranted"))
@@ -68,7 +69,7 @@ func TestDSTInheritFileCapability(t *testing.T) {
 			t.Fatalf("capability.Write = %d, %v", n, err)
 		}
 		leakedMarkerPanic = inheritFilePanic(func() {
-			syscall.Syscall(syscall.SYS_WRITE, w.Fd(), 0, 0)
+			syscall.Syscall(syscall.SYS_WRITE, wFD, 0, 0)
 		})
 		if err := capability.Close(); err != nil {
 			t.Fatalf("capability.Close: %v", err)

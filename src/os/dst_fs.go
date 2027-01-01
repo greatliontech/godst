@@ -921,19 +921,13 @@ type dstFSNode struct {
 	wbSnap    dstDurableImage
 	wbHasSnap bool
 
-	// rot is the silent-corruption mark (the CorruptFile fault): XOR masks
-	// keyed by byte offset into the durable image — bit rot sitting on the
-	// platter. The page cache masks it (data is never touched; live reads
-	// keep returning the written bytes, and the model never evicts), so it
-	// surfaces where a real machine discovers latent corruption: when the
-	// platter is next read, at host-crash restore, where the masks fold into
-	// the restored content and clear. Writeback heals it sector by sector: a
-	// successful sync clears the masks of every page whose committed bytes
-	// CHANGED (content diff is the dirty proxy — a byte-identical rewrite
-	// does not clear, a recorded bound equivalent to the harness re-injecting
-	// after the write), while pages the sync did not rewrite — untouched
-	// pages, and fsyncgate-dropped pages — keep their rot, as a real disk
-	// keeps rot under blocks writeback never rewrites. Nil = no rot pending.
+	// rot holds pending CorruptFile platter bit-rot XOR masks keyed by byte
+	// offset into the durable image. Warm page-cache reads continue returning
+	// resident bytes until the platter is read again on CrashHost reboot or an
+	// explicit POSIX_FADV_DONTNEED over clean synced 4 KiB pages, where the
+	// consumed masks fold into the restored bytes and clear. Writeback heals
+	// rot page by page whenever a sync commits changed bytes on a 4 KiB page,
+	// whereas unchanged or fsyncgate-dropped pages retain their platter rot.
 	rot map[int64]byte
 
 	// Symbolic link target bytes (immutable from creation; non-empty, < 4096 B).
@@ -1367,13 +1361,17 @@ func dstRemove(name string) (handled bool, err error) {
 	return wrap(e)
 }
 
-func dstSortedEntryNamesMapLocked(entries map[string]*dstFSNode) []string {
-	names := make([]string, 0, len(entries))
+func dstSortedEntryNamesMapIntoLocked(entries map[string]*dstFSNode, dst []string) []string {
+	names := dst[:0]
 	for name := range entries {
 		names = append(names, name)
 	}
 	slices.Sort(names)
 	return names
+}
+
+func dstSortedEntryNamesMapLocked(entries map[string]*dstFSNode) []string {
+	return dstSortedEntryNamesMapIntoLocked(entries, make([]string, 0, len(entries)))
 }
 
 // dstRemoveAllFromLocked mirrors removeAllFrom(parentFd, base) in
@@ -2006,52 +2004,71 @@ func dstTempDir() (string, bool) {
 	return "/tmp", true
 }
 
-// dstTruncateName implements the named Truncate (truncate(2) shapes:
-// EISDIR for directories). Mutates current content only.
-func dstTruncateName(name string, size int64) (handled bool, err error) {
-	if !dstFSActive() {
-		return false, nil
+func dstTruncatePath(name string, pathErr syscall.Errno, size int64, lookupFlags dstLookupFlags) error {
+	if size < 0 {
+		return syscall.EINVAL
+	}
+	if pathErr != 0 {
+		return pathErr
+	}
+	if stringslite.IndexByte(name, 0) >= 0 {
+		return syscall.EINVAL
+	}
+	if name == "" {
+		dstCoarseDep(dstCoarseNamespaceID(), false)
+		return syscall.ENOENT
 	}
 	dstCoarsePathDep(name, true)
 	dstDiskDelayPath(name)
 	dstFS.mu.Lock()
 	defer dstFS.mu.Unlock()
 	dstFSRoll()
-	wrap := func(e error) (bool, error) { return true, &PathError{Op: "truncate", Path: name, Err: e} }
-	if name == "" {
-		return wrap(syscall.ENOENT)
-	}
-	if size < 0 {
-		return wrap(syscall.EINVAL)
-	}
-	res, errno := dstFSNameiHereLocked(name, true)
+	res, errno := dstFSNameiHereFlagsLocked(name, lookupFlags)
 	if errno != nil {
-		return wrap(errno)
+		return errno
 	}
 	if res.anonPipe != nil {
-		return wrap(syscall.EINVAL)
+		return syscall.EINVAL
+	}
+	if res.procAbs != "" {
+		if res.procEntry.mode.IsDir() {
+			return syscall.EISDIR
+		}
+		if !res.procEntry.mode.IsRegular() {
+			return syscall.EINVAL
+		}
+		return dstProcCheckEntryPerm(*res.procEntry, dstAccessWrite)
 	}
 	node := res.node
 	if node == nil {
-		return wrap(syscall.ENOENT)
+		return syscall.ENOENT
 	}
 	if node.isDir {
-		return wrap(syscall.EISDIR)
+		return syscall.EISDIR
 	}
 	if !node.isRegular() {
-		// truncate(2) on a non-regular, non-directory VFS node (character
-		// device, FIFO, or socket) is EINVAL ahead of DAC/EROFS checks.
-		return wrap(syscall.EINVAL)
+		return syscall.EINVAL
 	}
-	if errno := node.checkPermLocked(dstPermWrite); errno != 0 {
-		return wrap(errno)
+	if perr := node.checkPermLocked(dstPermWrite); perr != 0 {
+		return perr
 	}
-	if errno := res.mnt.checkWriteLocked(); errno != 0 {
-		return wrap(errno)
+	if werr := res.mnt.checkWriteLocked(); werr != 0 {
+		return werr
 	}
 	node.sb.recordCapDepLocked(true)
 	if err := node.truncateLocked(size); err != nil {
-		return wrap(err)
+		return err
+	}
+	return nil
+}
+
+// dstTruncateName implements named Truncate on the simulated tree.
+func dstTruncateName(name string, size int64) (handled bool, err error) {
+	if !dstFSActive() {
+		return false, nil
+	}
+	if err := dstTruncatePath(name, 0, size, dstLookupAssertFinalSlash); err != nil {
+		return true, &PathError{Op: "truncate", Path: name, Err: err}
 	}
 	return true, nil
 }
@@ -2392,9 +2409,12 @@ type dstFile struct {
 	disk        *dstFSDisk     // the host disk this handle was opened on (for disk faults)
 	path        string
 	off         int64
-	dirpos      int // directory read cursor (sorted-name index)
+	dirpos      int64 // directory read cursor (0 = ".", 1 = "..", 2+i = child[i])
 	openFlags   int
 	rd, wr      bool
+	isDir       bool
+	isDev       bool
+	isEphem     bool
 	app         bool
 	nonblock    bool
 	noatime     bool
@@ -3115,94 +3135,91 @@ func (d *dstFile) writeAllowed(off, n int64) (int64, syscall.Errno) {
 	return n, refuse
 }
 
-func (d *dstFile) readForState(s *dstFileState, b []byte, afterDep bool) (n int, err error) {
-	d.coarseStep(true, false, afterDep)
+func (d *dstFile) readPreparedLocked(maxBytes int, verifyLen uint64, off int64, usePos, faultOnAvail bool, scratch []byte) (kbuf []byte, efault bool, err error) {
+	pos := d.off
+	if usePos {
+		pos = off
+	}
+	const maxInt64 = uint64(1<<63 - 1)
+	if uint64(pos) > maxInt64-verifyLen {
+		return nil, false, syscall.EINVAL
+	}
+	fsOp := dstFSOpRead
+	if usePos {
+		fsOp = dstFSOpPread
+	}
+	if err := d.diskEIOOp(fsOp); err != nil {
+		return nil, false, err
+	}
+	if pos >= int64(len(d.node.data)) {
+		dstKernelRaceAcquire(unsafe.Pointer(&d.node.dataSync))
+		return nil, false, io.EOF
+	}
+	if faultOnAvail {
+		dstKernelRaceAcquire(unsafe.Pointer(&d.node.dataSync))
+		return nil, true, nil
+	}
+	avail := int(min(int64(maxBytes), int64(len(d.node.data))-pos))
+	if avail > 0 {
+		kbuf = append(scratch[:0], d.node.data[pos:pos+int64(avail)]...)
+		if !usePos {
+			d.off = pos + int64(avail)
+		}
+	}
+	dstKernelRaceAcquire(unsafe.Pointer(&d.node.dataSync))
+	return kbuf, false, nil
+}
+
+func (d *dstFile) readForState(s *dstFileState, b []byte) (n int, err error) {
+	d.coarseOp(true, false)
 	if err := s.closedErr(); err != nil {
 		return 0, err
 	}
 	d.diskDelay()
+	if err := d.enter(); err != nil {
+		return 0, err
+	}
+	var stackBuf [dstPageSize]byte
 	var kbuf []byte
-	err = func() error {
-		if err := d.enter(); err != nil {
-			return err
-		}
-		defer d.leave()
-		if len(b) == 0 {
-			// Upstream poll.FD.Read returns (0, nil) for empty buffers before
-			// the access-mode and EOF checks; mirror that order exactly.
-			return nil
-		}
+	if len(b) > 0 {
 		if d.opath || !d.rd {
-			return syscall.EBADF
+			err = syscall.EBADF
+		} else if d.node.isDir {
+			err = syscall.EISDIR
+		} else if d.node.isDevice() {
+			err = io.EOF
+		} else {
+			kbuf, _, err = d.readPreparedLocked(len(b), uint64(len(b)), 0, false, false, stackBuf[:0])
 		}
-		if d.node.isDir {
-			return syscall.EISDIR
-		}
-		if d.node.isDevice() {
-			// /dev/null: always empty — but the wrong-direction EBADF above
-			// still wins, as on the host. No diskEIO: the device is not on the
-			// disk.
-			return io.EOF
-		}
-		if err := d.diskEIOOp(dstFSOpRead); err != nil {
-			return err
-		}
-		if d.off >= int64(len(d.node.data)) {
-			dstKernelRaceAcquire(unsafe.Pointer(&d.node.dataSync))
-			return io.EOF
-		}
-		avail := min(int64(len(b)), int64(len(d.node.data))-d.off)
-		kbuf = make([]byte, avail)
-		copy(kbuf, d.node.data[d.off:d.off+avail])
-		d.off += avail
-		dstKernelRaceAcquire(unsafe.Pointer(&d.node.dataSync))
-		return nil
-	}()
+	}
+	d.leave()
 	if len(kbuf) > 0 {
 		n = copy(b, kbuf)
 	}
 	return n, err
 }
 
-func (d *dstFile) preadForState(s *dstFileState, b []byte, off int64, afterDep bool) (n int, err error) {
-	d.coarseStep(false, false, afterDep)
+func (d *dstFile) preadForState(s *dstFileState, b []byte, off int64) (n int, err error) {
+	d.coarseOp(false, false)
 	if err := s.closedErr(); err != nil {
 		return 0, err
 	}
 	d.diskDelay()
+	if err := d.enter(); err != nil {
+		return 0, err
+	}
+	var stackBuf [dstPageSize]byte
 	var kbuf []byte
-	err = func() error {
-		if err := d.enter(); err != nil {
-			return err
-		}
-		defer d.leave()
-		// No empty-buffer early return (unlike read): pread is reached only from
-		// File.ReadAt's `for len(b) > 0` loop, so b is never empty here.
-		if d.opath || !d.rd {
-			return syscall.EBADF
-		}
-		if d.node.isDir {
-			return syscall.EISDIR
-		}
-		if d.node.isDevice() {
-			// /dev/null: EOF at every offset (host-verified via ReadAt).
-			return io.EOF
-		}
-		if err := d.diskEIOOp(dstFSOpPread); err != nil {
-			return err
-		}
-		if off >= int64(len(d.node.data)) {
-			dstKernelRaceAcquire(unsafe.Pointer(&d.node.dataSync))
-			return io.EOF
-		}
-		avail := min(int64(len(b)), int64(len(d.node.data))-off)
-		if avail > 0 {
-			kbuf = make([]byte, avail)
-			copy(kbuf, d.node.data[off:off+avail])
-		}
-		dstKernelRaceAcquire(unsafe.Pointer(&d.node.dataSync))
-		return nil
-	}()
+	if d.opath || !d.rd {
+		err = syscall.EBADF
+	} else if d.node.isDir {
+		err = syscall.EISDIR
+	} else if d.node.isDevice() {
+		err = io.EOF
+	} else {
+		kbuf, _, err = d.readPreparedLocked(len(b), uint64(len(b)), off, true, false, stackBuf[:0])
+	}
+	d.leave()
 	if len(kbuf) > 0 {
 		n = copy(b, kbuf)
 	}
@@ -3230,53 +3247,43 @@ func (d *dstFile) writePreflight(n int) (done bool, written int, err error) {
 	return false, 0, nil
 }
 
-func (d *dstFile) writeForState(s *dstFileState, b []byte, combineShortErr, afterDep bool) (n int, err error) {
-	d.coarseStep(true, !d.opath, afterDep)
-	if err := s.closedErr(); err != nil {
-		return 0, err
+func (d *dstFile) writePreparedLocked(kbuf []byte, totalLen, validLen int, verifyLen uint64, off int64, usePos, forceAppend, noAppend, forceSync, forceDsync, faultOnWrite, combineShortErr bool) (n int, err error) {
+	fsOp := dstFSOpWrite
+	if usePos {
+		fsOp = dstFSOpPwrite
 	}
-	d.diskDelay()
-	if done, wn, preErr := d.writePreflight(len(b)); done {
-		return wn, preErr
-	}
-	var kbuf []byte
-	if len(b) > 0 {
-		take := min(int64(len(b)), dstSMaxBytes)
-		kbuf = make([]byte, take)
-		copy(kbuf, b[:take])
-	}
-	if err := d.enter(); err != nil {
-		return 0, err
-	}
-	defer d.leave()
-	// The write position is a COPY of the handle offset, mirroring the
-	// kernel: ksys_write hands vfs_write a copy of f_pos and stores it back
-	// only for a non-negative return, so every error exit — EFBIG, EIO, a
-	// fully-refused ENOSPC, a failed O_SYNC writeback — leaves d.off at its
-	// exact pre-call value. For an O_APPEND handle that is wherever a prior
-	// seek/read left it, NOT the end-of-file the append repositions the copy
-	// to internally.
 	pos := d.off
-	if d.app {
+	if usePos {
+		pos = off
+	}
+	const maxInt64 = uint64(1<<63 - 1)
+	if uint64(pos) > maxInt64-verifyLen {
+		return 0, syscall.EINVAL
+	}
+	if forceAppend || (d.app && !noAppend) {
 		pos = int64(len(d.node.data))
 	}
-	if pos >= dstSMaxBytes && len(b) > 0 {
-		// generic_write_checks precedes any device submission: at or past
-		// the bound the answer is EFBIG even on a disk whose injected fault
-		// would EIO a write that never gets submitted. The clip-binding
-		// PARTIAL keeps EIO precedence — its bytes do submit.
+	if pos >= dstSMaxBytes && totalLen > 0 {
 		return 0, syscall.EFBIG
 	}
-	if err := d.diskEIOOp(dstFSOpWrite); err != nil {
+	if err := d.diskEIOOp(fsOp); err != nil {
 		return 0, err
 	}
-	allowed, refuse := d.writeAllowed(pos, int64(len(b)))
-	if allowed == 0 && len(b) > 0 {
+	checkLen := validLen
+	if checkLen == 0 {
+		checkLen = totalLen
+	}
+	allowed, refuse := d.writeAllowed(pos, int64(checkLen))
+	if allowed == 0 && totalLen > 0 {
 		if refuse == syscall.ENOSPC {
-			dstRecordCausalCaller(dstCausalFSENOSPC, dstFSOpWrite, 0, 0, int64(len(b)), 0, d.path)
+			dstRecordCausalCaller(dstCausalFSENOSPC, fsOp, 0, 0, int64(checkLen), 0, d.path)
 		}
 		return 0, refuse
 	}
+	if validLen == 0 && faultOnWrite {
+		return 0, syscall.EFAULT
+	}
+	allowed = min(allowed, int64(validLen))
 	n, werr := d.writeAtLocked(kbuf[:allowed], pos)
 	if n > 0 {
 		dstKernelRaceReleaseMerge(unsafe.Pointer(&d.node.dataSync))
@@ -3284,58 +3291,35 @@ func (d *dstFile) writeForState(s *dstFileState, b []byte, combineShortErr, afte
 	if werr != nil {
 		return n, werr
 	}
-	if (d.osync || d.odsync) && n > 0 {
+	syncFull := d.osync || forceSync
+	syncData := d.odsync || forceDsync
+	if (syncFull || syncData) && n > 0 {
 		if !d.node.isEphemeralSB() && d.disk.wbFail {
-			// generic_write_sync fails under the writeback fault: the bytes
-			// reached the page cache (the buffered write above succeeded and
-			// its mutation stands) but the synchronous writeback got EIO,
-			// which REPLACES the count — write(2) returns plain EIO, so the
-			// caller's loop reports (0, EIO) with the data cached-but-not-
-			// durable, exactly the kernel's shape. The failed write does NOT
-			// advance the file offset either — d.off is stored only below,
-			// on the non-negative outcomes, exactly as ksys_write stores
-			// f_pos. The failed writeback drops the dirty pages (fsyncgate),
-			// as in sync — file-wide, which is pessimistic relative to the
-			// kernel's RANGED synchronous writeback but stays ⊆ real: the
-			// background flusher is free to have attempted (and dropped)
-			// every dirty page of the file during the fault window.
 			d.node.markWritebackDroppedLocked()
-			dstRecordCausalCaller(dstCausalFSEIO, dstFSOpWrite, 0, 0, 0, 0, d.path)
-			dstRecordCausalCaller(dstCausalFSFsyncgateDrop, dstFSOpWrite, 0, 0, 0, 0, d.path)
+			dstRecordCausalCaller(dstCausalFSEIO, fsOp, 0, 0, 0, 0, d.path)
+			dstRecordCausalCaller(dstCausalFSFsyncgateDrop, fsOp, 0, 0, 0, 0, d.path)
 			return 0, syscall.EIO
 		}
-		if d.osync {
+		if syncFull {
 			d.node.commitLocked()
 		} else {
 			d.node.commitDataLocked()
 		}
 	}
-	// The non-negative outcomes — full success, and the partial fill whose
-	// short count a real write(2) returns before the retry's ENOSPC — store
-	// the advanced position back to the handle, as ksys_write does.
-	d.off = pos + int64(n)
-	if combineShortErr && n < len(b) {
-		// The boundary bound mid-write: the remaining bytes fail with the
-		// binding boundary's errno (ENOSPC for a filled disk, EFBIG at
-		// s_maxbytes), reported together with the partial count in ONE call —
-		// mirroring internal/poll.FD.Write's loop, which retries a short
-		// kernel write and surfaces (n, err). Returning a bare short count
-		// instead would let os.File.Write report io.ErrShortWrite, an error
-		// identity a real regular-file write cannot produce, so the SUT's
-		// errors.Is recovery would miss exactly the faulted write. Raw
-		// syscall.Write (combineShortErr == false) models a single write(2),
-		// returning (n, nil) without surfacing or logging ENOSPC unless a
-		// follow-up call hits allowed == 0.
+	if !usePos {
+		d.off = pos + int64(n)
+	}
+	if combineShortErr && n < validLen {
 		if refuse == syscall.ENOSPC {
-			dstRecordCausalCaller(dstCausalFSENOSPC, dstFSOpWrite, 0, int64(n), int64(len(b)), 0, d.path)
+			dstRecordCausalCaller(dstCausalFSENOSPC, fsOp, 0, int64(n), int64(validLen), 0, d.path)
 		}
 		return n, refuse
 	}
 	return n, nil
 }
 
-func (d *dstFile) pwriteForState(s *dstFileState, b []byte, off int64, afterDep bool) (n int, err error) {
-	d.coarseStep(false, !d.opath, afterDep)
+func (d *dstFile) writeForState(s *dstFileState, b []byte) (n int, err error) {
+	d.coarseOp(true, !d.opath)
 	if err := s.closedErr(); err != nil {
 		return 0, err
 	}
@@ -3343,77 +3327,45 @@ func (d *dstFile) pwriteForState(s *dstFileState, b []byte, off int64, afterDep 
 	if done, wn, preErr := d.writePreflight(len(b)); done {
 		return wn, preErr
 	}
+	var stackBuf [dstPageSize]byte
 	var kbuf []byte
 	if len(b) > 0 {
 		take := min(int64(len(b)), dstSMaxBytes)
-		kbuf = make([]byte, take)
-		copy(kbuf, b[:take])
+		kbuf = append(stackBuf[:0], b[:take]...)
 	}
 	if err := d.enter(); err != nil {
 		return 0, err
 	}
 	defer d.leave()
-	if d.app {
-		// Linux pwrite(2), BUGS section: on a file opened O_APPEND, pwrite
-		// APPENDS to the end of the file regardless of the offset.
-		// os.File.WriteAt refuses append handles at the os layer
-		// (ErrWriteAtInAppendMode), so only the raw syscall.Pwrite surface
-		// reaches here with one — and it must get the kernel's shape.
-		off = int64(len(d.node.data))
-	}
-	if off >= dstSMaxBytes && len(b) > 0 {
-		// As in write: generic_write_checks' EFBIG precedes any submission,
-		// so it beats an injected device EIO for the outright case.
-		return 0, syscall.EFBIG
-	}
-	if err := d.diskEIOOp(dstFSOpPwrite); err != nil {
-		return 0, err
-	}
-	// pwrite models a SINGLE pwrite(2): os.File.WriteAt loops over it and adds the
-	// count only after the error check, so a partial fill must return (n, nil) here
-	// and let the loop surface ENOSPC on the next zero-byte call — returning a
-	// combined (n, ENOSPC) would make WriteAt discard the n. (The single-call Write
-	// path, by contrast, needs the combined return — see write.)
-	allowed, refuse := d.writeAllowed(off, int64(len(b)))
-	if allowed == 0 && len(b) > 0 {
-		if refuse == syscall.ENOSPC {
-			dstRecordCausalCaller(dstCausalFSENOSPC, dstFSOpPwrite, 0, 0, int64(len(b)), 0, d.path)
-		}
-		return 0, refuse
-	}
-	n, werr := d.writeAtLocked(kbuf[:allowed], off)
-	if n > 0 {
-		dstKernelRaceReleaseMerge(unsafe.Pointer(&d.node.dataSync))
-	}
-	if werr != nil {
-		return n, werr
-	}
-	if (d.osync || d.odsync) && n > 0 {
-		if !d.node.isEphemeralSB() && d.disk.wbFail {
-			// generic_write_sync fails under the writeback fault, replacing
-			// the count: pwrite(2) returns plain EIO with the bytes cached
-			// but not durable, and the failed writeback drops the dirty
-			// pages (fsyncgate) — as in write.
-			d.node.markWritebackDroppedLocked()
-			dstRecordCausalCaller(dstCausalFSEIO, dstFSOpPwrite, 0, 0, 0, 0, d.path)
-			dstRecordCausalCaller(dstCausalFSFsyncgateDrop, dstFSOpPwrite, 0, 0, 0, 0, d.path)
-			return 0, syscall.EIO
-		}
-		if d.osync {
-			d.node.commitLocked()
-		} else {
-			d.node.commitDataLocked()
-		}
-	}
-	return n, nil
+	return d.writePreparedLocked(kbuf, len(b), len(b), uint64(len(b)), 0, false, false, false, false, false, false, true)
 }
 
-// writeAtLocked extends-with-zeros as needed and copies b at off. Caller
-// holds both locks. Mutates current content only (never the durable image).
-// writeAtLocked's caller checked the offset is non-negative; the far bound is
-// checked here: an offset so large the write's end overflows int64 is EFBIG on
-// real Linux (the file size limit), where the overflowed arithmetic would have
-// skipped the growth and indexed past the slice instead.
+func (d *dstFile) pwriteForState(s *dstFileState, b []byte, off int64) (n int, err error) {
+	d.coarseOp(false, !d.opath)
+	if err := s.closedErr(); err != nil {
+		return 0, err
+	}
+	d.diskDelay()
+	if done, wn, preErr := d.writePreflight(len(b)); done {
+		return wn, preErr
+	}
+	var stackBuf [dstPageSize]byte
+	var kbuf []byte
+	if len(b) > 0 {
+		take := min(int64(len(b)), dstSMaxBytes)
+		kbuf = append(stackBuf[:0], b[:take]...)
+	}
+	if err := d.enter(); err != nil {
+		return 0, err
+	}
+	defer d.leave()
+	return d.writePreparedLocked(kbuf, len(b), len(b), uint64(len(b)), off, true, false, false, false, false, false, false)
+}
+
+// writeAtLocked extends node.data with zeros as needed and copies b at off.
+// Caller holds both locks and mutates live content only, leaving the durable
+// image untouched. writePreparedLocked enforces non-negative offsets,
+// rw_verify_area int64 overflow EINVAL, and s_maxbytes EFBIG upstream.
 func (d *dstFile) writeAtLocked(b []byte, off int64) (int, error) {
 	node := d.node
 	if len(b) == 0 {
@@ -3425,10 +3377,6 @@ func (d *dstFile) writeAtLocked(b []byte, off int64) (int, error) {
 		// count against the disk budget with no path to recover it —
 		// the fault model's capacity invariant broken by its own refusal).
 		return 0, nil
-	}
-	const maxInt64 = 1<<63 - 1
-	if off > maxInt64-int64(len(b)) {
-		return 0, syscall.EFBIG
 	}
 	if need := off + int64(len(b)); need > int64(len(node.data)) {
 		dstNodeSetSizeLocked(node, need)
@@ -3444,11 +3392,15 @@ func (d *dstFile) writeAtLocked(b []byte, off int64) (int, error) {
 	return n, nil
 }
 
+const (
+	dstSeekData = 3
+	dstSeekHole = 4
+	dstSeekMax  = 4
+)
+
 func (d *dstFile) seekForState(s *dstFileState, offset int64, whence int, afterDep bool) (int64, error) {
-	if whence == io.SeekEnd && !d.opath {
-		// SEEK_END reads the shared file size (or directory entry count) —
-		// the seek form whose result a peer's concurrent append/truncate/create
-		// determines, while all seeks mutate this handle's cursor.
+	readsNode := whence == io.SeekEnd || whence == dstSeekData || whence == dstSeekHole
+	if readsNode && !d.opath {
 		d.coarseStep(true, false, afterDep)
 	} else {
 		d.coarseHandleStep(true, afterDep)
@@ -3463,15 +3415,50 @@ func (d *dstFile) seekForState(s *dstFileState, offset int64, whence int, afterD
 	if d.opath {
 		return 0, syscall.EBADF
 	}
+	if uint(whence) > dstSeekMax {
+		return 0, syscall.EINVAL
+	}
 	if whence == io.SeekEnd && d.node.isDir {
 		dstCoarseRecord(dstCoarseNamespaceID(), false)
 	}
 	if d.node.isDevice() {
-		// /dev/null: lseek succeeds and the position is pinned at 0 — every
-		// whence, every offset, including negative ones that would be EINVAL
-		// on a regular file (host-verified: null_lseek returns 0
-		// unconditionally, and the file position never moves).
 		return 0, nil
+	}
+	if whence == dstSeekData || whence == dstSeekHole {
+		if d.node.isDir {
+			return 0, syscall.EINVAL
+		}
+		dstKernelRaceAcquire(unsafe.Pointer(&d.node.dataSync))
+		size := int64(len(d.node.data))
+		if offset < 0 || offset >= size {
+			return 0, syscall.ENXIO
+		}
+		if d.node.everMappedWrite.Load() {
+			d.node.syncMmapBlocksLocked()
+		}
+		pg := offset / dstPageSize
+		allocEnd := dstBlocksSpanEndAt(d.node.blocks, pg)
+		var pos int64
+		if whence == dstSeekData {
+			if allocEnd > pg {
+				pos = offset
+			} else {
+				maxPages := (size + dstPageSize - 1) / dstPageSize
+				nextPg := dstBlocksNextStartAfter(d.node.blocks, pg, maxPages)
+				if nextPg >= maxPages {
+					return 0, syscall.ENXIO
+				}
+				pos = nextPg * dstPageSize
+			}
+		} else {
+			if allocEnd > pg {
+				pos = min(allocEnd*dstPageSize, size)
+			} else {
+				pos = offset
+			}
+		}
+		d.off = pos
+		return pos, nil
 	}
 	var base int64
 	switch whence {
@@ -3479,17 +3466,20 @@ func (d *dstFile) seekForState(s *dstFileState, offset int64, whence int, afterD
 		base = 0
 	case io.SeekCurrent:
 		if d.node.isDir {
-			base = int64(d.dirpos) // the telldir idiom: lseek(fd, 0, SEEK_CUR) reads the cookie
+			base = d.dirpos
 		} else {
 			base = d.off
 		}
-	case io.SeekEnd:
+	default:
 		if d.node.isDir {
-			base = int64(len(d.node.entries)) // the cookie space's end: the entry count
+			base = int64(2 + len(d.node.entries))
 		} else {
+			dstKernelRaceAcquire(unsafe.Pointer(&d.node.dataSync))
 			base = int64(len(d.node.data))
 		}
-	default:
+	}
+	const maxInt64 = 1<<63 - 1
+	if offset > 0 && base > maxInt64-offset {
 		return 0, syscall.EINVAL
 	}
 	pos := base + offset
@@ -3497,19 +3487,7 @@ func (d *dstFile) seekForState(s *dstFileState, offset int64, whence int, afterD
 		return 0, syscall.EINVAL
 	}
 	if d.node.isDir {
-		// lseek on a directory fd is permitted at any offset, as Linux
-		// permits: the offset is an opaque readdir cookie — here the
-		// sorted-name index, the deterministic listing order the spec
-		// promises — and getdents resumes there (readDirLocked clamps a
-		// past-end position). Rewinding to 0 restarts the listing, the
-		// rewinddir shape. The stored cursor clamps to the int range so a
-		// 32-bit host cannot wrap it negative; the clamp is invisible (any
-		// cookie past the entry count lists nothing).
-		cookie := pos
-		if maxInt := int64(^uint(0) >> 1); cookie > maxInt {
-			cookie = maxInt
-		}
-		d.dirpos = int(cookie)
+		d.dirpos = pos
 		return pos, nil
 	}
 	d.off = pos
@@ -3552,12 +3530,18 @@ func (d *dstFile) readdirForState(s *dstFileState, n int, mode readdirMode, inRo
 		return nil, nil, nil, syscall.ENOENT
 	}
 	all := d.sortedEntryNamesLocked()
-	if d.dirpos > len(all) {
-		d.dirpos = len(all)
+	childIdx := len(all)
+	if d.dirpos <= 2 {
+		childIdx = 0
+	} else if d.dirpos-2 < int64(len(all)) {
+		childIdx = int(d.dirpos - 2)
 	}
-	rest := all[d.dirpos:]
+	rest := all[childIdx:]
 	if n > 0 {
 		if len(rest) == 0 {
+			if d.dirpos < int64(2+childIdx) {
+				d.dirpos = int64(2 + childIdx)
+			}
 			return nil, nil, nil, io.EOF
 		}
 		if len(rest) > n {
@@ -3565,7 +3549,9 @@ func (d *dstFile) readdirForState(s *dstFileState, n int, mode readdirMode, inRo
 		}
 	}
 	if mode == readdirName {
-		d.dirpos += len(rest)
+		if len(rest) > 0 || d.dirpos < int64(2+childIdx) {
+			d.dirpos = int64(2 + childIdx + len(rest))
+		}
 		names = make([]string, len(rest))
 		copy(names, rest)
 		return names, nil, nil, nil
@@ -3575,7 +3561,9 @@ func (d *dstFile) readdirForState(s *dstFileState, n int, mode readdirMode, inRo
 		pathName = s.name
 	}
 	if mode == readdirDirEntry && !inRoot {
-		d.dirpos += len(rest)
+		if len(rest) > 0 || d.dirpos < int64(2+childIdx) {
+			d.dirpos = int64(2 + childIdx + len(rest))
+		}
 		dirents = make([]DirEntry, 0, len(rest))
 		for _, name := range rest {
 			node := d.node.entries[name]
@@ -3588,14 +3576,13 @@ func (d *dstFile) readdirForState(s *dstFileState, n int, mode readdirMode, inRo
 		}
 		return nil, dirents, nil, nil
 	}
-	// (*File).Readdir (readdirFileInfo) and rooted (*File).ReadDir
-	// (readdirDirEntry && inRoot) eagerly call f.lstatat(name) on each
-	// yielded entry, requiring directory search permission (MAY_EXEC, 0o100)
-	// and crossing any child mount stacked at name.
 	if mode == readdirDirEntry {
 		dirents = make([]DirEntry, 0, len(rest))
 	} else {
 		infos = make([]FileInfo, 0, len(rest))
+	}
+	if len(rest) > 0 || d.dirpos < int64(2+childIdx) {
+		d.dirpos = int64(2 + childIdx)
 	}
 	for _, name := range rest {
 		d.dirpos++
@@ -3651,30 +3638,31 @@ func (d *dstFile) chdirForState(s *dstFileState, afterDep bool) error {
 	return nil
 }
 
-func (d *dstFile) truncateForState(s *dstFileState, size int64) error {
-	d.coarseOp(false, !d.opath)
+func (d *dstFile) truncateLockedHandle(size int64) error {
+	if !d.wr || !d.node.isRegular() {
+		return syscall.EINVAL
+	}
+	d.node.sb.recordCapDepLocked(true)
+	return d.node.truncateLocked(size)
+}
+
+func (d *dstFile) truncateForState(s *dstFileState, size int64, afterDep bool) error {
+	d.coarseStep(false, size >= 0 && !d.opath, afterDep)
 	if err := s.closedErr(); err != nil {
 		return err
+	}
+	if size < 0 {
+		return syscall.EINVAL
 	}
 	d.diskDelay()
 	if err := d.enter(); err != nil {
 		return err
 	}
 	defer d.leave()
-	if size < 0 {
-		return syscall.EINVAL
-	}
 	if d.opath {
 		return syscall.EBADF
 	}
-	if !d.wr {
-		return syscall.EINVAL
-	}
-	if d.node.isDevice() {
-		// ftruncate on a character device is EINVAL (host-verified).
-		return syscall.EINVAL
-	}
-	return d.node.truncateLocked(size)
+	return d.truncateLockedHandle(size)
 }
 
 // fallocate backs fallocate(2) mode 0 — preallocation, the WAL warmed-segment
@@ -4022,11 +4010,11 @@ func (node *dstFSNode) clearRotWrittenBackLocked(old dstDurableImage) {
 	}
 	size := node.synced.size
 	for off := range node.rot {
-		if off >= size {
+		pg := off / dstPageSize
+		if off >= size || dstBlocksSpanEndAt(node.synced.blocks, pg) <= pg {
 			delete(node.rot, off)
 			continue
 		}
-		pg := off / dstPageSize
 		pStart := pg * dstPageSize
 		n := int(min(int64(dstPageSize), size-pStart))
 		oldValid := int(max(0, min(int64(n), old.size-pStart)))
@@ -4235,7 +4223,7 @@ func (d *dstFile) enterLock() (flock *dstFlockState, ofd *dstOFDState, canRead, 
 	}
 	cur := d.off
 	if node.isDir {
-		cur = int64(d.dirpos)
+		cur = d.dirpos
 	}
 	return &node.flock, &node.ofd, d.rd, d.wr, cur, int64(len(node.data)), nil
 }

@@ -30,22 +30,6 @@ func Fstat(fd int, stat *Stat_t) (err error) {
 	return fstatFD(fd, stat)
 }
 
-func Seek(fd int, offset int64, whence int) (off int64, err error) {
-	if dstSimFenced { // zero-cost guard: the stock call below stays untouched
-		if r0, e1, handled := dstTrySeek(fd, offset, whence); handled {
-			off = r0
-			if e1 != 0 {
-				err = errnoErr(e1)
-			}
-			return
-		}
-		if dstFenceActive() && !dstHostIOActive() {
-			dstSyscallRefuse(SYS_LSEEK)
-		}
-	}
-	return seekFD(fd, offset, whence)
-}
-
 func Fsync(fd int) (err error) {
 	if dstSimFenced { // zero-cost guard: the stock call below stays untouched
 		if e1, handled := dstTryFsync(fd); handled {

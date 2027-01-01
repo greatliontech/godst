@@ -58,6 +58,12 @@ type dstSymlinkatHook func(oldpath string, oldPathErr Errno, newdirfd int, newUs
 type dstReadlinkatHook func(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, out []byte, hasBuf bool, reqMax int) (n int, err Errno, handled bool)
 type dstUnlinkatHook func(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, flags int) (err Errno, handled bool)
 type dstMkdiratHook func(dirfd int, useCwd, inVirtRange bool, path string, pathErr Errno, mode uint32) (err Errno, handled bool)
+type dstRawScalarIOHook func(fd int, buf []byte, hasBuf, accessOk bool, reqCount uintptr, off int64, isWrite, isPos bool) (n int, err Errno, handled bool)
+type dstRawVecIOHook func(fd int, iovs []Iovec, hasIovPtr bool, iovcnt int, off int64, flags int, isWrite, isPos, isV2 bool) (n int, err Errno, handled bool)
+type dstGetdents64Hook func(fd int, out []byte, hasBuf bool, cnt int) (n int, err Errno, handled bool)
+type dstTruncateHook func(path string, pathErr Errno, length int64) (err Errno, handled bool)
+type dstFtruncateHook func(fd int, length int64) (err Errno, handled bool)
+type dstFadvise64Hook func(fd int, off, length int64, advice int) (err Errno, handled bool)
 
 var dstStatfsHookFn dstStatfsHook
 var dstFstatfsHookFn dstFstatfsHook
@@ -96,6 +102,12 @@ var dstSymlinkatHookFn dstSymlinkatHook
 var dstReadlinkatHookFn dstReadlinkatHook
 var dstUnlinkatHookFn dstUnlinkatHook
 var dstMkdiratHookFn dstMkdiratHook
+var dstRawScalarIOHookFn dstRawScalarIOHook
+var dstRawVecIOHookFn dstRawVecIOHook
+var dstGetdents64HookFn dstGetdents64Hook
+var dstTruncateHookFn dstTruncateHook
+var dstFtruncateHookFn dstFtruncateHook
+var dstFadvise64HookFn dstFadvise64Hook
 
 //go:linkname dstSetStatfsHook
 func dstSetStatfsHook(fn dstStatfsHook) { dstStatfsHookFn = fn }
@@ -207,6 +219,24 @@ func dstSetUnlinkatHook(fn dstUnlinkatHook) { dstUnlinkatHookFn = fn }
 
 //go:linkname dstSetMkdiratHook
 func dstSetMkdiratHook(fn dstMkdiratHook) { dstMkdiratHookFn = fn }
+
+//go:linkname dstSetRawScalarIOHook
+func dstSetRawScalarIOHook(fn dstRawScalarIOHook) { dstRawScalarIOHookFn = fn }
+
+//go:linkname dstSetRawVecIOHook
+func dstSetRawVecIOHook(fn dstRawVecIOHook) { dstRawVecIOHookFn = fn }
+
+//go:linkname dstSetGetdents64Hook
+func dstSetGetdents64Hook(fn dstGetdents64Hook) { dstGetdents64HookFn = fn }
+
+//go:linkname dstSetTruncateHook
+func dstSetTruncateHook(fn dstTruncateHook) { dstTruncateHookFn = fn }
+
+//go:linkname dstSetFtruncateHook
+func dstSetFtruncateHook(fn dstFtruncateHook) { dstFtruncateHookFn = fn }
+
+//go:linkname dstSetFadvise64Hook
+func dstSetFadvise64Hook(fn dstFadvise64Hook) { dstFadvise64HookFn = fn }
 
 func dstTryStatfs(path string, buf *Statfs_t) (err Errno, handled bool) {
 	if !dstHookActive() || dstStatfsHookFn == nil {
@@ -465,6 +495,48 @@ func dstTryMkdirat(dirfd int, useCwd, inVirtRange bool, path string, pathErr Err
 		return 0, false
 	}
 	return dstMkdiratHookFn(dirfd, useCwd, inVirtRange, path, pathErr, mode)
+}
+
+func dstTryRawScalarIO(fd int, buf []byte, hasBuf, accessOk bool, reqCount uintptr, off int64, isWrite, isPos bool) (n int, err Errno, handled bool) {
+	if !dstHookActive() || dstRawScalarIOHookFn == nil {
+		return 0, 0, false
+	}
+	return dstRawScalarIOHookFn(fd, buf, hasBuf, accessOk, reqCount, off, isWrite, isPos)
+}
+
+func dstTryRawVecIO(fd int, iovs []Iovec, hasIovPtr bool, iovcnt int, off int64, flags int, isWrite, isPos, isV2 bool) (n int, err Errno, handled bool) {
+	if !dstHookActive() || dstRawVecIOHookFn == nil {
+		return 0, 0, false
+	}
+	return dstRawVecIOHookFn(fd, iovs, hasIovPtr, iovcnt, off, flags, isWrite, isPos, isV2)
+}
+
+func dstTryGetdents64(fd int, out []byte, hasBuf bool, cnt int) (n int, err Errno, handled bool) {
+	if !dstHookActive() || dstGetdents64HookFn == nil {
+		return 0, 0, false
+	}
+	return dstGetdents64HookFn(fd, out, hasBuf, cnt)
+}
+
+func dstTryTruncate(path string, pathErr Errno, length int64) (err Errno, handled bool) {
+	if !dstHookActive() || dstTruncateHookFn == nil {
+		return 0, false
+	}
+	return dstTruncateHookFn(path, pathErr, length)
+}
+
+func dstTryFtruncate(fd int, length int64) (err Errno, handled bool) {
+	if !dstHookActive() || dstFtruncateHookFn == nil {
+		return 0, false
+	}
+	return dstFtruncateHookFn(fd, length)
+}
+
+func dstTryFadvise64(fd int, off, length int64, advice int) (err Errno, handled bool) {
+	if !dstHookActive() || dstFadvise64HookFn == nil {
+		return 0, false
+	}
+	return dstFadvise64HookFn(fd, off, length, advice)
 }
 
 // dstSyscallHostClose reports whether a bubble goroutine is closing a real

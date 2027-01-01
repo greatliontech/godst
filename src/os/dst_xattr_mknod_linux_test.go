@@ -811,9 +811,9 @@ func TestDSTXattrAndMknodConformsToLinux(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestDSTXattrAndMknodHelperProcess$")
 	cmd.Env = append(os.Environ(), "GO_WANT_DST_XATTR_MKNOD_HELPER=1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
-		UidMappings: []syscall.SysProcIDMap{{ContainerID: 7777, HostID: os.Getuid(), Size: 1}},
-		GidMappings: []syscall.SysProcIDMap{{ContainerID: 7777, HostID: os.Getgid(), Size: 1}},
+		Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
+		UidMappings:                []syscall.SysProcIDMap{{ContainerID: 7777, HostID: os.Getuid(), Size: 1}},
+		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 7777, HostID: os.Getgid(), Size: 1}},
 		GidMappingsEnableSetgroups: false,
 		AmbientCaps:                []uintptr{testCapSysAdmin},
 	}
@@ -2180,7 +2180,7 @@ func TestDSTXattrAndMknodExploreDPOR(t *testing.T) {
 		}
 	}
 
-	var sawPreadEINVAL, sawPreadEBADF atomic.Bool
+	var sawSeekEINVAL, sawSeekEBADF atomic.Bool
 	simulation.ExploreTest(t, 61, simulation.ExploreOptions{
 		Mode:         simulation.DPOR,
 		MaxSchedules: 64,
@@ -2196,12 +2196,11 @@ func TestDSTXattrAndMknodExploreDPOR(t *testing.T) {
 		start := make(chan struct{})
 		d1 := make(chan struct{})
 		d2 := make(chan struct{})
-		var perr error
+		var serr error
 		go func() {
 			defer close(d1)
 			<-start
-			var b [1]byte
-			_, perr = syscall.Pread(fd, b[:], -1)
+			_, serr = syscall.Seek(fd, 0, 99)
 		}()
 		go func() {
 			defer close(d2)
@@ -2213,18 +2212,18 @@ func TestDSTXattrAndMknodExploreDPOR(t *testing.T) {
 		<-d1
 		<-d2
 		switch {
-		case errors.Is(perr, syscall.EINVAL):
-			sawPreadEINVAL.Store(true)
-		case errors.Is(perr, syscall.EBADF):
-			sawPreadEBADF.Store(true)
+		case errors.Is(serr, syscall.EINVAL):
+			sawSeekEINVAL.Store(true)
+		case errors.Is(serr, syscall.EBADF):
+			sawSeekEBADF.Store(true)
 		default:
-			return fmt.Errorf("unexpected Pread(-1) vs Close err: %v", perr)
+			return fmt.Errorf("unexpected Seek(99) vs Close err: %v", serr)
 		}
 		return nil
 	})
-	if !sawPreadEINVAL.Load() || !sawPreadEBADF.Load() {
-		t.Fatalf("DPOR missed Pread(-1) validation vs Close() outcome: sawEINVAL=%v sawEBADF=%v",
-			sawPreadEINVAL.Load(), sawPreadEBADF.Load())
+	if !sawSeekEINVAL.Load() || !sawSeekEBADF.Load() {
+		t.Fatalf("DPOR missed Seek(99) validation vs Close() outcome: sawEINVAL=%v sawEBADF=%v",
+			sawSeekEINVAL.Load(), sawSeekEBADF.Load())
 	}
 
 	// 8. Virtual-FD syscalls (syscall.Fstat / syscall.Pread) racing fh.Close() take a single

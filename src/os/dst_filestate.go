@@ -282,11 +282,11 @@ func (s *dstFileState) closeCaller() error {
 func (s *dstFileState) read(b []byte) (int, error) {
 	switch d := s.backend.(type) {
 	case *dstFile:
-		return d.readForState(s, b, false)
+		return d.readForState(s, b)
 	case *dstProcFile:
-		return d.readForState(s, b, false)
+		return d.readForState(s, b)
 	case *dstPipeEnd:
-		return d.readForState(s, b, false)
+		return d.readForState(s, b)
 	default:
 		return s.backend.(dstFileBackend).read(b)
 	}
@@ -295,11 +295,11 @@ func (s *dstFileState) read(b []byte) (int, error) {
 func (s *dstFileState) pread(b []byte, off int64) (int, error) {
 	switch d := s.backend.(type) {
 	case *dstFile:
-		return d.preadForState(s, b, off, false)
+		return d.preadForState(s, b, off)
 	case *dstProcFile:
-		return d.preadForState(s, b, off, false)
+		return d.preadForState(s, b, off)
 	case *dstPipeEnd:
-		return d.preadForState(s, off, false)
+		return d.preadForState(s, off)
 	default:
 		return s.backend.(dstFileBackend).pread(b, off)
 	}
@@ -308,11 +308,11 @@ func (s *dstFileState) pread(b []byte, off int64) (int, error) {
 func (s *dstFileState) write(b []byte) (int, error) {
 	switch d := s.backend.(type) {
 	case *dstFile:
-		return d.writeForState(s, b, true, false)
+		return d.writeForState(s, b)
 	case *dstProcFile:
-		return d.writeForState(s, false)
+		return d.writeForState(s)
 	case *dstPipeEnd:
-		return d.writeForState(s, b, false)
+		return d.writeForState(s, b)
 	default:
 		return s.backend.(dstFileBackend).write(b)
 	}
@@ -321,11 +321,11 @@ func (s *dstFileState) write(b []byte) (int, error) {
 func (s *dstFileState) pwrite(b []byte, off int64) (int, error) {
 	switch d := s.backend.(type) {
 	case *dstFile:
-		return d.pwriteForState(s, b, off, false)
+		return d.pwriteForState(s, b, off)
 	case *dstProcFile:
-		return d.pwriteForState(s, off, false)
+		return d.pwriteForState(s, off)
 	case *dstPipeEnd:
-		return d.pwriteForState(s, off, false)
+		return d.pwriteForState(s, off)
 	default:
 		return s.backend.(dstFileBackend).pwrite(b, off)
 	}
@@ -338,7 +338,7 @@ func (s *dstFileState) seek(offset int64, whence int) (int64, error) {
 	case *dstProcFile:
 		return d.seekForState(s, offset, whence, false)
 	case *dstPipeEnd:
-		return d.seekForState(s, false)
+		return d.seekForState(s, whence, false)
 	default:
 		return s.backend.(dstFileBackend).seek(offset, whence)
 	}
@@ -347,11 +347,11 @@ func (s *dstFileState) seek(offset int64, whence int) (int64, error) {
 func (s *dstFileState) truncate(size int64) error {
 	switch d := s.backend.(type) {
 	case *dstFile:
-		return d.truncateForState(s, size)
+		return d.truncateForState(s, size, false)
 	case *dstProcFile:
-		return d.truncateForState(s, size)
+		return d.truncateForState(s, size, false)
 	case *dstPipeEnd:
-		return d.truncateForState(s, size)
+		return d.truncateForState(s, size, false)
 	default:
 		return s.backend.(dstFileBackend).truncate(size)
 	}

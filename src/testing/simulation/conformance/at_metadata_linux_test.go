@@ -956,7 +956,8 @@ func confAtProcNegativeFDAndPathMaxPart(baseDir string, add func(string, string)
 	_ = os.Chdir(pmaxRoot)
 	curLen := len(pmaxRoot)
 	seg200 := string(bytes.Repeat([]byte("d"), 200))
-	for curLen+201 < 4095 {
+	// Keep curLen <= 4093 so rem = 4095 - curLen - 1 >= 1 for every baseDir length.
+	for curLen+201 < 4094 {
 		_ = os.Mkdir(seg200, 0o755)
 		_ = os.Chdir(seg200)
 		curLen += 201
@@ -1001,6 +1002,7 @@ func confAtProcNegativeFDAndPathMaxPart(baseDir string, add func(string, string)
 			{"self", "/proc/self"},
 			{"selffd", "/proc/self/fd"},
 			{"selfns", "/proc/self/ns"},
+			{"nspid", "/proc/self/ns/pid"},
 			{"stat", "/proc/self/stat"},
 			{"mounts", "/proc/mounts"},
 		} {

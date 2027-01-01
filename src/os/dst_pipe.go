@@ -428,6 +428,17 @@ func (e *dstPipeEnd) checkMountConnectedLocked() syscall.Errno {
 	return errno
 }
 
+func (e *dstPipeEnd) enterConnected() error {
+	if err := e.enter(); err != nil {
+		return err
+	}
+	if cerr := e.checkMountConnectedLocked(); cerr != 0 {
+		e.p.mu.Unlock()
+		return cerr
+	}
+	return nil
+}
+
 func (e *dstPipeEnd) diskDelay() {
 	if e.p.node == nil {
 		return
@@ -568,32 +579,14 @@ func (e *dstPipeEnd) coarseStateStep(s *dstFileState, pipeWrite, afterDep bool) 
 	}
 }
 
-func (e *dstPipeEnd) zeroIO(write bool) syscall.Errno {
-	e.coarseStateStep(nil, false, true)
-	if err := e.enter(); err != nil {
-		return dstFDErr(err)
-	}
-	defer e.p.mu.Unlock()
-	if errno := e.checkMountConnectedLocked(); errno != 0 {
-		return errno
-	}
-	okDir := e.canRead
-	if write {
-		okDir = e.canWrite
-	}
-	if e.opath || !okDir {
-		return syscall.EBADF
-	}
-	return 0
-}
-
-func (e *dstPipeEnd) readForState(s *dstFileState, b []byte, afterDep bool) (n int, err error) {
+func (e *dstPipeEnd) peekOrReadStreamForState(s *dstFileState, maxBytes int, peekOnly, forceNonblock, afterDep bool) (kbuf []byte, err error) {
 	p := e.p
-	e.coarseStateStep(s, true, afterDep)
+	if !afterDep {
+		e.coarseStateStep(s, true, false)
+	}
 	if s != nil && s.pollable && dstFSActive() && dstInSimBubble() {
 		dstCoarseRecord(uintptr(unsafe.Pointer(&s.rd)), false)
 	}
-	var kbuf []byte
 	err = func() error {
 		if err := e.enterForState(s); err != nil {
 			return err
@@ -602,9 +595,10 @@ func (e *dstPipeEnd) readForState(s *dstFileState, b []byte, afterDep bool) (n i
 		if errno := e.checkMountConnectedLocked(); errno != 0 {
 			return errno
 		}
-		if s != nil && len(b) == 0 {
+		if s != nil && !peekOnly && maxBytes == 0 {
 			return nil
 		}
+		effNonblock := e.nonblock || forceNonblock
 		first := true
 		for {
 			if !first {
@@ -615,7 +609,7 @@ func (e *dstPipeEnd) readForState(s *dstFileState, b []byte, afterDep bool) (n i
 					return errno
 				}
 			}
-			if s != nil && s.pollable && (first || e.nonblock) && e.stateDeadlineExpiredLocked(s, true) {
+			if s != nil && s.pollable && (first || effNonblock) && e.stateDeadlineExpiredLocked(s, true) {
 				return poll.ErrDeadlineExceeded
 			}
 			if first {
@@ -625,7 +619,10 @@ func (e *dstPipeEnd) readForState(s *dstFileState, b []byte, afterDep bool) (n i
 				}
 			}
 			if len(p.buf) > 0 {
-				take := min(len(b), len(p.buf))
+				if peekOnly {
+					return nil
+				}
+				take := min(maxBytes, len(p.buf))
 				kbuf = make([]byte, take)
 				copy(kbuf, p.buf[:take])
 				p.buf = p.buf[:copy(p.buf, p.buf[take:])]
@@ -639,14 +636,19 @@ func (e *dstPipeEnd) readForState(s *dstFileState, b []byte, afterDep bool) (n i
 				dstKernelRaceAcquire(unsafe.Pointer(&p.openSync))
 				return io.EOF
 			}
-			if e.nonblock && (s == nil || !s.pollable) {
+			if effNonblock && (s == nil || !s.pollable) {
 				return syscall.EAGAIN
 			}
-			if werr := e.waitForStateLocked(s, true, s != nil && s.pollable && e.nonblock, 0); werr != nil {
+			if werr := e.waitForStateLocked(s, true, s != nil && s.pollable && effNonblock, 0); werr != nil {
 				return werr
 			}
 		}
 	}()
+	return kbuf, err
+}
+
+func (e *dstPipeEnd) readForState(s *dstFileState, b []byte) (n int, err error) {
+	kbuf, err := e.peekOrReadStreamForState(s, len(b), false, false, false)
 	if len(kbuf) > 0 {
 		n = copy(b, kbuf)
 	}
@@ -667,14 +669,20 @@ func (e *dstPipeEnd) checkWriteLiveLocked(s *dstFileState) error {
 	return nil
 }
 
-func (e *dstPipeEnd) writeForState(s *dstFileState, b []byte, afterDep bool) (n int, err error) {
+func (e *dstPipeEnd) writeForState(s *dstFileState, b []byte) (n int, err error) {
+	return e.writeStreamForState(s, b, len(b), false, false, false)
+}
+
+func (e *dstPipeEnd) writeStreamForState(s *dstFileState, b []byte, reqLen int, faultOnly, forceNonblock, afterDep bool) (n int, err error) {
 	p := e.p
-	e.coarseStateStep(s, true, afterDep)
+	if !afterDep {
+		e.coarseStateStep(s, true, false)
+	}
 	if dstFSActive() && dstInSimBubble() {
 		if s != nil && s.pollable {
 			dstCoarseRecord(uintptr(unsafe.Pointer(&s.wd)), false)
 		}
-		if p.node != nil && len(b) > 0 && !e.opath && e.canWrite {
+		if p.node != nil && reqLen > 0 && !e.opath && e.canWrite {
 			dstCoarseNodeRecord(p.node, true)
 		}
 	}
@@ -692,7 +700,7 @@ func (e *dstPipeEnd) writeForState(s *dstFileState, b []byte, afterDep bool) (n 
 		if e.opath || !e.canWrite {
 			return true, syscall.EBADF
 		}
-		if len(b) == 0 {
+		if reqLen == 0 {
 			return true, nil
 		}
 		return false, nil
@@ -701,8 +709,8 @@ func (e *dstPipeEnd) writeForState(s *dstFileState, b []byte, afterDep bool) (n 
 		return 0, entryErr
 	}
 
-	for n < len(b) {
-		remLen := len(b) - n
+	for n < reqLen {
+		remLen := reqLen - n
 		want, waitErr := func() (int, error) {
 			if err := e.enterForState(s); err != nil {
 				return 0, err
@@ -717,6 +725,7 @@ func (e *dstPipeEnd) writeForState(s *dstFileState, b []byte, afterDep bool) (n 
 				if cerr := e.checkWriteLiveLocked(s); cerr != nil {
 					return 0, cerr
 				}
+				effNonblock := e.nonblock || forceNonblock
 				free := dstPipeCap - len(p.buf)
 				if remLen <= dstPipeBuf {
 					if free >= remLen {
@@ -725,20 +734,23 @@ func (e *dstPipeEnd) writeForState(s *dstFileState, b []byte, afterDep bool) (n 
 				} else if free > 0 {
 					return min(free, remLen), nil
 				}
-				if e.nonblock && (s == nil || !s.pollable) {
+				if effNonblock && (s == nil || !s.pollable) {
 					return 0, syscall.EAGAIN
 				}
 				needWriteSpace := 1
 				if remLen <= dstPipeBuf {
 					needWriteSpace = remLen
 				}
-				if werr := e.waitForStateLocked(s, false, s != nil && s.pollable && e.nonblock, needWriteSpace); werr != nil {
+				if werr := e.waitForStateLocked(s, false, s != nil && s.pollable && effNonblock, needWriteSpace); werr != nil {
 					return 0, werr
 				}
 			}
 		}()
 		if waitErr != nil {
 			return n, waitErr
+		}
+		if faultOnly {
+			return 0, syscall.EFAULT
 		}
 		chunk := make([]byte, want)
 		copy(chunk, b[n:n+want])
@@ -750,14 +762,15 @@ func (e *dstPipeEnd) writeForState(s *dstFileState, b []byte, afterDep bool) (n 
 			if cerr := e.checkWriteLiveLocked(s); cerr != nil {
 				return 0, false, cerr
 			}
+			effNonblock := e.nonblock || forceNonblock
 			free := dstPipeCap - len(p.buf)
-			singleNB := s == nil && e.nonblock
+			singleNB := s == nil && effNonblock
 			needSpace := 1
 			if remLen <= dstPipeBuf {
 				needSpace = len(chunk)
 			}
 			if free < needSpace {
-				if e.nonblock && (s == nil || !s.pollable) {
+				if effNonblock && (s == nil || !s.pollable) {
 					return 0, false, syscall.EAGAIN
 				}
 				return 0, false, nil
@@ -780,8 +793,8 @@ func (e *dstPipeEnd) writeForState(s *dstFileState, b []byte, afterDep bool) (n 
 	return n, nil
 }
 
-func (e *dstPipeEnd) positionalErrForState(s *dstFileState, afterDep bool) error {
-	e.coarseStateStep(s, false, afterDep)
+func (e *dstPipeEnd) positionalErrForState(s *dstFileState) error {
+	e.coarseStateStep(s, false, false)
 	if err := e.enterForState(s); err != nil {
 		return err
 	}
@@ -792,15 +805,15 @@ func (e *dstPipeEnd) positionalErrForState(s *dstFileState, afterDep bool) error
 	return syscall.ESPIPE
 }
 
-func (e *dstPipeEnd) preadForState(s *dstFileState, _ int64, afterDep bool) (int, error) {
-	return 0, e.positionalErrForState(s, afterDep)
+func (e *dstPipeEnd) preadForState(s *dstFileState, _ int64) (int, error) {
+	return 0, e.positionalErrForState(s)
 }
 
-func (e *dstPipeEnd) pwriteForState(s *dstFileState, _ int64, afterDep bool) (int, error) {
-	return 0, e.positionalErrForState(s, afterDep)
+func (e *dstPipeEnd) pwriteForState(s *dstFileState, _ int64) (int, error) {
+	return 0, e.positionalErrForState(s)
 }
 
-func (e *dstPipeEnd) seekForState(s *dstFileState, afterDep bool) (int64, error) {
+func (e *dstPipeEnd) seekForState(s *dstFileState, whence int, afterDep bool) (int64, error) {
 	e.coarseStateStep(s, false, afterDep)
 	if err := e.enterForState(s); err != nil {
 		return 0, err
@@ -809,11 +822,17 @@ func (e *dstPipeEnd) seekForState(s *dstFileState, afterDep bool) (int64, error)
 	if e.opath {
 		return 0, syscall.EBADF
 	}
+	if cerr := e.checkMountConnectedLocked(); cerr != 0 {
+		return 0, cerr
+	}
+	if uint(whence) > dstSeekMax {
+		return 0, syscall.EINVAL
+	}
 	return 0, syscall.ESPIPE
 }
 
-func (e *dstPipeEnd) truncateForState(s *dstFileState, size int64) error {
-	e.coarseStateStep(s, false, false)
+func (e *dstPipeEnd) truncateForState(s *dstFileState, size int64, afterDep bool) error {
+	e.coarseStateStep(s, false, afterDep)
 	if err := e.enterForState(s); err != nil {
 		return err
 	}
@@ -823,6 +842,9 @@ func (e *dstPipeEnd) truncateForState(s *dstFileState, size int64) error {
 	}
 	if e.opath {
 		return syscall.EBADF
+	}
+	if cerr := e.checkMountConnectedLocked(); cerr != 0 {
+		return cerr
 	}
 	return syscall.EINVAL
 }
