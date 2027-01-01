@@ -219,10 +219,9 @@ func pipeSameFile(rSlot, wSlot int) op {
 	}
 }
 
-// pipeFd probes Fd() on a pipe end: works on the host, fenced (panic)
-// under DST — the recorded pipe virtual-fd gap. Placed on a dedicated
-// pipe: host Fd() switches the descriptor to blocking mode, killing
-// later deadline ops on that end.
+// pipeFd probes Fd() on a pipe end across both legs. Placed on a
+// dedicated pipe because calling Fd() switches the descriptor to
+// blocking mode and disables later deadline operations on that end.
 func pipeFd(slot int) op {
 	return op{
 		name: fmt.Sprintf("pipe-fd(slot %d)", slot),
@@ -318,14 +317,349 @@ func pipeAllowlist() []allowEntry {
 					strings.HasPrefix(o.name, "pipe-drain-all(")
 			},
 		},
-		{
-			key:  "pipe-fd-fenced",
-			cite: `design.md §Deterministic pipes and the stdio stance: "Fd() on a simulated pipe still panics" (the virtual fd surface is deliberately file-tree-only until a pipe fd contract is settled)`,
-			match: func(o op, host, sim outcome) bool {
-				return strings.HasPrefix(o.name, "pipe-fd(") &&
-					host.Err == "" && host.State == "fd=ok" &&
-					sim.Err == "panic:dst-unsupported"
-			},
+	}
+}
+
+func pipeRawTrapAndFlagsPart(addPart func(string, string)) {
+	const kernelOLargefile = (syscall.O_DIRECTORY/0x10000)*0x8000 +
+		(1-syscall.O_DIRECTORY/0x10000)*((syscall.MCL_CURRENT/0x2000)*0x10000+(1-syscall.MCL_CURRENT/0x2000)*0x20000)
+	const flagMask = 0x3 | syscall.O_NONBLOCK | syscall.O_APPEND | kernelOLargefile
+
+	var fds0 [2]int
+	e0 := syscall.Pipe(fds0[:])
+	if e0 != nil {
+		addPart("pipe0", errClass(e0))
+		return
+	}
+	fd0R, _ := confRawFcntl(fds0[0], syscall.F_GETFD, 0)
+	fd0W, _ := confRawFcntl(fds0[1], syscall.F_GETFD, 0)
+	fl0R, _ := confRawFcntl(fds0[0], syscall.F_GETFL, 0)
+	fl0W, _ := confRawFcntl(fds0[1], syscall.F_GETFL, 0)
+	addPart("pipe0", fmt.Sprintf("distinct:%v,fd:%d/%d,fl:%#x/%#x",
+		fds0[0] != fds0[1] && fds0[0] >= 0 && fds0[1] >= 0,
+		fd0R, fd0W, fl0R&flagMask, fl0W&flagMask))
+
+	// Non-pollable os.NewFile over a blocking pipe descriptor, including empty-name Stat().Name().
+	nfBlkR := os.NewFile(uintptr(fds0[0]), "")
+	nfEmptyName := ""
+	if fi, stErr := nfBlkR.Stat(); stErr == nil {
+		nfEmptyName = fi.Name()
+	}
+	nfBlkDL := nfBlkR.SetReadDeadline(time.Now().Add(-time.Hour))
+	_ = nfBlkR.Close()
+	_ = syscall.Close(fds0[1])
+	addPart("newfile.blk", fmt.Sprintf("dl:%s,name:%s", errClass(nfBlkDL), nfEmptyName))
+
+	// F_SETFL(O_NONBLOCK) while a blocking syscall.Read is already parked must not
+	// spuriously abort the in-flight read with EAGAIN, and calling File.Fd() while a
+	// pollable File.Read is already parked in netpoll wait must still fire its deadline.
+	var fdsInFlight [2]int
+	if err := syscall.Pipe(fdsInFlight[:]); err == nil {
+		started := make(chan struct{})
+		readRes := make(chan string, 1)
+		go func() {
+			var b [3]byte
+			close(started)
+			n, rerr := syscall.Read(fdsInFlight[0], b[:])
+			readRes <- fmt.Sprintf("%d/%s/%s", n, errClass(rerr), string(b[:max(n, 0)]))
+		}()
+		<-started
+		time.Sleep(25 * time.Millisecond)
+		_, _ = confRawFcntl(fdsInFlight[0], syscall.F_SETFL, syscall.O_NONBLOCK)
+		time.Sleep(25 * time.Millisecond)
+		_, _ = syscall.Write(fdsInFlight[1], []byte("ok!"))
+		addPart("setfl.inflight", <-readRes)
+		_ = syscall.Close(fdsInFlight[0])
+		_ = syscall.Close(fdsInFlight[1])
+	}
+	if pr, pw, perr := os.Pipe(); perr == nil {
+		started := make(chan struct{})
+		dlRes := make(chan string, 1)
+		_ = pr.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		go func() {
+			var b [4]byte
+			close(started)
+			n, rerr := pr.Read(b[:])
+			dlRes <- fmt.Sprintf("%d/%s", n, errClass(rerr))
+		}()
+		<-started
+		time.Sleep(30 * time.Millisecond)
+		_ = pr.Fd()
+		addPart("fd.midwait", <-dlRes)
+		_ = pr.Close()
+		_ = pw.Close()
+	}
+	if pr, pw, perr := os.Pipe(); perr == nil {
+		rc, _ := pr.SyscallConn()
+		firstAttempted := make(chan struct{})
+		rcRes := make(chan string, 1)
+		_ = pr.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		go func() {
+			calls := 0
+			rerr := rc.Read(func(fd uintptr) bool {
+				calls++
+				var b [4]byte
+				_, e := syscall.Read(int(fd), b[:])
+				if calls == 1 {
+					close(firstAttempted)
+				}
+				return e != syscall.EAGAIN
+			})
+			rcRes <- fmt.Sprintf("calls:%d/%s", calls, errClass(rerr))
+		}()
+		<-firstAttempted
+		time.Sleep(25 * time.Millisecond)
+		_ = pr.Fd()
+		_ = pr.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		_ = pw.SetWriteDeadline(time.Now().Add(150 * time.Millisecond))
+		addPart("rawconn.fd.midwait", <-rcRes)
+		_ = pr.Close()
+		_ = pw.Close()
+	}
+
+	var badFds [2]int
+	badErr := syscall.Pipe2(badFds[:], 0x400000)
+	addPart("pipe2.bad", errClass(badErr))
+
+	var fdsNB [2]int
+	if err := syscall.Pipe2(fdsNB[:], syscall.O_CLOEXEC|syscall.O_NONBLOCK); err != nil {
+		addPart("pipe2.nb", errClass(err))
+		return
+	}
+	rfd, wfd := fdsNB[0], fdsNB[1]
+	gfdR, _ := confRawFcntl(rfd, syscall.F_GETFD, 0)
+	gfdW, _ := confRawFcntl(wfd, syscall.F_GETFD, 0)
+	gflR, _ := confRawFcntl(rfd, syscall.F_GETFL, 0)
+	gflW, _ := confRawFcntl(wfd, syscall.F_GETFL, 0)
+	addPart("pipe2.nb", fmt.Sprintf("fd:%d/%d,fl:%#x/%#x",
+		gfdR, gfdW, gflR&flagMask, gflW&flagMask))
+
+	var b4 [4]byte
+	_, emptyErr := syscall.Read(rfd, b4[:])
+	addPart("nb.empty", errClass(emptyErr))
+
+	// Fill all 64 KiB in page-aligned chunks, test 0-byte write, atomic <=PIPE_BUF
+	// EAGAIN, then free one 4096-byte page and test >PIPE_BUF partial nonblocking write.
+	fullBuf := pat(pipeCap, 0x51)
+	wn, werr := syscall.Write(wfd, fullBuf)
+	zN, zErr := syscall.Write(wfd, nil)
+	_, fullAtomicErr := syscall.Write(wfd, pat(100, 0x52))
+	pageBuf := make([]byte, 4096)
+	rn1, rerr1 := syscall.Read(rfd, pageBuf)
+	_, subPageAtomicErr := syscall.Write(wfd, pat(pipeBuf, 0x53))
+	// Free a second 4096-byte page after writing pipeBuf so 4096 bytes remain free,
+	// then verify an 8192-byte (>PIPE_BUF) nonblocking write transfers 4096 bytes.
+	rn2, rerr2 := syscall.Read(rfd, pageBuf)
+	partN, partErr := syscall.Write(wfd, pat(8192, 0x54))
+	addPart("nb.ring", fmt.Sprintf("fill:%d/%s,z:%d/%s,fullAt:%s,r1:%d/%s,fitAt:%s,r2:%d/%s,part:%d/%s",
+		wn, errClass(werr), zN, errClass(zErr), errClass(fullAtomicErr),
+		rn1, errClass(rerr1), errClass(subPageAtomicErr), rn2, errClass(rerr2), partN, errClass(partErr)))
+
+	// Drain completely.
+	drainBuf := make([]byte, pipeCap)
+	drained := 0
+	for {
+		n, derr := syscall.Read(rfd, drainBuf)
+		if n > 0 {
+			drained += n
+		}
+		if derr != nil {
+			addPart("nb.drain", fmt.Sprintf("%d/%s", drained, errClass(derr)))
+			break
+		}
+	}
+
+	// Dup / Dup2 / Dup3 / F_DUPFD_CLOEXEC / F_SETFL / shared OFD lifetime.
+	dupW, _ := syscall.Dup(wfd)
+	dupWFD, _ := confRawFcntl(dupW, syscall.F_GETFD, 0)
+	_, _ = confRawFcntl(dupW, syscall.F_SETFD, confFDCloexec)
+	_, dup2NopErr := confRawDup2(dupW, dupW)
+	dupWFD2, _ := confRawFcntl(dupW, syscall.F_GETFD, 0)
+	d3Same := syscall.Dup3(dupW, dupW, 0)
+	dupR, _ := confRawFcntl(rfd, confFDupfdCloexec, rfd+2)
+	_, setFlErr := confRawFcntl(wfd, syscall.F_SETFL, syscall.O_NONBLOCK|syscall.O_APPEND)
+	dupWFL, _ := confRawFcntl(dupW, syscall.F_GETFL, 0)
+	addPart("dup.fcntl", fmt.Sprintf("fd:%d->%d,nop:%s,d3:%s,setfl:%s,fl:%#x",
+		dupWFD, dupWFD2, errClass(dup2NopErr), errClass(d3Same), errClass(setFlErr), dupWFL&flagMask))
+
+	// Closing wfd while dupW remains open keeps writers > 0 (EAGAIN, not EOF).
+	_ = syscall.Close(wfd)
+	_, stillOpenErr := syscall.Read(rfd, b4[:])
+	_, _ = syscall.Write(dupW, []byte("xy"))
+	// Pollable os.NewFile over O_NONBLOCK dupR.
+	nfPollR := os.NewFile(uintptr(dupR), "pipe-nb-r")
+	_ = syscall.Close(rfd)
+	dlSetErr := nfPollR.SetReadDeadline(time.Now().Add(-time.Hour))
+	_, dlRdErr := nfPollR.Read(b4[:])
+	_ = nfPollR.SetReadDeadline(time.Time{})
+	nXY, xyErr := nfPollR.Read(b4[:])
+	_ = syscall.Close(dupW)
+	nEOF, eofErr := nfPollR.Read(b4[:])
+	_ = nfPollR.Close()
+	addPart("ofd.poll", fmt.Sprintf("still:%s,dl:%s/%s,xy:%d:%s/%s,eof:%d/%s",
+		errClass(stillOpenErr), errClass(dlSetErr), errClass(dlRdErr),
+		nXY, string(b4[:max(nXY, 0)]), errClass(xyErr), nEOF, errClass(eofErr)))
+}
+
+func pipeLocksMetaAndProcFDPart(addPart func(string, string)) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		addPart("ospipe", errClass(err))
+		return
+	}
+	defer r.Close()
+	defer w.Close()
+
+	// SyscallConn does NOT clear O_NONBLOCK before Fd() is called.
+	rcR, rcRErr := r.SyscallConn()
+	rcW, rcWErr := w.SyscallConn()
+	if rcRErr != nil || rcWErr != nil {
+		addPart("rawconn.init", errClass(rcRErr)+"/"+errClass(rcWErr))
+		return
+	}
+	var rawRFD int
+	var preFDNonblock bool
+	_ = rcR.Control(func(fd uintptr) {
+		rawRFD = int(fd)
+		fl, _ := confRawFcntl(int(fd), syscall.F_GETFL, 0)
+		preFDNonblock = fl&syscall.O_NONBLOCK != 0
+	})
+	rawWriteErr := rcW.Write(func(fd uintptr) bool {
+		_, werr := syscall.Write(int(fd), []byte("rc!"))
+		return werr != syscall.EAGAIN
+	})
+	_ = r.SetReadDeadline(time.Now().Add(-time.Hour))
+	rawPastErr := rcR.Read(func(fd uintptr) bool { return false })
+	_ = r.SetReadDeadline(time.Time{})
+	var rawGot [3]byte
+	rawReadErr := rcR.Read(func(fd uintptr) bool {
+		n, rerr := syscall.Read(int(fd), rawGot[:])
+		return rerr != syscall.EAGAIN && n == 3
+	})
+	addPart("rawconn", fmt.Sprintf("preNB:%v,w:%s,past:%s,r:%s/%s",
+		preFDNonblock, errClass(rawWriteErr), errClass(rawPastErr), errClass(rawReadErr), string(rawGot[:])))
+
+	// Calling Fd() switches that handle's description to blocking mode.
+	rfd := int(r.Fd())
+	wfd := int(w.Fd())
+	flAfterFD, _ := confRawFcntl(rfd, syscall.F_GETFL, 0)
+	addPart("fd.clearnb", fmt.Sprintf("same:%v,nb:%v", rfd == rawRFD, flAfterFD&syscall.O_NONBLOCK != 0))
+
+	// Flock and F_OFD_*LK across distinct open descriptions (rfd vs wfd) and dup.
+	dupR, _ := syscall.Dup(rfd)
+	flk1 := syscall.Flock(rfd, syscall.LOCK_EX|syscall.LOCK_NB)
+	flkConflict := syscall.Flock(wfd, syscall.LOCK_EX|syscall.LOCK_NB)
+	flkSameOFD := syscall.Flock(dupR, syscall.LOCK_EX|syscall.LOCK_NB)
+	_ = syscall.Flock(dupR, syscall.LOCK_UN)
+	flkAfterUn := syscall.Flock(wfd, syscall.LOCK_EX|syscall.LOCK_NB)
+	_ = syscall.Flock(wfd, syscall.LOCK_UN)
+	_ = syscall.Close(dupR)
+
+	ofdWrOnRO := syscall.FcntlFlock(uintptr(rfd), confFOfdSetlk, &syscall.Flock_t{Type: syscall.F_WRLCK, Start: 0, Len: 16})
+	ofdSet := syscall.FcntlFlock(uintptr(rfd), confFOfdSetlk, &syscall.Flock_t{Type: syscall.F_RDLCK, Start: 0, Len: 16})
+	probeLk := syscall.Flock_t{Type: syscall.F_WRLCK, Start: 8, Len: 8}
+	ofdGet := syscall.FcntlFlock(uintptr(wfd), confFOfdGetlk, &probeLk)
+	ofdConflict := syscall.FcntlFlock(uintptr(wfd), confFOfdSetlk, &syscall.Flock_t{Type: syscall.F_WRLCK, Start: 8, Len: 8})
+	_ = syscall.FcntlFlock(uintptr(rfd), confFOfdSetlk, &syscall.Flock_t{Type: syscall.F_UNLCK, Start: 0, Len: 0})
+	addPart("locks", fmt.Sprintf("flk:%s/%s/%s/%s,ofd:%s/%s/%s:%d:%d/%s",
+		errClass(flk1), errClass(flkConflict), errClass(flkSameOFD), errClass(flkAfterUn),
+		errClass(ofdWrOnRO), errClass(ofdSet), errClass(ofdGet), probeLk.Type, probeLk.Pid, errClass(ofdConflict)))
+
+	// Fstatfs, xattr, mmap, and fallocate on pipefs.
+	var stfs syscall.Statfs_t
+	fstatfsErr := syscall.Fstatfs(rfd, &stfs)
+	xSet := rawFsetxattrFD(rfd, "user.k", []byte("v"), 0)
+	var xBuf [8]byte
+	_, xGet := rawFgetxattrFD(rfd, "user.k", xBuf[:], len(xBuf))
+	xListN, xListErr := rawFlistxattrFD(rfd, xBuf[:], len(xBuf))
+	xRm := rawFremovexattrFD(rfd, "user.k")
+	_, mmWriteRO := syscall.Mmap(rfd, 0, 4096, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	_, mmReadWO := syscall.Mmap(wfd, 0, 4096, syscall.PROT_READ, syscall.MAP_PRIVATE)
+	_, mmReadRO := syscall.Mmap(rfd, 0, 4096, syscall.PROT_READ, syscall.MAP_PRIVATE)
+	faNeg := syscall.Fallocate(wfd, 0, -1, 4)
+	faMode := syscall.Fallocate(wfd, 0x1000, 0, 4)
+	faRO := syscall.Fallocate(rfd, 0, 0, 4)
+	faWO := syscall.Fallocate(wfd, 0, 0, 4)
+	addPart("meta", fmt.Sprintf("fs:%s:%#x:%d:%d,x:%s/%s/%d:%s/%s,mm:%s/%s/%s,fa:%s/%s/%s/%s",
+		errClass(fstatfsErr), stfs.Type, stfs.Bsize, stfs.Namelen,
+		errClass(xSet), errClass(xGet), xListN, errClass(xListErr), errClass(xRm),
+		errClass(mmWriteRO), errClass(mmReadWO), errClass(mmReadRO),
+		errClass(faNeg), errClass(faMode), errClass(faRO), errClass(faWO)))
+
+	// /proc/self/fd magic-link surface on anonymous pipes.
+	pLinkR := fmt.Sprintf("/proc/self/fd/%d", rfd)
+	pLinkW := fmt.Sprintf("/proc/self/fd/%d", wfd)
+	rlR, rlRErr := os.Readlink(pLinkR)
+	rlW, rlWErr := os.Readlink(pLinkW)
+	lfiR, _ := os.Lstat(pLinkR)
+	lfiW, _ := os.Lstat(pLinkW)
+	sfiR, _ := os.Stat(pLinkR)
+	fStatR, _ := r.Stat()
+	var pStfs syscall.Statfs_t
+	pStfsErr := syscall.Statfs(pLinkR, &pStfs)
+	opPipe, opPipeErr := os.OpenFile(pLinkR, confOPath, 0)
+	var lfiOPMode os.FileMode
+	if opPipe != nil {
+		lfiOP, _ := os.Lstat(fmt.Sprintf("/proc/self/fd/%d", opPipe.Fd()))
+		if lfiOP != nil {
+			lfiOPMode = lfiOP.Mode().Perm()
+		}
+		_ = opPipe.Close()
+	}
+	fixedT := time.Unix(1700000123, 0)
+	chErr := os.Chmod(pLinkR, 0o640)
+	coErr := os.Chown(pLinkR, -1, -1)
+	ctErr := os.Chtimes(pLinkR, fixedT, fixedT)
+	trErr := os.Truncate(pLinkR, 0)
+	afterFI, _ := r.Stat()
+	reopenW, reopenWErr := os.OpenFile(pLinkR, os.O_WRONLY, 0)
+	var reopenGot [4]byte
+	var reopenRN int
+	if reopenW != nil {
+		_, _ = reopenW.Write([]byte("jump"))
+		_ = reopenW.Close()
+		reopenRN, _ = r.Read(reopenGot[:])
+	}
+	dacPart := "skip"
+	if !hostIsRoot {
+		_ = os.Chmod(pLinkR, 0o400)
+		_, dacWErr := os.OpenFile(pLinkR, os.O_WRONLY, 0)
+		dacRO, dacRErr := os.OpenFile(pLinkR, os.O_RDONLY, 0)
+		if dacRO != nil {
+			_ = dacRO.Close()
+		}
+		_ = os.Chmod(pLinkR, 0o600)
+		dacPart = errClass(dacWErr) + "/" + errClass(dacRErr)
+	}
+	validPrefix := strings.HasPrefix(rlR, "pipe:[") && strings.HasSuffix(rlR, "]")
+	addPart("procfd", fmt.Sprintf("rl:%s/%s/%v/%v,op:%s,lm:%04o/%04o/%04o,same:%v,pfs:%s:%#x,mut:%s/%s/%s/%s,mt:%v:%04o,re:%s:%s,dac:%s",
+		errClass(rlRErr), errClass(rlWErr), validPrefix, rlR == rlW, errClass(opPipeErr),
+		lfiR.Mode().Perm(), lfiW.Mode().Perm(), lfiOPMode,
+		os.SameFile(sfiR, fStatR), errClass(pStfsErr), pStfs.Type,
+		errClass(chErr), errClass(coErr), errClass(ctErr), errClass(trErr),
+		afterFI.ModTime().Unix() == fixedT.Unix(), afterFI.Mode().Perm(),
+		errClass(reopenWErr), string(reopenGot[:reopenRN]), dacPart))
+
+	// Post-close RawConn refusal.
+	_ = r.Close()
+	postCtrl := rcR.Control(func(uintptr) {})
+	postRd := rcR.Read(func(uintptr) bool { return true })
+	_ = w.Close()
+	postWr := rcW.Write(func(uintptr) bool { return true })
+	addPart("rawconn.closed", fmt.Sprintf("%s/%s/%s", errClass(postCtrl), errClass(postRd), errClass(postWr)))
+}
+
+func pipeVFDSurfaceProbe(label string) op {
+	return op{
+		name: fmt.Sprintf("pipe-vfd-surface-probe(%q)", label),
+		run: func(w *world) outcome {
+			var parts []string
+			addPart := func(k, v string) {
+				parts = append(parts, k+"="+v)
+			}
+			pipeRawTrapAndFlagsPart(addPart)
+			pipeLocksMetaAndProcFDPart(addPart)
+			return outcome{N: -1, State: strings.Join(parts, " ")}
 		},
 	}
 }
@@ -396,11 +730,9 @@ func pipeCoverageOps() []op {
 	add(fsFstat(rB, false))          // ModeNamedPipe|0600, size 0
 	add(fsClose(rB))
 
-	// pipe C: r=4 w=5 — Stat identity, Chmod, buffered-size pin, the
-	// full-buffer blocked write (small writes are PIPE_BUF-atomic:
-	// nothing transfers), an oversize blocked write (chunks: partial
-	// transfer), and the Fd fence (last: host Fd() flips the end to
-	// blocking mode).
+	// pipe C: r=4 w=5: Stat identity, Chmod, buffered-size pin, the
+	// full-buffer blocked write, an oversize blocked write, Fd() on both
+	// ends, and the full virtual-FD pipe surface probe.
 	add(pipeCreate())
 	rC, wC := 4, 5
 	add(pipeSameFile(rC, wC))
@@ -426,9 +758,11 @@ func pipeCoverageOps() []op {
 	add(pipeWrite(wC, pat(20, 32), guardBlock))          // atomic ≤PIPE_BUF: n=0, deadline
 	add(pipeWrite(wC, pat(pipeBuf+100, 33), guardBlock)) // >PIPE_BUF: partial n, deadline
 	add(pipeDrainAll(rC))
-	add(pipeFd(wC)) // recorded fence divergence
+	add(pipeFd(rC))
+	add(pipeFd(wC))
 	add(fsClose(rC))
 	add(fsClose(wC))
+	add(pipeVFDSurfaceProbe("vfd"))
 
 	return ops
 }

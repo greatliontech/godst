@@ -63,12 +63,17 @@ func TestDSTVirtualFDFencesAndEMFILEBounds(t *testing.T) {
 			assertRawFencePanic(t, "openat2-host-dirfd-inroot", func() {
 				_, _ = rawOpenat2Call(3, "/tmp/base", testOpenHow{Flags: syscall.O_RDONLY, Resolve: testResolveInRoot})
 			})
-			if err := syscall.Mkfifo("/tmp/fenced_fifo", 0o600); err != nil {
+			if err := syscall.Mkfifo("/tmp/openat_fifo", 0o600); err != nil {
 				t.Fatalf("Mkfifo: %v", err)
 			}
-			assertRawFencePanic(t, "openat-fifo-non-opath", func() {
-				_, _ = rawOpenatCall(testATFdCwd, mustCStr("/tmp/fenced_fifo"), syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
-			})
+			if _, err := rawOpenatCall(testATFdCwd, mustCStr("/tmp/openat_fifo"), syscall.O_WRONLY|syscall.O_NONBLOCK, 0); !errors.Is(err, syscall.ENXIO) {
+				t.Fatalf("openat(fifo, O_WRONLY|O_NONBLOCK) = %v, want ENXIO", err)
+			}
+			if fifoFD, err := rawOpenatCall(testATFdCwd, mustCStr("/tmp/openat_fifo"), syscall.O_RDONLY|syscall.O_NONBLOCK, 0); err != nil {
+				t.Fatalf("openat(fifo, O_RDONLY|O_NONBLOCK): %v", err)
+			} else {
+				_ = syscall.Close(fifoFD)
+			}
 			assertRawFencePanic(t, "openat2-proc-root-non-opath", func() {
 				_, _ = rawOpenat2Call(testATFdCwd, "/proc", testOpenHow{Flags: syscall.O_RDONLY})
 			})

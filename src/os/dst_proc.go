@@ -139,7 +139,8 @@ func dstProcParseDecimalPID(pidText string) (int, bool) {
 }
 
 func dstProcDescTIDMode(desc dstOpenDesc) FileMode {
-	if b, ok := desc.(*dstFile); ok {
+	switch b := desc.(type) {
+	case *dstFile:
 		if b.opath || (!b.rd && !b.wr) {
 			return 0
 		}
@@ -150,12 +151,24 @@ func dstProcDescTIDMode(desc dstOpenDesc) FileMode {
 			return 0o500
 		}
 		return 0o300
+	case *dstPipeEnd:
+		if b.opath || (!b.canRead && !b.canWrite) {
+			return 0
+		}
+		if b.canRead && b.canWrite {
+			return 0o700
+		}
+		if b.canRead {
+			return 0o500
+		}
+		return 0o300
+	default:
+		pf := desc.(*dstProcFile)
+		if pf.opath || !pf.rd {
+			return 0
+		}
+		return 0o500
 	}
-	pf := desc.(*dstProcFile)
-	if pf.opath || !pf.rd {
-		return 0
-	}
-	return 0o500
 }
 
 func dstProcStaticIdent(tag string) string {
@@ -241,15 +254,22 @@ func dstProcEntryFromFile(pf *dstProcFile) dstProcEntry {
 }
 
 func dstProcFormatDescTargetLocked(disk *dstFSDisk, desc dstOpenDesc, probe bool) string {
-	if target, ok := desc.(*dstFile); ok {
+	switch target := desc.(type) {
+	case *dstFile:
 		return dstFormatFDPathLocked(disk, dstPath{mnt: target.mnt, dentry: target.dentry})
+	case *dstPipeEnd:
+		if target.p.node == nil {
+			return "pipe:[" + strconv.FormatUint(target.p.ino, 10) + "]"
+		}
+		return dstFormatFDPathLocked(disk, dstPath{mnt: target.mnt, dentry: target.dentry})
+	default:
+		pf := desc.(*dstProcFile)
+		p := dstFormatProcFDPathLocked(disk, pf.mnt, pf.canonicalPath)
+		if pf.entryKind == dstProcEntryTaskDir && !dstProcCheckTaskAlive(pf.fdDirHost, pf.fdDirPID, pf.fdDirProc, probe) {
+			p += " (deleted)"
+		}
+		return p
 	}
-	target := desc.(*dstProcFile)
-	p := dstFormatProcFDPathLocked(disk, target.mnt, target.canonicalPath)
-	if target.entryKind == dstProcEntryTaskDir && !dstProcCheckTaskAlive(target.fdDirHost, target.fdDirPID, target.fdDirProc, probe) {
-		p += " (deleted)"
-	}
-	return p
 }
 
 // dstProcMayLookupLocked enforces Linux fs/namei.c proc_pid_permission on a

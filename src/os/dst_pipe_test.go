@@ -116,15 +116,16 @@ func TestDSTPipeBasic(t *testing.T) {
 			t.Fatalf("read after writer close = %d, %v, want 0, EOF", n, err)
 		}
 
-		// Fd has no honest answer (recorded stance, shared with tree files).
-		func() {
-			defer func() {
-				if recover() == nil {
-					t.Error("Fd() on a simulated pipe did not panic")
-				}
-			}()
-			r.Fd()
-		}()
+		// Virtual FD: r.Fd() lies in the reserved [1<<30, 1<<30+1<<20) range
+		// without allocating any host descriptor, and closed w.Fd() is ^uintptr(0).
+		const virtBase = uintptr(1 << 30)
+		const virtLim = virtBase + uintptr(1<<20)
+		if rfd := r.Fd(); rfd < virtBase || rfd >= virtLim {
+			t.Fatalf("r.Fd() = %d, want in [%d, %d)", rfd, virtBase, virtLim)
+		}
+		if wfd := w.Fd(); wfd != ^uintptr(0) {
+			t.Fatalf("closed w.Fd() = %d, want ^uintptr(0)", wfd)
+		}
 
 		// Deliberately leak r unclosed past the run: the census below must
 		// still match — a simulated pipe never occupies a descriptor.
@@ -179,9 +180,14 @@ func TestDSTPipeErrorIdentity(t *testing.T) {
 			t.Fatalf("zero-len read on write end = %d, %v, want 0, nil", n, err)
 		}
 
-		// SyscallConn rides the seam's fence on pipe ends too.
-		if _, err := r.SyscallConn(); !isDSTUnsupportedFS(err) {
-			t.Fatalf("SyscallConn on pipe = %v, want unsupported fence", err)
+		// SyscallConn succeeds on virtual-FD-backed pipe ends without clearing O_NONBLOCK.
+		rc, err := r.SyscallConn()
+		if err != nil || rc == nil {
+			t.Fatalf("SyscallConn on pipe = (%v, %v), want non-nil RawConn", rc, err)
+		}
+		var sawControlFD uintptr
+		if cerr := rc.Control(func(fd uintptr) { sawControlFD = fd }); cerr != nil || sawControlFD < 1<<30 {
+			t.Fatalf("SyscallConn.Control fd = %d, err = %v", sawControlFD, cerr)
 		}
 
 		// Not seekable: ESPIPE, with the host's op names.

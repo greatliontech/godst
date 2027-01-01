@@ -12,8 +12,8 @@ import "syscall"
 // It returns the files and an error, if any.
 func Pipe() (r *File, w *File, err error) {
 	if dstSimEnabled {
-		if sr, sw, handled := dstNewPipe(); handled {
-			return sr, sw, nil
+		if sr, sw, serr, handled := dstNewPipe(); handled {
+			return sr, sw, serr
 		}
 	}
 	var p [2]int

@@ -69,11 +69,26 @@ var dstFS struct {
 	// cache — so the run's end can close their descriptors and take back the
 	// mapping region in one stroke (dstNodeReleaseRunLocked).
 	backed []*dstFSNode
-	// procPins indexes open *dstFile descriptions holding active in-flight
-	// blocking-lock fdget pins (pinOpenLocked) by process slot so exit/crash
-	// checks and teardown run in O(1) when unpinned without scanning other
-	// hosts' open files or allocating on the SUT heap.
-	procPins map[uint32][]*dstFile
+	// procPins indexes open descriptions holding active in-flight blocking-lock
+	// fdget pins (pinOpenLocked) by process slot so exit/crash checks and
+	// teardown run in O(1) when unpinned without scanning other hosts' open
+	// files or allocating on the SUT heap.
+	procPins map[uint32][]dstLockableDesc
+}
+
+type dstLockableDesc interface {
+	dstOpenDesc
+	openSeqVal() uint64
+	coarseLockDep(writeLockTable bool)
+	coarseLockWakeDep(writeLockTable bool)
+	enterLock() (flock *dstFlockState, ofd *dstOFDState, canRead, canWrite bool, seekCur, seekEnd int64, err error)
+	leaveLock()
+	pinOpenLocked(proc uint32)
+	unpinOpen(proc uint32)
+	releaseProcPin(proc uint32)
+	flockClosedInRun() bool
+	enterClosedLock() (flock *dstFlockState, ofd *dstOFDState, errno syscall.Errno)
+	storePendingLocksLocked(setFlock, hasFlock, setOFD, hasOFD bool)
 }
 
 // dstFSModeMask is the modeled metadata mode-bit set: the permission bits
@@ -147,13 +162,13 @@ func dstUnregisterOpenFile(d dstOpenDesc) {
 
 func dstIsFDTableBackend(b dstOpenDesc) bool {
 	switch b.(type) {
-	case *dstFile, *dstProcFile:
+	case *dstFile, *dstProcFile, *dstPipeEnd:
 		return true
 	}
 	return false
 }
 
-func dstRemoveProcPinLocked(proc uint32, d *dstFile) {
+func dstRemoveProcPinLocked(proc uint32, d dstLockableDesc) {
 	list := dstFS.procPins[proc]
 	for i, f := range list {
 		if f == d {
@@ -178,14 +193,14 @@ func dstHasProcOpenPins(proc uint32) bool {
 }
 
 func dstReleaseProcOpenPins(proc uint32) {
-	var stackBuf [8]*dstFile
+	var stackBuf [8]dstLockableDesc
 	dstFS.mu.Lock()
 	if dstFS.disks == nil || dstFS.epoch != dstFSEpoch() || len(dstFS.procPins[proc]) == 0 {
 		dstFS.mu.Unlock()
 		return
 	}
 	src := dstFS.procPins[proc]
-	var files []*dstFile
+	var files []dstLockableDesc
 	if len(src) <= len(stackBuf) {
 		files = append(stackBuf[:0], src...)
 	} else {
@@ -194,31 +209,9 @@ func dstReleaseProcOpenPins(proc uint32) {
 	delete(dstFS.procPins, proc)
 	dstFS.mu.Unlock()
 
-	slices.SortFunc(files, func(a, b *dstFile) int { return cmp.Compare(a.openSeq, b.openSeq) })
+	slices.SortFunc(files, func(a, b dstLockableDesc) int { return cmp.Compare(a.openSeqVal(), b.openSeqVal()) })
 	for _, d := range files {
-		d.mu.Lock()
-		dstFS.mu.Lock()
-		n := d.procRefs[proc]
-		if n <= 0 {
-			dstFS.mu.Unlock()
-			d.mu.Unlock()
-			continue
-		}
-		delete(d.procRefs, proc)
-		if len(d.procRefs) == 0 {
-			d.procRefs = nil
-		}
-		d.refs -= n
-		if d.refs < 0 {
-			d.refs = 0
-		}
-		if !d.closed || d.mntReleased || d.refs > 0 {
-			dstFS.mu.Unlock()
-			d.mu.Unlock()
-			continue
-		}
-		d.finishReleaseLocked()
-		dstUnregisterOpenFile(d)
+		d.releaseProcPin(proc)
 	}
 }
 
@@ -304,12 +297,15 @@ func dstPreCloseStep(backend dstOpenDesc, afterDep bool) {
 	case *dstBadFDFile:
 		b.coarseDep(true)
 	case *dstPipeEnd:
-		b.coarseCloseDep()
+		b.coarseCloseStep(afterDep)
 	}
 }
 
 func dstCloseVirtualFDState(state *dstFileState) error {
 	dstPreCloseStep(state.backend, false)
+	if dstFSActive() && dstInSimBubble() {
+		dstCoarseRecord(uintptr(unsafe.Pointer(&state.closeSync)), true)
+	}
 	dstKernelSectionEnter()
 	defer dstKernelSectionExit()
 
@@ -337,6 +333,9 @@ func dstCloseVirtualFDState(state *dstFileState) error {
 	if state.rawRefs > 0 {
 		dstKernelRaceReleaseMerge(unsafe.Pointer(&state.closeSync))
 		dstFDRegistry.mu.Unlock()
+		if pe, ok := state.backend.(*dstPipeEnd); ok {
+			pe.wakeHandleClose()
+		}
 		return nil
 	}
 	dstDrainStateTeardownLocked(state, &ops, &finalizes)
@@ -353,15 +352,6 @@ func dstCloseFile(file *file) (bool, error) {
 	}
 	switch b := state.backend.(type) {
 	case *dstInheritedFile:
-		if err := b.closeFile(); err != nil {
-			return true, &PathError{Op: "close", Path: file.name, Err: ErrClosed}
-		}
-		dstUnregisterOpenFile(b)
-		return true, nil
-	case *dstPipeEnd:
-		b.coarseCloseDep()
-		dstKernelSectionEnter()
-		defer dstKernelSectionExit()
 		if err := b.closeFile(); err != nil {
 			return true, &PathError{Op: "close", Path: file.name, Err: ErrClosed}
 		}
@@ -947,6 +937,9 @@ type dstFSNode struct {
 	// Symbolic link target bytes (immutable from creation; non-empty, < 4096 B).
 	symlinkTarget string
 
+	// Named FIFO live stream state, lazily created and cleared on CrashHost.
+	fifo *dstPipe
+
 	// Directory state.
 	entries       map[string]*dstFSNode
 	syncedEntries map[string]*dstFSNode
@@ -980,13 +973,13 @@ type dstFSNode struct {
 }
 
 type dstFlockState struct {
-	holders  map[*dstFile]bool // true means exclusive, false means shared
+	holders  map[dstOpenDesc]bool // true means exclusive, false means shared
 	wait     chan struct{}
 	raceSync uint64
 }
 
 type dstOFDLock struct {
-	owner     *dstFile
+	owner     dstOpenDesc
 	ownerSeq  uint64 // deterministic open-order stamp for F_OFD_GETLK conflict scans
 	start     int64  // inclusive byte offset (>= 0)
 	end       int64  // inclusive byte offset (>= start, <= 1<<63 - 1)
@@ -1461,6 +1454,9 @@ func dstRemoveAll(name string) (handled bool, err error) {
 	}
 	parentDir, base := splitPath(name)
 	pres, perr := dstFSNameiHereLocked(parentDir, true)
+	if pres.anonPipe != nil {
+		return true, &PathError{Op: "removeall", Path: name, Err: syscall.ENOTDIR}
+	}
 	if perr == syscall.ENOENT || (perr == nil && pres.node == nil) {
 		return true, nil
 	}
@@ -1838,12 +1834,18 @@ func dstStatName(op, name string) (FileInfo, bool, error) {
 	dstCoarsePathDep(name, false)
 	dstDiskDelayPathFlags(name, flags&dstLookupNoFollow)
 	dstFS.mu.Lock()
-	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	res, errno := dstFSNameiHereFlagsLocked(name, flags)
 	if errno != nil {
+		dstFS.mu.Unlock()
 		return nil, true, &PathError{Op: op, Path: name, Err: errno}
 	}
+	if res.anonPipe != nil {
+		ap := res.anonPipe
+		dstFS.mu.Unlock()
+		return ap.statInfo(filepathlite.Base(name)), true, nil
+	}
+	defer dstFS.mu.Unlock()
 	if res.procAbs != "" {
 		fi, procErr := dstProcStatInfoResLocked(filepathlite.Base(name), res)
 		if procErr != nil {
@@ -1889,6 +1891,9 @@ func dstTruncateName(name string, size int64) (handled bool, err error) {
 	res, errno := dstFSNameiHereLocked(name, true)
 	if errno != nil {
 		return wrap(errno)
+	}
+	if res.anonPipe != nil {
+		return wrap(syscall.EINVAL)
 	}
 	node := res.node
 	if node == nil {
@@ -1969,13 +1974,20 @@ func dstChmod(name string, mode FileMode) (handled bool, err error) {
 	dstCoarsePathDep(name, true)
 	dstDiskDelayPath(name)
 	dstFS.mu.Lock()
-	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	wrap := func(e error) (bool, error) { return true, &PathError{Op: "chmod", Path: name, Err: e} }
 	res, errno := dstFSNameiHereLocked(name, true)
 	if errno != nil {
+		dstFS.mu.Unlock()
 		return wrap(errno)
 	}
+	if res.anonPipe != nil {
+		ap := res.anonPipe
+		dstFS.mu.Unlock()
+		ap.chmod(mode)
+		return true, nil
+	}
+	defer dstFS.mu.Unlock()
 	node := res.node
 	if node == nil {
 		return wrap(syscall.ENOENT)
@@ -2045,13 +2057,22 @@ func dstChown(op, name string, uid, gid int) (handled bool, err error) {
 	dstCoarsePathDep(name, true)
 	dstDiskDelayPathFlags(name, flags&dstLookupNoFollow)
 	dstFS.mu.Lock()
-	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	wrap := func(e error) (bool, error) { return true, &PathError{Op: op, Path: name, Err: e} }
 	res, errno := dstFSNameiHereFlagsLocked(name, flags)
 	if errno != nil {
+		dstFS.mu.Unlock()
 		return wrap(errno)
 	}
+	if res.anonPipe != nil {
+		ap := res.anonPipe
+		dstFS.mu.Unlock()
+		if cerr := ap.chown(uid, gid); cerr != 0 {
+			return wrap(cerr)
+		}
+		return true, nil
+	}
+	defer dstFS.mu.Unlock()
 	if res.procAbs != "" {
 		if procErr := dstProcChownRes(res, uid, gid); procErr != nil {
 			return wrap(procErr)
@@ -2101,13 +2122,21 @@ func dstChtimes(name string, atime, mtime time.Time) (handled bool, err error) {
 	dstCoarsePathDep(name, true)
 	dstDiskDelayPath(name)
 	dstFS.mu.Lock()
-	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	wrap := func(e error) (bool, error) { return true, &PathError{Op: "chtimes", Path: name, Err: e} }
 	res, errno := dstFSNameiHereLocked(name, true)
 	if errno != nil {
+		dstFS.mu.Unlock()
 		return wrap(errno)
 	}
+	if res.anonPipe != nil {
+		ap := res.anonPipe
+		dstFS.mu.Unlock()
+		ap.chtimes(mtime)
+		_ = atime
+		return true, nil
+	}
+	defer dstFS.mu.Unlock()
 	node := res.node
 	if node == nil {
 		return wrap(syscall.ENOENT)
@@ -2157,6 +2186,9 @@ func dstChdir(dir string) (handled bool, err error) {
 	res, errno := dstFSNameiHereLocked(dir, true)
 	if errno != nil {
 		return wrap(errno)
+	}
+	if res.anonPipe != nil {
+		return wrap(syscall.ENOTDIR)
 	}
 	node, nodeDentry := res.node, res.nodeDentry
 	if node == nil {
@@ -2293,7 +2325,10 @@ func dstCheckExistingOpenLocked(node *dstFSNode, mnt *dstVFSMount, flag int) err
 		return syscall.ENXIO
 	}
 	if node.isNamedPipe() {
-		return dstErrUnsupportedFS
+		if rawAcc == 0x3 {
+			return syscall.EINVAL
+		}
+		return nil
 	}
 	return nil
 }
@@ -2352,28 +2387,23 @@ func dstOpenFile(name string, flag int, perm FileMode) (f *File, handled bool, e
 	dstDiskDelayPathFlags(name, lookupFlags&(dstLookupNoFollow|dstLookupNoFollowFinalSlash))
 
 	dstFS.mu.Lock()
-	defer dstFS.mu.Unlock()
 	dstFSRoll()
 
 	res, errno := dstFSNameiHereFlagsLocked(name, lookupFlags)
 	if errno != nil {
+		dstFS.mu.Unlock()
 		return wrap(errno)
 	}
 	disk := dstFSDiskHere()
-	if res.procAbs != "" {
-		pf, procErr := dstProcBuildOpenBackendLocked(disk, name, res, effFlag, false)
-		if procErr != nil {
-			return wrap(procErr)
-		}
-		out := dstCommitOpenFileLocked(vfd, pf, name)
-		committed = true
-		return out, true, nil
-	}
-	d, openErr := dstBuildVFSOpenBackendLocked(disk, name, name, res, effFlag, perm, opath, false)
+	d, needsPipeRendezvous, openErr := dstPrepareOpenBackendLocked(disk, name, name, res, effFlag, perm, opath, false, vfd)
 	if openErr != nil {
+		dstFS.mu.Unlock()
 		return wrap(openErr)
 	}
-	out := dstCommitOpenFileLocked(vfd, d, name)
+	out, completeErr := dstCompletePreparedOpenFile(vfd, d, needsPipeRendezvous, name, effFlag)
+	if completeErr != nil {
+		return wrap(completeErr)
+	}
 	committed = true
 	return out, true, nil
 }
@@ -2667,7 +2697,7 @@ func dstResIsNonDisk(res dstNameiRes, fallbackMnt *dstVFSMount) bool {
 	if res.touchedDiskSymlink {
 		return false
 	}
-	if res.procAbs != "" {
+	if res.procAbs != "" || res.anonPipe != nil {
 		return true
 	}
 	mnt := res.mnt
@@ -3990,6 +4020,69 @@ func (d *dstFile) closeFile() error {
 	return nil
 }
 
+func (d *dstFile) openSeqVal() uint64 { return d.openSeq }
+
+func (d *dstFile) coarseLockDep(writeLockTable bool) {
+	if !dstFSActive() {
+		return
+	}
+	d.mu.Lock()
+	peekNode := d.node
+	peekLive := !d.closed && d.epoch == dstFSEpoch()
+	d.mu.Unlock()
+	dstCoarseRecord(uintptr(unsafe.Pointer(d)), false)
+	if peekLive && peekNode != nil {
+		dstCoarseRecord(uintptr(unsafe.Pointer(peekNode)), writeLockTable)
+	}
+}
+
+func (d *dstFile) coarseLockWakeDep(writeLockTable bool) {
+	if !dstFSActive() {
+		return
+	}
+	dstCoarseDep(uintptr(unsafe.Pointer(d)), false)
+	if d.node != nil {
+		dstCoarseRecord(uintptr(unsafe.Pointer(d.node)), writeLockTable)
+	}
+}
+
+func (d *dstFile) enterLock() (flock *dstFlockState, ofd *dstOFDState, canRead, canWrite bool, seekCur, seekEnd int64, err error) {
+	if err := d.enter(); err != nil {
+		return nil, nil, false, false, 0, 0, err
+	}
+	node := d.node
+	if node == nil {
+		d.leave()
+		return nil, nil, false, false, 0, 0, syscall.EBADF
+	}
+	cur := d.off
+	if node.isDir {
+		cur = int64(d.dirpos)
+	}
+	return &node.flock, &node.ofd, d.rd, d.wr, cur, int64(len(node.data)), nil
+}
+
+func (d *dstFile) leaveLock() { d.leave() }
+
+func (d *dstFile) enterClosedLock() (flock *dstFlockState, ofd *dstOFDState, errno syscall.Errno) {
+	dstFS.mu.Lock()
+	if d.mntReleased || d.node == nil {
+		dstFS.mu.Unlock()
+		return nil, nil, syscall.EBADF
+	}
+	if cerr := d.mnt.checkConnectedLocked(false); cerr != 0 {
+		dstFS.mu.Unlock()
+		return nil, nil, cerr
+	}
+	return &d.node.flock, &d.node.ofd, 0
+}
+
+func (d *dstFile) storePendingLocksLocked(setFlock, hasFlock, setOFD, hasOFD bool) {
+	dstMMapRegistry.mu.Lock()
+	dstStorePendingLocksLocked(d, d.node, setFlock, hasFlock, setOFD, hasOFD)
+	dstMMapRegistry.mu.Unlock()
+}
+
 // pinOpenLocked pins d across an in-flight blocking lock wait. Callers hold
 // both d.mu and dstFS.mu via enter().
 func (d *dstFile) pinOpenLocked(proc uint32) {
@@ -3999,11 +4092,37 @@ func (d *dstFile) pinOpenLocked(proc uint32) {
 	}
 	if d.procRefs[proc] == 0 {
 		if dstFS.procPins == nil {
-			dstFS.procPins = make(map[uint32][]*dstFile)
+			dstFS.procPins = make(map[uint32][]dstLockableDesc)
 		}
 		dstFS.procPins[proc] = append(dstFS.procPins[proc], d)
 	}
 	d.procRefs[proc]++
+}
+
+func (d *dstFile) releaseProcPin(proc uint32) {
+	d.mu.Lock()
+	dstFS.mu.Lock()
+	n := d.procRefs[proc]
+	if n <= 0 {
+		dstFS.mu.Unlock()
+		d.mu.Unlock()
+		return
+	}
+	delete(d.procRefs, proc)
+	if len(d.procRefs) == 0 {
+		d.procRefs = nil
+	}
+	d.refs -= n
+	if d.refs < 0 {
+		d.refs = 0
+	}
+	if !d.closed || d.mntReleased || d.refs > 0 {
+		dstFS.mu.Unlock()
+		d.mu.Unlock()
+		return
+	}
+	d.finishReleaseLocked()
+	dstUnregisterOpenFile(d)
 }
 
 func (d *dstFile) unpinOpen(proc uint32) {
@@ -4084,10 +4203,10 @@ func (d *dstFile) finishReleaseLocked() {
 			if hasFlock || hasOFD {
 				dstCoarseRecord(uintptr(unsafe.Pointer(node)), true)
 				if hasFlock {
-					node.flock.unlockNode(node, d)
+					node.flock.unlock(d)
 				}
 				if hasOFD {
-					node.ofd.unlockOwner(node, d)
+					node.ofd.unlockOwner(d)
 				}
 			}
 		}

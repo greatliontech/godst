@@ -124,14 +124,12 @@ confidence and irreproducible flakes. Inside a simulation bubble, every unmodele
 **fenced**:
 
 - **Fail-closed error & panic fences:** Error-returning unmodeled APIs including OS subprocess
-  spawning via `os/exec`, `os.StartProcess`, or `syscall.ForkExec`/`Exec`, `os.Executable`,
-  `(*os.File).SyscallConn()` on simulated pipes or `InheritFile` capabilities, and non-`O_PATH`
-  `os.OpenFile` on `S_IFIFO` nodes return deterministic `"unsupported under deterministic
-  simulation"` errors. `SYS_CLOSE` and `Close()` on ungranted host file descriptors return
-  `syscall.EBADF` without touching the host descriptor. Errorless or raw trap surfaces panic loudly
-  and deterministically, including `cgo` (`cgocall`), `os/signal`, `(*os.File).Fd()` on simulated
-  pipes or `InheritFile` capabilities, ungranted host `*os.File` I/O, and unmodeled raw `syscall`
-  traps.
+  spawning via `os/exec`, `os.StartProcess`, or `syscall.ForkExec`/`Exec`, `os.Executable`, and
+  `(*os.File).SyscallConn()` on `InheritFile` capabilities return deterministic `"unsupported under
+  deterministic simulation"` errors. `SYS_CLOSE` and `Close()` on ungranted host file descriptors
+  return `syscall.EBADF` without touching the host descriptor. Errorless or raw trap surfaces panic
+  loudly and deterministically, including `cgo` (`cgocall`), `os/signal`, `(*os.File).Fd()` on
+  `InheritFile` capabilities, ungranted host `*os.File` I/O, and unmodeled raw `syscall` traps.
 - **Controlled stdio & explicit file capabilities:** `os.Stdin` is fenced. Ungranted writes to
   `Stdout`/`Stderr` (`fd 1`/`fd 2`) are captured off-heap per `(host, process, pid, fd)` with zero
   heap or scheduler perturbation and flushed only when a test or exploration run fails. When a test
@@ -253,8 +251,8 @@ spaces and file descriptor tables:
 | Layer | Runtime / Kernel State Owned |
 | --- | --- |
 | **Universe** | Single deterministic scheduler (`dstSchedRand`), base virtual clock, Go heap & deterministic STW GC, root seed, inter-host virtual network fabric. |
-| **Host** (`g.dstHost`) | Sparse 4 KiB page-cache VFS tree & durable platter with `uid=7777, gid=7777` owner DAC, symlinks, `xattrs`, and special metadata nodes. Also owns the per-`(host, boot)` `(vfsmount, dentry)` mount tree across root disk, `/proc`, ephemeral `tmpfs`, and bind or read-only mounts, shared open file descriptions, hostname, routable `10.0.0.<id>` IP & loopback (`127.0.0.1`/`::1`), TCP/UDP port spaces, `NumCPU`, clock skew/drift/NTP offset, `boot_id`, uptime origin, and PID tables. |
-| **Process Invocation** (`g.dstProc`, `g.dstProcSlot`) | Per-`(host, boot)` PID & PPID isolated by `PIDNamespace` across `/proc/<pid>/stat`, `/proc/<pid>/ns/pid`, `/proc/<pid>/mounts`, and `/proc/<pid>/mountinfo`. Also owns working directory (`cwd`), virtual FD table in `[2^30, 2^30+2^20)` with `FD_CLOEXEC` and `/proc/<pid>/fd` referencing shared open file descriptions, `*os.File` handles, `mmap` regions, `flock` & OFD locks, sockets/listeners, copy-on-write environment (`Getenv`/`Setenv`), and callback liveness. |
+| **Host** (`g.dstHost`) | Sparse 4 KiB page-cache VFS tree & durable platter with `uid=7777, gid=7777` owner DAC, symlinks, `xattrs`, special nodes, and named FIFO (`S_IFIFO`) streams. Also owns the per-`(host, boot)` `(vfsmount, dentry)` mount tree across root disk, `/proc`, ephemeral `tmpfs`, and bind or read-only mounts, shared file and pipe open descriptions, hostname, routable `10.0.0.<id>` IP & loopback (`127.0.0.1`/`::1`), TCP/UDP port spaces, `NumCPU`, clock skew/drift/NTP offset, `boot_id`, uptime origin, and PID tables. |
+| **Process Invocation** (`g.dstProc`, `g.dstProcSlot`) | Per-`(host, boot)` PID & PPID isolated by `PIDNamespace` across `/proc/<pid>/stat`, `/proc/<pid>/ns/pid`, `/proc/<pid>/mounts`, and `/proc/<pid>/mountinfo`. Also owns working directory (`cwd`), virtual FD table in `[2^30, 2^30+2^20)` with `FD_CLOEXEC` and `/proc/<pid>/fd` referencing shared file, `/proc`, anonymous pipe, and named FIFO open descriptions, `*os.File` handles, `mmap` regions, `flock` & OFD locks, sockets/listeners, copy-on-write environment (`Getenv`/`Setenv`), and callback liveness. |
 
 `Host` and `Process` declarations work both at test setup, including declaratively via `WorldTest`,
 and dynamically mid-run to model cluster membership changes, rolling restarts, and node reboots.
@@ -273,8 +271,10 @@ and dynamically mid-run to model cluster membership changes, rolling restarts, a
   component-wise physical `namei` symlink resolution with `40`-link unrooted and `8`-link confined
   `os.Root` `ELOOP` bounds, per-`(host, boot)` mount trees supporting `SYS_MOUNT`/`SYS_UMOUNT2`
   across root disk, `/proc`, ephemeral `tmpfs`, `MS_BIND`/`MS_REC`, and `MS_REMOUNT` `EROFS`, all
-  12 `*xattr` syscalls, and `MKNOD`/`MKNODAT` metadata nodes. Per-process virtual FD slots in
-  `[2^30, 2^30+2^20)` sit above multi-process-refcounted open file descriptions supporting
+  12 `*xattr` syscalls, and `MKNOD`/`MKNODAT` special nodes with POSIX reader/writer rendezvous
+  stream I/O on named FIFOs (`S_IFIFO`). Per-process virtual FD slots in `[2^30, 2^30+2^20)` sit
+  above multi-process-refcounted open descriptions across VFS files, `/proc` handles, anonymous
+  pipes (`os.Pipe`, `syscall.Pipe`, `syscall.Pipe2`), and named FIFOs, supporting
   `OPENAT`/`OPENAT2`/`O_PATH`, `os.NewFile`, `(*os.File).Fd()`, `SyscallConn()`, `DUP*`, `fcntl`,
   and `/proc/self/fd` magic links, alongside `MAP_SHARED` file mappings, `MAP_PRIVATE | MAP_ANON`
   reservations (`PROT_NONE`, `MADV_DONTNEED`), BSD `flock`, Linux OFD byte-range locks, `fallocate`,
@@ -291,8 +291,9 @@ A simulator is only as trustworthy as its fidelity to real Linux and its freedom
 entropy leaks. Two dedicated suites in `src/testing/simulation/` enforce both continuously:
 
 1. **Differential Linux Conformance (`testing/simulation/conformance`):** Exploiting build-mode
-   inertness, each test generates seeded operation grammars for **pipes, TCP, UDP, `os` VFS, and
-   `os.Root`**, covering symlinks, mounts, `xattrs`, owner DAC, virtual FDs, and `O_PATH`/`openat2`.
+   inertness, each test generates seeded operation grammars for **pipes, named FIFOs, TCP, UDP,
+   `os` VFS, and `os.Root`**, covering symlinks, mounts, `xattrs`, owner DAC, virtual FDs, and
+   `O_PATH`/`openat2`.
    It runs them against the **real Linux kernel** outside `simulation.Run`, replays the identical
    sequence inside `simulation.Run`, and diffs normalized error identities (`syscall.Errno`), byte
    counts, and observable state. Every intentional model simplification must appear in a checked

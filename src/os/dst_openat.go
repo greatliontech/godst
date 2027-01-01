@@ -49,19 +49,60 @@ func dstMaterializeOpenDentryLocked(res dstNameiRes, node *dstFSNode) *dstFSDent
 	return res.parentDentry.childLocked(res.base, node)
 }
 
-// dstBuildVFSOpenBackendLocked constructs a VFS *dstFile for normal and O_PATH
-// opens across os.OpenFile, (*os.Root).OpenFile, SYS_OPENAT, and SYS_OPENAT2,
-// materializing a non-nil dentry on every opened or created VFS node so
-// /proc/<pid>/fd/<n> tracks renames, unlinks, and detached mounts. Caller holds
-// dstFS.mu.
-func dstBuildVFSOpenBackendLocked(disk *dstFSDisk, displayPath, causalName string, res dstNameiRes, effFlag int, perm FileMode, opath, inRoot bool) (*dstFile, error) {
+// dstPrepareOpenBackendLocked is the single canonical open-backend constructor
+// shared across os.OpenFile, (*os.Root).OpenFile, SYS_OPENAT, and SYS_OPENAT2.
+// For non-O_PATH named VFS S_IFIFO nodes and non-O_PATH /proc/self/fd/<pipe>
+// reopens, it initializes and binds the *dstPipeEnd onto reserved slot vfd
+// under dstFS.mu and reports needsPipeRendezvous=true so the caller can drop
+// dstFS.mu before entering dstFinishPipeOpen. Caller holds dstFS.mu.
+func dstPrepareOpenBackendLocked(disk *dstFSDisk, displayPath, causalName string, res dstNameiRes, effFlag int, perm FileMode, opath, inRoot bool, vfd int) (dstOpenDesc, bool, error) {
+	if res.procAbs != "" {
+		pf, procErr := dstProcBuildOpenBackendLocked(disk, displayPath, res, effFlag, inRoot)
+		if procErr != nil {
+			return nil, false, procErr
+		}
+		return pf, false, nil
+	}
+
+	if res.anonPipe != nil {
+		if opath {
+			if effFlag&syscall.O_DIRECTORY != 0 {
+				return nil, false, syscall.ENOTDIR
+			}
+			return &dstPipeEnd{
+				p:         res.anonPipe,
+				opath:     true,
+				openFlags: effFlag & (dstOPath | syscall.O_DIRECTORY | syscall.O_NOFOLLOW),
+			}, false, nil
+		}
+		if effFlag&syscall.O_DIRECTORY != 0 {
+			return nil, false, syscall.ENOTDIR
+		}
+		rawAcc := effFlag & 0x3
+		pe := &dstPipeEnd{
+			p:         res.anonPipe,
+			canRead:   rawAcc == O_RDONLY || rawAcc == O_RDWR,
+			canWrite:  rawAcc == O_WRONLY || rawAcc == O_RDWR,
+			openFlags: effFlag,
+			app:       effFlag&O_APPEND != 0,
+			nonblock:  effFlag&syscall.O_NONBLOCK != 0,
+			noatime:   effFlag&syscall.O_NOATIME != 0,
+		}
+		dstKernelSectionEnter()
+		host, proc := dstFSCurrentNode()
+		_ = dstInitOpenBackendLocked(pe, host, proc)
+		dstBindReservedProcFD(vfd, pe)
+		dstKernelSectionExit()
+		return pe, true, nil
+	}
+
 	if opath {
 		node := res.node
 		if node == nil {
-			return nil, syscall.ENOENT
+			return nil, false, syscall.ENOENT
 		}
 		if effFlag&syscall.O_DIRECTORY != 0 && !node.isDir {
-			return nil, syscall.ENOTDIR
+			return nil, false, syscall.ENOTDIR
 		}
 		nodeDentry := dstMaterializeOpenDentryLocked(res, node)
 		return &dstFile{
@@ -72,24 +113,24 @@ func dstBuildVFSOpenBackendLocked(disk *dstFSDisk, displayPath, causalName strin
 			path:      displayPath,
 			opath:     true,
 			openFlags: effFlag & (dstOPath | syscall.O_DIRECTORY | syscall.O_NOFOLLOW),
-		}, nil
+		}, false, nil
 	}
 
 	if !inRoot && effFlag&O_CREATE != 0 && res.lastNorm && res.trailingSlash {
-		return nil, syscall.EISDIR
+		return nil, false, syscall.EISDIR
 	}
 	parentDentry, base, node := res.parentDentry, res.base, res.node
 	targetMnt := res.mnt
 	if node != nil {
 		if openErr := dstCheckExistingOpenLocked(node, targetMnt, effFlag); openErr != nil {
-			return nil, openErr
+			return nil, false, openErr
 		}
 	} else {
 		if effFlag&O_CREATE == 0 || (inRoot && res.trailingSlash) {
-			return nil, syscall.ENOENT
+			return nil, false, syscall.ENOENT
 		}
 		if errno := res.parentMnt.checkWriteLocked(); errno != 0 {
-			return nil, errno
+			return nil, false, errno
 		}
 		targetMnt = res.parentMnt
 		sb := disk.rootSB
@@ -98,14 +139,14 @@ func dstBuildVFSOpenBackendLocked(disk *dstFSDisk, displayPath, causalName strin
 		}
 		sb.recordCapDepLocked(false)
 		if parentDentry.isDeadLocked() {
-			return nil, syscall.ENOENT
+			return nil, false, syscall.ENOENT
 		}
 		if errno := parentDentry.node.checkPermLocked(dstPermWrite | dstPermExec); errno != 0 {
-			return nil, errno
+			return nil, false, errno
 		}
 		if sb.diskFullForCreate(0) {
 			dstRecordCausalCaller(dstCausalFSENOSPC, dstFSOpCreate, 0, 0, 0, 0, causalName)
-			return nil, syscall.ENOSPC
+			return nil, false, syscall.ENOSPC
 		}
 		node = dstFSNewNodeWithSB(disk, sb, 0, perm)
 		parent := parentDentry.node
@@ -114,12 +155,46 @@ func dstBuildVFSOpenBackendLocked(disk *dstFSDisk, displayPath, causalName strin
 	}
 
 	if effFlag&syscall.O_DIRECT != 0 && !node.isRegular() {
-		return nil, syscall.EINVAL
+		return nil, false, syscall.EINVAL
+	}
+
+	if node.isNamedPipe() {
+		if node.fifo == nil {
+			var host uint32
+			if disk != nil {
+				host = disk.host
+			}
+			node.fifo = &dstPipe{
+				epoch: dstFSEpoch(),
+				host:  host,
+				node:  node,
+				gen:   make(chan struct{}),
+			}
+		}
+		nodeDentry := dstMaterializeOpenDentryLocked(res, node)
+		rawAcc := effFlag & 0x3
+		pe := &dstPipeEnd{
+			p:         node.fifo,
+			mnt:       targetMnt,
+			dentry:    nodeDentry,
+			canRead:   rawAcc == O_RDONLY || rawAcc == O_RDWR,
+			canWrite:  rawAcc == O_WRONLY || rawAcc == O_RDWR,
+			openFlags: effFlag,
+			app:       effFlag&O_APPEND != 0,
+			nonblock:  effFlag&syscall.O_NONBLOCK != 0,
+			noatime:   effFlag&syscall.O_NOATIME != 0,
+		}
+		dstKernelSectionEnter()
+		host, proc := dstFSCurrentNode()
+		_ = dstInitOpenBackendLocked(pe, host, proc)
+		dstBindReservedProcFD(vfd, pe)
+		dstKernelSectionExit()
+		return pe, true, nil
 	}
 
 	if effFlag&O_TRUNC != 0 && node.isRegular() {
 		node.sb.recordCapDepLocked(true)
-		_ = node.truncateLocked(0) // size == 0 never exceeds dstSMaxBytes
+		_ = node.truncateLocked(0)
 	}
 
 	nodeDentry := dstMaterializeOpenDentryLocked(res, node)
@@ -142,12 +217,51 @@ func dstBuildVFSOpenBackendLocked(disk *dstFSDisk, displayPath, causalName strin
 		osync:     osync,
 		odsync:    odsync,
 		openFlags: effFlag,
-	}, nil
+	}, false, nil
+}
+
+// dstCompletePreparedOpenFile finishes an os.OpenFile or (*os.Root).OpenFile
+// call after dstPrepareOpenBackendLocked succeeds, consuming dstFS.mu before
+// any blocking FIFO rendezvous and matching stock Go newFile(kindOpenFile).
+func dstCompletePreparedOpenFile(vfd int, desc dstOpenDesc, needsPipeRendezvous bool, displayPath string, effFlag int) (*File, error) {
+	if !needsPipeRendezvous {
+		f := dstCommitOpenFileLocked(vfd, desc, displayPath)
+		dstFS.mu.Unlock()
+		return f, nil
+	}
+	dstFS.mu.Unlock()
+	pe := desc.(*dstPipeEnd)
+	if err := dstFinishPipeOpen(pe, effFlag); err != nil {
+		return nil, err
+	}
+	dstKernelSectionEnter()
+	defer dstKernelSectionExit()
+	clearNB := effFlag&syscall.O_NONBLOCK == 0
+	if clearNB {
+		pe.p.mu.Lock()
+		pe.nonblock = true
+		pe.p.mu.Unlock()
+	}
+	name := dstCloneKernelString(displayPath)
+	host, proc := dstFSCurrentNode()
+	f := &File{&file{name: name}}
+	state := dstRegisterFileState(f.file, dstFileState{
+		backend:           pe,
+		name:              name,
+		epoch:             pe.p.epoch,
+		openerHost:        host,
+		openerProc:        proc,
+		primaryFD:         vfd,
+		pollable:          true,
+		clearNonblockOnFd: clearNB,
+	})
+	dstCommitReservedDesc(vfd, pe, state)
+	return f, nil
 }
 
 // dstInitOpenBackendLocked attaches epoch, cloned kernel strings, inode/mount
 // open references, and per-run open-file registry tracking to d. Caller holds
-// dstFS.mu and an active kernel section.
+// dstFS.mu (for VFS/proc handles) and an active kernel section.
 func dstInitOpenBackendLocked(d dstOpenDesc, host, proc uint32) uint64 {
 	epoch := dstFSEpoch()
 	switch b := d.(type) {
@@ -161,13 +275,23 @@ func dstInitOpenBackendLocked(d dstOpenDesc, host, proc uint32) uint64 {
 			}
 		}
 		b.mnt.addOpenRefLocked(b.mntWriter)
+	case *dstPipeEnd:
+		if b.p.node != nil {
+			b.p.node.openFiles++
+		}
+		if b.mnt != nil {
+			b.mnt.addOpenRefLocked(false)
+		}
 	case *dstProcFile:
 		b.epoch = epoch
 		b.name = dstCloneKernelString(b.name)
 		b.mnt.addOpenRefLocked(false)
 	}
 	seq := dstRegisterOpenFile(d, host, proc)
-	if b, ok := d.(*dstFile); ok {
+	switch b := d.(type) {
+	case *dstFile:
+		b.openSeq = seq
+	case *dstPipeEnd:
 		b.openSeq = seq
 	}
 	return epoch
@@ -302,13 +426,23 @@ func dstDoSysOpenat(dirfd int, useCwd, inVirtRange bool, path string, rawFlag in
 			if !ok {
 				return -1, syscall.EBADF, true
 			}
-			if pf, isProc := entry.backend.(*dstProcFile); isProc {
-				dstCoarseRecord(uintptr(unsafe.Pointer(pf)), false)
-				if !pf.isDir {
+			switch b := entry.backend.(type) {
+			case *dstProcFile:
+				dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
+				if !b.isDir {
 					return -1, syscall.ENOTDIR, true
 				}
-				dirProc = pf
-			} else {
+				dirProc = b
+			case *dstPipeEnd:
+				dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
+				b.p.mu.Lock()
+				cerr := b.checkMountConnectedLocked()
+				b.p.mu.Unlock()
+				if cerr != 0 {
+					return -1, cerr, true
+				}
+				return -1, syscall.ENOTDIR, true
+			default:
 				dirFile = entry.backend.(*dstFile)
 				dstCoarseRecord(uintptr(unsafe.Pointer(dirFile)), false)
 			}
@@ -362,7 +496,6 @@ func dstDoSysOpenat(dirfd int, useCwd, inVirtRange bool, path string, rawFlag in
 	if !locked {
 		return -1, ferr, true
 	}
-	defer dstFS.mu.Unlock()
 
 	res, err := dstNameiLocked(path, dstNameiReq{
 		disk:        disk,
@@ -373,31 +506,34 @@ func dstDoSysOpenat(dirfd int, useCwd, inVirtRange bool, path string, rawFlag in
 		resolve:     resFlags,
 	})
 	if err != nil {
+		dstFS.mu.Unlock()
 		return -1, err.(syscall.Errno), true
 	}
 
-	var backend dstOpenDesc
-	if res.procAbs != "" {
-		pf, procErr := dstProcBuildOpenBackendLocked(disk, path, res, effFlag, false)
-		if procErr != nil {
-			if errno, ok := procErr.(syscall.Errno); ok {
-				return -1, errno, true
-			}
-			return 0, 0, false
+	backend, needsPipeRendezvous, openErr := dstPrepareOpenBackendLocked(disk, path, path, res, effFlag, perm, opath, false, vfd)
+	if openErr != nil {
+		dstFS.mu.Unlock()
+		if errno, ok := openErr.(syscall.Errno); ok {
+			return -1, errno, true
 		}
-		backend = pf
-	} else {
-		tf, openErr := dstBuildVFSOpenBackendLocked(disk, path, path, res, effFlag, perm, opath, false)
-		if openErr != nil {
-			if errno, ok := openErr.(syscall.Errno); ok {
-				return -1, errno, true
-			}
-			return 0, 0, false
-		}
-		backend = tf
+		return 0, 0, false
 	}
 
-	dstCommitOpenFDLocked(vfd, backend)
+	if !needsPipeRendezvous {
+		dstCommitOpenFDLocked(vfd, backend)
+		dstFS.mu.Unlock()
+		committed = true
+		return vfd, 0, true
+	}
+
+	dstFS.mu.Unlock()
+	pe := backend.(*dstPipeEnd)
+	if rErr := dstFinishPipeOpen(pe, effFlag); rErr != nil {
+		return -1, dstFDErr(rErr), true
+	}
+	dstKernelSectionEnter()
+	dstCommitReservedDesc(vfd, pe, nil)
+	dstKernelSectionExit()
 	committed = true
 	return vfd, 0, true
 }

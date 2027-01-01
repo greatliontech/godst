@@ -1151,7 +1151,7 @@ func TestDSTXattrFencesAndSpecialNodeFailClosed(t *testing.T) {
 			_ = f.Close()
 		}
 
-		// 2. S_IFIFO open enforces O_EXCL (EEXIST), O_DIRECTORY (ENOTDIR), and DAC (EACCES), then fails closed!
+		// 2. S_IFIFO open enforces O_EXCL (EEXIST), O_DIRECTORY (ENOTDIR), DAC (EACCES), ENXIO, and stream I/O.
 		if _, err := os.OpenFile("/tmp/fifo", os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600); !errors.Is(err, syscall.EEXIST) {
 			t.Fatalf("OpenFile(fifo, O_EXCL) = %v, want EEXIST", err)
 		}
@@ -1161,12 +1161,26 @@ func TestDSTXattrFencesAndSpecialNodeFailClosed(t *testing.T) {
 		if _, err := os.OpenFile("/tmp/fifo000", os.O_RDONLY, 0); !errors.Is(err, syscall.EACCES) {
 			t.Fatalf("OpenFile(fifo000, O_RDONLY) = %v, want EACCES", err)
 		}
-		if _, err := os.OpenFile("/tmp/fifo", os.O_RDONLY|syscall.O_NONBLOCK, 0); !errors.Is(err, os.DSTErrUnsupportedFS) {
-			t.Fatalf("OpenFile(fifo, O_RDONLY) = %v, want DSTErrUnsupportedFS", err)
+		if _, err := os.OpenFile("/tmp/fifo", os.O_WRONLY|syscall.O_NONBLOCK, 0); !errors.Is(err, syscall.ENXIO) {
+			t.Fatalf("OpenFile(fifo, O_WRONLY|O_NONBLOCK) = %v, want ENXIO", err)
 		}
-		if _, err := r.OpenFile("fifo", os.O_RDONLY|syscall.O_NONBLOCK, 0); !errors.Is(err, os.DSTErrUnsupportedFS) {
-			t.Fatalf("Root.OpenFile(fifo, O_RDONLY) = %v, want DSTErrUnsupportedFS", err)
+		fifoR, err := os.OpenFile("/tmp/fifo", os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			t.Fatalf("OpenFile(fifo, O_RDONLY|O_NONBLOCK): %v", err)
 		}
+		fifoW, err := r.OpenFile("fifo", os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatalf("Root.OpenFile(fifo, O_WRONLY): %v", err)
+		}
+		if _, err := fifoW.Write([]byte("hi")); err != nil {
+			t.Fatalf("fifoW.Write: %v", err)
+		}
+		var fifoBuf [2]byte
+		if n, err := fifoR.Read(fifoBuf[:]); err != nil || n != 2 || string(fifoBuf[:]) != "hi" {
+			t.Fatalf("fifoR.Read = (%d, %q, %v), want (2, \"hi\", nil)", n, fifoBuf[:n], err)
+		}
+		_ = fifoW.Close()
+		_ = fifoR.Close()
 
 		if err := r.Close(); err != nil {
 			t.Fatalf("Root.Close: %v", err)

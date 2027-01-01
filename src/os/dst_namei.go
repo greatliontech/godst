@@ -149,6 +149,7 @@ type dstNameiRes struct {
 	mnt                *dstVFSMount
 	node               *dstFSNode
 	nodeDentry         *dstFSDentry
+	anonPipe           *dstPipe      // non-nil when magic link jumped to an anonymous pipe
 	procAbs            string        // non-empty when dstLookupAllowProc resolved inside procfs or nsfs
 	procEntry          *dstProcEntry // resolved entry when procAbs != "" (nil only on missing slashed LAST_NORM O_CREAT/mknod)
 	trailingSlash      bool
@@ -616,6 +617,48 @@ func dstNameiLocked(name string, req dstNameiReq) (dstNameiRes, error) {
 							mnt:                targetMnt,
 							node:               targetNode,
 							nodeDentry:         outDentry(targetDentry),
+							trailingSlash:      endsInSlash,
+							lastNorm:           false,
+							touchedDiskSymlink: touchedDiskSymlink,
+						}, nil
+					case *dstPipeEnd:
+						if target.p.node != nil {
+							targetMnt, targetDentry, targetNode := target.mnt, target.dentry, target.p.node
+							if noXdev && targetMnt != startMnt {
+								return failAt(targetMnt, false, syscall.EXDEV)
+							}
+							if !noMounts {
+								if errno := checkConnected(targetMnt, last && mountpointLookup); errno != 0 {
+									return failAt(targetMnt, false, errno)
+								}
+								targetMnt.touchLookupLocked(keepExpiry)
+							}
+							if !last || endsInSlash {
+								return failAt(targetMnt, false, syscall.ENOTDIR)
+							}
+							baseName := "/"
+							if targetDentry != nil {
+								baseName = targetDentry.name
+							}
+							return dstNameiRes{
+								base:               baseName,
+								mnt:                targetMnt,
+								node:               targetNode,
+								nodeDentry:         outDentry(targetDentry),
+								trailingSlash:      endsInSlash,
+								lastNorm:           false,
+								touchedDiskSymlink: touchedDiskSymlink,
+							}, nil
+						}
+						if noXdev {
+							return failAt(cur.mnt, true, syscall.EXDEV)
+						}
+						if !last || endsInSlash {
+							return failAt(cur.mnt, true, syscall.ENOTDIR)
+						}
+						return dstNameiRes{
+							mnt:                cur.mnt,
+							anonPipe:           target.p,
 							trailingSlash:      endsInSlash,
 							lastNorm:           false,
 							touchedDiskSymlink: touchedDiskSymlink,

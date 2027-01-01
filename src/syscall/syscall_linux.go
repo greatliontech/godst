@@ -71,6 +71,12 @@ func RawSyscall6(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2 uintptr, err Errn
 			if r1, r2, err, handled := dstTryClockGettime(trap, a1, a2); handled {
 				return r1, r2, err
 			}
+			if r1, err, handled := dstRawNbDispatch(trap, a1, a2); handled {
+				if err != 0 {
+					return ^uintptr(0), 0, err
+				}
+				return r1, 0, 0
+			}
 			if dstSyscallHostClose(trap, a1) {
 				// A bubble goroutine closing a real (non-virtual) fd: never
 				// dispatched to the kernel, EBADF (see dstSyscallHostClose) — a

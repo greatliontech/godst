@@ -35,28 +35,29 @@ or power-loss page tear.
   partitions, and connection resets.
 - **Crash-faithful VFS, mounts, virtual FDs, `mmap` & process isolation:** Per-host 4 KiB
   page-cache VFS (`os`, `os.Root`) modeling owner `rwx` permissions, `Chown*`, populated
-  `*syscall.Stat_t`, symlinks, `xattrs`, `MKNOD`/`MKNODAT` metadata nodes, and per-`(host, boot)`
-  mount trees supporting `tmpfs`, `MS_BIND`/`MS_REC`, `MS_REMOUNT`, and `/proc/self/mountinfo`.
-  Processes own isolated virtual FD tables in `[2^30, 2^30+2^20)` over refcounted open file
-  descriptions supporting `OPENAT`/`OPENAT2`/`O_PATH`, `os.NewFile`, `(*os.File).Fd()`,
-  `SyscallConn()`, `DUP*`, `fcntl`, and `/proc/self/fd`, alongside `MAP_SHARED` file and
-  `MAP_PRIVATE | MAP_ANON` anonymous `mmap` (`PROT_NONE`, `MADV_DONTNEED`), `flock` and OFD locks,
-  shared `futex`, per-`(host, boot)` PID spaces, and deterministic STW GC with bubble-owned
-  finalizer/`AddCleanup` drain. Storage faults cover power-loss tears (`CrashHost` + `CrashTear`),
-  `fsyncgate` drops, `ENOSPC` quotas, and platter bit-rot.
+  `*syscall.Stat_t`, symlinks, `xattrs`, `MKNOD`/`MKNODAT` special nodes with named FIFO
+  (`S_IFIFO`) stream I/O, and per-`(host, boot)` mount trees supporting `tmpfs`, `MS_BIND`/`MS_REC`,
+  `MS_REMOUNT`, and `/proc/self/mountinfo`. Processes own isolated virtual FD tables in
+  `[2^30, 2^30+2^20)` over refcounted open descriptions across VFS files, `/proc` handles,
+  anonymous pipes (`os.Pipe`, `syscall.Pipe`, `syscall.Pipe2`), and named FIFOs, supporting
+  `OPENAT`/`OPENAT2`/`O_PATH`, `os.NewFile`, `(*os.File).Fd()`, `SyscallConn()`, `DUP*`, `fcntl`,
+  and `/proc/self/fd`, alongside `MAP_SHARED` file and `MAP_PRIVATE | MAP_ANON` anonymous `mmap`
+  (`PROT_NONE`, `MADV_DONTNEED`), `flock` and OFD locks, shared `futex`, per-`(host, boot)` PID
+  spaces, and deterministic STW GC with bubble-owned finalizer/`AddCleanup` drain. Storage faults
+  cover power-loss tears (`CrashHost` + `CrashTear`), `fsyncgate` drops, `ENOSPC` quotas, and
+  platter bit-rot.
 - **Systematic schedule exploration (DPOR + `-race`):** Random and `PCT` strategies plus
   compiler-assisted shared-memory-access preemption driving stateless **Dynamic Partial-Order
   Reduction (`DPOR`)** from `ExploreTest` discovery to pinned `Replay`, paired with Go's `-race`
   detector as a happens-before data-race oracle.
 - **Fail-closed interception fences & Linux conformance:** Unmodeled host escapes fail closed
   deterministically inside simulation bubbles. Error-returning calls such as `os/exec`,
-  `os.StartProcess`, `syscall.ForkExec`, `os.Executable`, `(*os.File).SyscallConn()` on simulated
-  pipes or `InheritFile` capabilities, and non-`O_PATH` `os.OpenFile` on `S_IFIFO` nodes return
-  `"unsupported under deterministic simulation"` errors, and raw host-fd `close` returns `EBADF`.
-  Errorless or raw trap surfaces panic loudly, including `cgo`, `os/signal`, `(*os.File).Fd()` on
-  simulated pipes or `InheritFile` capabilities, ungranted host `*os.File` I/O, and unmodeled raw
-  `syscall` traps. Meanwhile, `testing/simulation/conformance` continuously diffs modeled pipes,
-  TCP, UDP, `os` VFS, and `os.Root` against the real Linux kernel.
+  `os.StartProcess`, `syscall.ForkExec`, `os.Executable`, and `(*os.File).SyscallConn()` on
+  `InheritFile` capabilities return `"unsupported under deterministic simulation"` errors, and raw
+  host-fd `close` returns `EBADF`. Errorless or raw trap surfaces panic loudly, including `cgo`,
+  `os/signal`, `(*os.File).Fd()` on `InheritFile` capabilities, ungranted host `*os.File` I/O, and
+  unmodeled raw `syscall` traps. Meanwhile, `testing/simulation/conformance` continuously diffs
+  modeled pipes, named FIFOs, TCP, UDP, `os` VFS, and `os.Root` against the real Linux kernel.
 
 ## Build Modes
 

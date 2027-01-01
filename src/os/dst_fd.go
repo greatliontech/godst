@@ -132,6 +132,9 @@ func dstSetDup3Hook(func(oldfd, newfd, flags int) (fd int, err syscall.Errno, ha
 //go:linkname dstSetFcntlHook syscall.dstSetFcntlHook
 func dstSetFcntlHook(func(fd, cmd, arg int) (val int, err syscall.Errno, handled bool))
 
+//go:linkname dstSetPipe2Hook syscall.dstSetPipe2Hook
+func dstSetPipe2Hook(func(flags int) (rfd, wfd int, err syscall.Errno, handled bool))
+
 func init() {
 	dstSetReadHook(dstFDRead)
 	dstSetWriteHook(dstFDWrite)
@@ -166,6 +169,7 @@ func init() {
 	dstSetDup2Hook(dstSysDup2)
 	dstSetDup3Hook(dstSysDup3)
 	dstSetFcntlHook(dstSysFcntl)
+	dstSetPipe2Hook(dstSysPipe2)
 }
 
 type dstFDEntry struct {
@@ -287,39 +291,54 @@ func dstAllocSlotLocked(tbl *dstProcFDTable, minFD int, slot *dstFDSlot) (int, s
 }
 
 func dstDescAddOpenRefLocked(desc dstOpenDesc) {
-	if b, ok := desc.(*dstFile); ok {
+	switch b := desc.(type) {
+	case *dstFile:
 		b.openRefs++
-		return
-	}
-	pf := desc.(*dstProcFile)
-	pf.openRefs++
-	if pf.fdDirProc != 0 {
-		dstNoteSlotObserved(pf.fdDirProc)
+	case *dstPipeEnd:
+		b.openRefs++
+	case *dstProcFile:
+		b.openRefs++
+		if b.fdDirProc != 0 {
+			dstNoteSlotObserved(b.fdDirProc)
+		}
 	}
 }
 
 func dstDescDropOpenRefLocked(desc dstOpenDesc) bool {
-	if b, ok := desc.(*dstFile); ok {
+	switch b := desc.(type) {
+	case *dstFile:
 		b.openRefs--
 		return b.openRefs == 0
+	case *dstPipeEnd:
+		b.openRefs--
+		return b.openRefs == 0
+	default:
+		pf := desc.(*dstProcFile)
+		pf.openRefs--
+		return pf.openRefs == 0
 	}
-	pf := desc.(*dstProcFile)
-	pf.openRefs--
-	return pf.openRefs == 0
 }
 
 func dstDescOpenRefsLocked(desc dstOpenDesc) int {
-	if b, ok := desc.(*dstFile); ok {
+	switch b := desc.(type) {
+	case *dstFile:
 		return b.openRefs
+	case *dstPipeEnd:
+		return b.openRefs
+	default:
+		return desc.(*dstProcFile).openRefs
 	}
-	return desc.(*dstProcFile).openRefs
 }
 
 func dstDescIsOPath(desc dstOpenDesc) bool {
-	if b, ok := desc.(*dstFile); ok {
+	switch b := desc.(type) {
+	case *dstFile:
 		return b.opath
+	case *dstPipeEnd:
+		return b.opath
+	default:
+		return desc.(*dstProcFile).opath
 	}
-	return desc.(*dstProcFile).opath
 }
 
 // dstProcFDFull reports whether the calling process's existing virtual FD table
@@ -368,14 +387,30 @@ func dstReserveProcFD(cloexec bool) (int, syscall.Errno) {
 	return vfd, 0
 }
 
-func dstAbortReservedProcFD(vfd int) {
+func dstBindReservedProcFD(vfd int, desc dstOpenDesc) {
 	host, proc := dstFSCurrentNode()
 	key := dstFDKey{epoch: dstFSEpoch(), host: host, proc: proc}
-	var aborted bool
 	dstFDRegistry.mu.Lock()
 	if dstFDCurrentEpochLocked() {
 		if tbl := dstFDRegistry.procs[key]; tbl != nil {
 			if slot := tbl.slots[vfd]; slot != nil && slot.reserved {
+				slot.desc = desc
+			}
+		}
+	}
+	dstFDRegistry.mu.Unlock()
+}
+
+func dstAbortReservedProcFD(vfd int) {
+	host, proc := dstFSCurrentNode()
+	key := dstFDKey{epoch: dstFSEpoch(), host: host, proc: proc}
+	var aborted bool
+	var boundDesc dstOpenDesc
+	dstFDRegistry.mu.Lock()
+	if dstFDCurrentEpochLocked() {
+		if tbl := dstFDRegistry.procs[key]; tbl != nil {
+			if slot := tbl.slots[vfd]; slot != nil && slot.reserved {
+				boundDesc = slot.desc
 				delete(tbl.slots, vfd)
 				aborted = true
 				if vfd < tbl.lowestFree {
@@ -391,6 +426,9 @@ func dstAbortReservedProcFD(vfd int) {
 	if aborted && dstFSActive() {
 		dstCoarseRecord(dstCoarseFDIDFor(host, proc, vfd), true)
 		dstCoarseRecord(dstCoarseProcFDTableIDFor(host, proc), true)
+	}
+	if boundDesc != nil {
+		dstFinalizeDescClose(boundDesc)
 	}
 }
 
@@ -567,6 +605,9 @@ func dstFinishClosedFDOps(ops []dstClosedFDOp, finalizes []dstOpenDesc) {
 		dstCoarseRecord(dstCoarseProcFDTableIDFor(op.host, op.proc), true)
 		if op.desc != nil {
 			dstPreCloseStep(op.desc, true)
+			if pe, ok := op.desc.(*dstPipeEnd); ok && !slices.Contains(finalizes, op.desc) {
+				pe.wakeHandleClose()
+			}
 		}
 	}
 	for _, desc := range finalizes {
@@ -588,6 +629,28 @@ func (s *dstFileState) closedErr() error {
 	dstFDRegistry.mu.Unlock()
 	if closed {
 		return poll.ErrFileClosing
+	}
+	return nil
+}
+
+func (s *dstFileState) pipeHandleErr() error {
+	if s == nil {
+		return nil
+	}
+	active := dstFSActive()
+	epoch := dstFSEpoch()
+	dstFDRegistry.mu.Lock()
+	closed := s.closeCalled || s.rawInvalidated
+	if closed && active && s.epoch == epoch {
+		dstKernelRaceAcquire(unsafe.Pointer(&s.closeSync))
+	}
+	stale := !closed && (!active || s.epoch == 0 || s.epoch != epoch)
+	dstFDRegistry.mu.Unlock()
+	if closed {
+		return poll.ErrFileClosing
+	}
+	if stale {
+		return dstErrUnsupportedFS
 	}
 	return nil
 }
@@ -658,6 +721,10 @@ func dstFD(file *file) int {
 		if active && state.epoch == epoch {
 			dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
 		}
+	case *dstPipeEnd:
+		if active && state.epoch == epoch {
+			dstCoarseDep(uintptr(unsafe.Pointer(b)), false)
+		}
 	case *dstBadFDFile:
 		if active && state.epoch == epoch {
 			dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
@@ -681,6 +748,11 @@ func dstFD(file *file) int {
 	host, proc := dstFSCurrentNode()
 	dstFDRegistry.mu.Lock()
 	vfd, minted, errno := dstResolveStateFDLocked(state, host, proc)
+	var clearNB bool
+	if errno == 0 && state.clearNonblockOnFd {
+		state.clearNonblockOnFd = false
+		clearNB = true
+	}
 	dstFDRegistry.mu.Unlock()
 	if errno != 0 {
 		if errno == syscall.EMFILE && active {
@@ -688,6 +760,16 @@ func dstFD(file *file) int {
 		}
 		runtime.KeepAlive(file)
 		return -1
+	}
+	if clearNB {
+		if pe, ok := state.backend.(*dstPipeEnd); ok {
+			pe.p.mu.Lock()
+			pe.nonblock = false
+			pe.p.mu.Unlock()
+			if active && state.epoch == epoch {
+				dstCoarseRecord(uintptr(unsafe.Pointer(pe)), true)
+			}
+		}
 	}
 	dstCoarseRecord(dstCoarseFDIDFor(host, proc, vfd), minted)
 	if minted {
@@ -775,8 +857,12 @@ func dstReleaseProcFDs(proc uint32) {
 			slices.Sort(fds)
 			for _, fd := range fds {
 				if slot := tbl.slots[fd]; slot != nil && slot.reserved {
+					bound := slot.desc
 					delete(tbl.slots, fd)
-					ops = append(ops, dstClosedFDOp{host: key.host, proc: proc, fd: fd})
+					ops = append(ops, dstClosedFDOp{host: key.host, proc: proc, fd: fd, desc: bound})
+					if bound != nil {
+						finalizes = append(finalizes, bound)
+					}
 					continue
 				}
 				dstCloseSlotAndCollectLocked(key.host, proc, tbl, fd, true, false, &ops, &finalizes)
@@ -897,6 +983,8 @@ func dstDropClosedNode(backend dstOpenDesc) bool {
 	switch b := backend.(type) {
 	case *dstFile:
 		return b.releaseResources(false)
+	case *dstPipeEnd:
+		return b.releaseResources(false)
 	case *dstProcFile:
 		b.dropClosedMount()
 	}
@@ -906,6 +994,8 @@ func dstDropClosedNode(backend dstOpenDesc) bool {
 func dstDropClosedNodeForce(backend dstOpenDesc) {
 	switch b := backend.(type) {
 	case *dstFile:
+		b.releaseResources(true)
+	case *dstPipeEnd:
 		b.releaseResources(true)
 	case *dstProcFile:
 		b.dropClosedMount()
@@ -1180,19 +1270,27 @@ func dstCloseBadFDState(state *dstFileState) (err error, finalized bool) {
 }
 
 func dstDescIsAppend(desc dstOpenDesc) bool {
-	if b, ok := desc.(*dstFile); ok {
+	switch b := desc.(type) {
+	case *dstFile:
 		dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
 		b.mu.Lock()
 		app := b.app
 		b.mu.Unlock()
 		return app
+	case *dstPipeEnd:
+		dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
+		b.p.mu.Lock()
+		app := b.app
+		b.p.mu.Unlock()
+		return app
+	default:
+		pf := desc.(*dstProcFile)
+		dstCoarseRecord(uintptr(unsafe.Pointer(pf)), false)
+		pf.mu.Lock()
+		app := pf.app
+		pf.mu.Unlock()
+		return app
 	}
-	pf := desc.(*dstProcFile)
-	dstCoarseRecord(uintptr(unsafe.Pointer(pf)), false)
-	pf.mu.Lock()
-	app := pf.app
-	pf.mu.Unlock()
-	return app
 }
 
 func dstNewFileFromFD(fdi int, name string) (*File, bool) {
@@ -1243,6 +1341,14 @@ func dstNewFileFromFD(fdi int, name string) (*File, bool) {
 				dstCoarseRecord(dstCoarseFDIDFor(host, proc, fdi), true)
 				dstCoarseRecord(dstCoarseProcFDTableIDFor(host, proc), true)
 			}
+			if pe, ok := adopted.(*dstPipeEnd); ok {
+				pe.p.mu.Lock()
+				pollable := !pe.opath && pe.nonblock
+				pe.p.mu.Unlock()
+				if pollable {
+					state.pollable = true
+				}
+			}
 			f.appendMode = dstDescIsAppend(adopted)
 			return f, true
 		}
@@ -1281,6 +1387,11 @@ func dstSyscallConn(f *File) (syscall.RawConn, bool, error) {
 	switch state.backend.(type) {
 	case *dstFile, *dstProcFile, *dstBadFDFile:
 		return &dstRawConn{file: f}, true, nil
+	case *dstPipeEnd:
+		if state.pipeHandleErr() == dstErrUnsupportedFS {
+			return nil, true, f.wrapErr("syscallconn", dstErrUnsupportedFS)
+		}
+		return &dstRawConn{file: f}, true, nil
 	default:
 		return nil, true, f.wrapErr("syscallconn", dstErrUnsupportedFS)
 	}
@@ -1291,11 +1402,17 @@ func dstPinRawConn(file *file) (uintptr, error) {
 	if state == nil {
 		return 0, poll.ErrFileClosing
 	}
+	var isPipe bool
 	switch b := state.backend.(type) {
 	case *dstFile:
 		b.coarseHandleOnly(false)
 	case *dstProcFile:
 		b.coarseDep(false)
+	case *dstPipeEnd:
+		isPipe = true
+		if dstFSActive() && dstInSimBubble() {
+			dstCoarseDep(uintptr(unsafe.Pointer(b)), false)
+		}
 	case *dstBadFDFile:
 		b.coarseDep(false)
 	default:
@@ -1307,11 +1424,15 @@ func dstPinRawConn(file *file) (uintptr, error) {
 	active := dstFSActive()
 	epoch := dstFSEpoch()
 	if state.invalidLocked(active, epoch) {
-		if (state.closeCalled || state.rawInvalidated) && active && state.epoch == epoch {
+		closed := state.closeCalled || state.rawInvalidated
+		if closed && active && state.epoch == epoch {
 			dstKernelRaceAcquire(unsafe.Pointer(&state.closeSync))
 		}
 		dstFDRegistry.mu.Unlock()
 		runtime.KeepAlive(file)
+		if isPipe && !closed {
+			return 0, dstErrUnsupportedFS
+		}
 		return 0, poll.ErrFileClosing
 	}
 	key := dstFDKey{epoch: epoch, host: host, proc: proc}
@@ -1400,12 +1521,32 @@ func (c *dstRawConn) Control(fn func(uintptr)) error {
 	return nil
 }
 
-func (c *dstRawConn) Read(fn func(uintptr) bool) error {
+func (c *dstRawConn) rw(fn func(uintptr) bool, read bool) error {
 	rawFD, err := dstPinRawConn(c.file.file)
 	if err != nil {
 		return err
 	}
 	defer dstUnpinRawConn(c.file.file)
+	state := dstFileStateOf(c.file.file)
+	if state != nil && state.pollable {
+		if pe, ok := state.backend.(*dstPipeEnd); ok {
+			for {
+				ioGen, prepErr := pe.rawPrepareForState(state, read)
+				if prepErr != nil {
+					runtime.KeepAlive(c.file)
+					return prepErr
+				}
+				if fn(rawFD) {
+					runtime.KeepAlive(c.file)
+					return nil
+				}
+				if waitErr := pe.rawWaitIOGenForState(state, read, ioGen); waitErr != nil {
+					runtime.KeepAlive(c.file)
+					return waitErr
+				}
+			}
+		}
+	}
 	ok := fn(rawFD)
 	runtime.KeepAlive(c.file)
 	if ok {
@@ -1414,18 +1555,12 @@ func (c *dstRawConn) Read(fn func(uintptr) bool) error {
 	return dstErrWaitUnsupported
 }
 
+func (c *dstRawConn) Read(fn func(uintptr) bool) error {
+	return c.rw(fn, true)
+}
+
 func (c *dstRawConn) Write(fn func(uintptr) bool) error {
-	rawFD, err := dstPinRawConn(c.file.file)
-	if err != nil {
-		return err
-	}
-	defer dstUnpinRawConn(c.file.file)
-	ok := fn(rawFD)
-	runtime.KeepAlive(c.file)
-	if ok {
-		return nil
-	}
-	return dstErrWaitUnsupported
+	return c.rw(fn, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1577,6 +1712,30 @@ func dstDescGetStatusFlags(desc dstOpenDesc) int {
 		}
 		return fl
 	}
+	if b, ok := desc.(*dstPipeEnd); ok {
+		dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
+		b.p.mu.Lock()
+		opath := b.opath
+		openFlags := b.openFlags
+		app := b.app
+		nonblock := b.nonblock
+		noatime := b.noatime
+		b.p.mu.Unlock()
+		if opath {
+			return dstOPath | (openFlags & (syscall.O_DIRECTORY | syscall.O_NOFOLLOW))
+		}
+		fl := openFlags & keptMask
+		if app {
+			fl |= syscall.O_APPEND
+		}
+		if nonblock {
+			fl |= syscall.O_NONBLOCK
+		}
+		if noatime {
+			fl |= syscall.O_NOATIME
+		}
+		return fl
+	}
 	b := desc.(*dstProcFile)
 	dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
 	b.mu.Lock()
@@ -1623,6 +1782,23 @@ func dstDescSetStatusFlags(desc dstOpenDesc, arg int) (syscall.Errno, bool) {
 		b.nonblock = nonblock
 		b.noatime = noatime
 		b.direct = direct
+		return 0, true
+	}
+	if b, ok := desc.(*dstPipeEnd); ok {
+		dstCoarseRecord(uintptr(unsafe.Pointer(b)), true)
+		if err := b.enter(); err != nil {
+			return dstFDErr(err), true
+		}
+		defer b.p.mu.Unlock()
+		if cerr := b.checkMountConnectedLocked(); cerr != 0 {
+			return cerr, true
+		}
+		if direct {
+			return syscall.EINVAL, true
+		}
+		b.app = app
+		b.nonblock = nonblock
+		b.noatime = noatime
 		return 0, true
 	}
 	b := desc.(*dstProcFile)
@@ -1742,52 +1918,66 @@ func dstFDCountResult(n int, err error) (int, syscall.Errno, bool) {
 }
 
 func dstFDZeroRead(entry dstFDEntry, op uint8) syscall.Errno {
-	if f, ok := entry.backend.(*dstFile); ok {
-		f.coarseRecordAfterDep(false, false)
-		f.diskDelay()
-		if err := f.enter(); err != nil {
+	switch b := entry.backend.(type) {
+	case *dstFile:
+		b.coarseRecordAfterDep(false, false)
+		b.diskDelay()
+		if err := b.enter(); err != nil {
 			return dstFDErr(err)
 		}
-		defer f.leave()
-		if !f.rd {
+		defer b.leave()
+		if !b.rd {
 			return syscall.EBADF
 		}
-		if f.node.isDir {
+		if b.node.isDir {
 			return syscall.EISDIR
 		}
-		if f.node.isDevice() {
+		if b.node.isDevice() {
 			return 0
 		}
-		if err := f.diskEIOOp(op); err != nil {
+		if err := b.diskEIOOp(op); err != nil {
 			return dstFDErr(err)
 		}
 		return 0
+	case *dstPipeEnd:
+		if op == dstFSOpPread {
+			return syscall.ESPIPE
+		}
+		return b.zeroIO(false)
+	default:
+		_, err := entry.backend.(*dstProcFile).readForState(nil, nil, true)
+		return dstFDErr(err)
 	}
-	_, err := entry.backend.(*dstProcFile).readForState(nil, nil, true)
-	return dstFDErr(err)
 }
 
 func dstFDZeroWrite(entry dstFDEntry, op uint8) syscall.Errno {
-	if f, ok := entry.backend.(*dstFile); ok {
-		f.coarseRecordAfterDep(false, false)
-		f.diskDelay()
-		if err := f.enter(); err != nil {
+	switch b := entry.backend.(type) {
+	case *dstFile:
+		b.coarseRecordAfterDep(false, false)
+		b.diskDelay()
+		if err := b.enter(); err != nil {
 			return dstFDErr(err)
 		}
-		defer f.leave()
-		if !f.wr {
+		defer b.leave()
+		if !b.wr {
 			return syscall.EBADF
 		}
-		if f.node.isDevice() {
+		if b.node.isDevice() {
 			return 0
 		}
-		if err := f.diskEIOOp(op); err != nil {
+		if err := b.diskEIOOp(op); err != nil {
 			return dstFDErr(err)
 		}
 		return 0
+	case *dstPipeEnd:
+		if op == dstFSOpPwrite {
+			return syscall.ESPIPE
+		}
+		return b.zeroIO(true)
+	default:
+		_, err := entry.backend.(*dstProcFile).writeForState(nil, true)
+		return dstFDErr(err)
 	}
-	_, err := entry.backend.(*dstProcFile).writeForState(nil, true)
-	return dstFDErr(err)
 }
 
 func dstFDRead(fd int, p []byte) (int, syscall.Errno, bool) {
@@ -1801,12 +1991,17 @@ func dstFDRead(fd int, p []byte) (int, syscall.Errno, bool) {
 		}
 		return 0, 0, true
 	}
-	if f, ok := entry.backend.(*dstFile); ok {
-		read, err := f.readForState(nil, p, true)
+	switch b := entry.backend.(type) {
+	case *dstFile:
+		read, err := b.readForState(nil, p, true)
+		return dstFDCountResult(read, err)
+	case *dstPipeEnd:
+		read, err := b.readForState(nil, p, true)
+		return dstFDCountResult(read, err)
+	default:
+		read, err := entry.backend.(*dstProcFile).readForState(nil, p, true)
 		return dstFDCountResult(read, err)
 	}
-	read, err := entry.backend.(*dstProcFile).readForState(nil, p, true)
-	return dstFDCountResult(read, err)
 }
 
 func dstFDWrite(fd int, p []byte) (int, syscall.Errno, bool) {
@@ -1820,12 +2015,17 @@ func dstFDWrite(fd int, p []byte) (int, syscall.Errno, bool) {
 		}
 		return 0, 0, true
 	}
-	if f, ok := entry.backend.(*dstFile); ok {
-		written, err := f.writeForState(nil, p, false, true)
+	switch b := entry.backend.(type) {
+	case *dstFile:
+		written, err := b.writeForState(nil, p, false, true)
+		return dstFDCountResult(written, err)
+	case *dstPipeEnd:
+		written, err := b.writeForState(nil, p, true)
+		return dstFDCountResult(written, err)
+	default:
+		written, err := entry.backend.(*dstProcFile).writeForState(nil, true)
 		return dstFDCountResult(written, err)
 	}
-	written, err := entry.backend.(*dstProcFile).writeForState(nil, true)
-	return dstFDCountResult(written, err)
 }
 
 func dstFDPread(fd int, p []byte, off int64) (int, syscall.Errno, bool) {
@@ -1845,12 +2045,17 @@ func dstFDPread(fd int, p []byte, off int64) (int, syscall.Errno, bool) {
 		}
 		return 0, 0, true
 	}
-	if f, ok := entry.backend.(*dstFile); ok {
-		read, err := f.preadForState(nil, p, off, true)
+	switch b := entry.backend.(type) {
+	case *dstFile:
+		read, err := b.preadForState(nil, p, off, true)
+		return dstFDCountResult(read, err)
+	case *dstPipeEnd:
+		read, err := b.preadForState(nil, off, true)
+		return dstFDCountResult(read, err)
+	default:
+		read, err := entry.backend.(*dstProcFile).preadForState(nil, p, off, true)
 		return dstFDCountResult(read, err)
 	}
-	read, err := entry.backend.(*dstProcFile).preadForState(nil, p, off, true)
-	return dstFDCountResult(read, err)
 }
 
 func dstFDPwrite(fd int, p []byte, off int64) (int, syscall.Errno, bool) {
@@ -1870,12 +2075,17 @@ func dstFDPwrite(fd int, p []byte, off int64) (int, syscall.Errno, bool) {
 		}
 		return 0, 0, true
 	}
-	if f, ok := entry.backend.(*dstFile); ok {
-		written, err := f.pwriteForState(nil, p, off, true)
+	switch b := entry.backend.(type) {
+	case *dstFile:
+		written, err := b.pwriteForState(nil, p, off, true)
+		return dstFDCountResult(written, err)
+	case *dstPipeEnd:
+		written, err := b.pwriteForState(nil, off, true)
+		return dstFDCountResult(written, err)
+	default:
+		written, err := entry.backend.(*dstProcFile).pwriteForState(nil, off, true)
 		return dstFDCountResult(written, err)
 	}
-	written, err := entry.backend.(*dstProcFile).pwriteForState(nil, off, true)
-	return dstFDCountResult(written, err)
 }
 
 func dstFDSeek(fd int, off int64, whence int) (int64, syscall.Errno, bool) {
@@ -1885,9 +2095,12 @@ func dstFDSeek(fd int, off int64, whence int) (int64, syscall.Errno, bool) {
 	}
 	var newOff int64
 	var err error
-	if f, ok := entry.backend.(*dstFile); ok {
-		newOff, err = f.seekForState(nil, off, whence, true)
-	} else {
+	switch b := entry.backend.(type) {
+	case *dstFile:
+		newOff, err = b.seekForState(nil, off, whence, true)
+	case *dstPipeEnd:
+		newOff, err = b.seekForState(nil, true)
+	default:
 		newOff, err = entry.backend.(*dstProcFile).seekForState(nil, off, whence, true)
 	}
 	if errno := dstFDErr(err); errno != 0 {
@@ -1901,10 +2114,14 @@ func dstFDFsync(fd int) (syscall.Errno, bool) {
 	if !handled || errno != 0 {
 		return errno, handled
 	}
-	if f, ok := entry.backend.(*dstFile); ok {
-		return dstFDErr(f.syncForState(nil, true)), true
+	switch b := entry.backend.(type) {
+	case *dstFile:
+		return dstFDErr(b.syncForState(nil, true)), true
+	case *dstPipeEnd:
+		return dstFDErr(b.syncForState(nil, true)), true
+	default:
+		return dstFDErr(entry.backend.(*dstProcFile).syncForState(nil, true)), true
 	}
-	return dstFDErr(entry.backend.(*dstProcFile).syncForState(nil, true)), true
 }
 
 func dstFDFdatasync(fd int) (syscall.Errno, bool) {
@@ -1912,10 +2129,14 @@ func dstFDFdatasync(fd int) (syscall.Errno, bool) {
 	if !handled || errno != 0 {
 		return errno, handled
 	}
-	if file, ok := entry.backend.(*dstFile); ok {
-		return dstFDErr(file.datasyncOp(true)), true
+	switch b := entry.backend.(type) {
+	case *dstFile:
+		return dstFDErr(b.datasyncOp(true)), true
+	case *dstPipeEnd:
+		return dstFDErr(b.syncForState(nil, true)), true
+	default:
+		return dstFDErr(entry.backend.(*dstProcFile).syncForState(nil, true)), true
 	}
-	return dstFDErr(entry.backend.(*dstProcFile).syncForState(nil, true)), true
 }
 
 func dstFDClose(fd int) (syscall.Errno, bool) {
@@ -1960,8 +2181,29 @@ func dstFDFallocate(fd int, mode int, off, length int64) (syscall.Errno, bool) {
 	if !handled || errno != 0 {
 		return errno, handled
 	}
-	f, ok := entry.backend.(*dstFile)
-	if !ok {
+	switch b := entry.backend.(type) {
+	case *dstFile:
+		return dstFDErr(b.fallocateOp(mode, off, length, true)), true
+	case *dstPipeEnd:
+		b.coarseStateStep(nil, false, true)
+		if err := b.enter(); err != nil {
+			return dstFDErr(err), true
+		}
+		defer b.p.mu.Unlock()
+		if cerr := b.checkMountConnectedLocked(); cerr != 0 {
+			return cerr, true
+		}
+		if off < 0 || length <= 0 {
+			return syscall.EINVAL, true
+		}
+		if mode&^dstFallocSupportedMask != 0 {
+			return syscall.EOPNOTSUPP, true
+		}
+		if !b.canWrite {
+			return syscall.EBADF, true
+		}
+		return syscall.ESPIPE, true
+	default:
 		if off < 0 || length <= 0 {
 			return syscall.EINVAL, true
 		}
@@ -1970,7 +2212,6 @@ func dstFDFallocate(fd int, mode int, off, length int64) (syscall.Errno, bool) {
 		}
 		return syscall.EBADF, true
 	}
-	return dstFDErr(f.fallocateOp(mode, off, length, true)), true
 }
 
 func dstRenameat2(oldpath, newpath string, flags int) (syscall.Errno, bool) {

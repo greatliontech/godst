@@ -256,13 +256,22 @@ func dstOpenRoot(name string) (*Root, bool, error) {
 	dstCoarsePathDep(name, false)
 	dstDiskDelayPath(name)
 	dstFS.mu.Lock()
-	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	wrap := func(e error) (*Root, bool, error) { return nil, true, &PathError{Op: "open", Path: name, Err: e} }
 	res, errno := dstFSNameiHereLocked(name, true)
 	if errno != nil {
+		dstFS.mu.Unlock()
 		return wrap(errno)
 	}
+	if res.anonPipe != nil {
+		ap := res.anonPipe
+		dstFS.mu.Unlock()
+		if ap.readMode()&dstPermRead != dstPermRead {
+			return wrap(syscall.EACCES)
+		}
+		return wrap(dstErrNotADirectory)
+	}
+	defer dstFS.mu.Unlock()
 	node, nodeDentry := res.node, res.nodeDentry
 	if node == nil {
 		return wrap(syscall.ENOENT)
@@ -557,12 +566,13 @@ func dstRootOpenFile(root *Root, name string, flag int, perm FileMode) (*File, e
 
 	dstRootDelayPathFlags(r, name, lookupFlags&(dstLookupNoFollow|dstLookupDoInRootPreflight|dstLookupPreflightEMFILE))
 	dstFS.mu.Lock()
-	defer dstFS.mu.Unlock()
 	res, errno := dstRootNameiLocked(r, name, lookupFlags)
 	if errno != nil {
+		dstFS.mu.Unlock()
 		return wrap(errno)
 	}
 	if terminalFail {
+		defer dstFS.mu.Unlock()
 		if res.trailingSlash && res.procAbs == "" && res.node == nil {
 			return wrap(syscall.ENOENT)
 		}
@@ -575,21 +585,15 @@ func dstRootOpenFile(root *Root, name string, flag int, perm FileMode) (*File, e
 		return wrap(syscall.EMFILE)
 	}
 	displayPath := joinPath(root.Name(), name)
-	if res.procAbs != "" {
-		pf, procErr := dstProcBuildOpenBackendLocked(r.disk, displayPath, res, effFlag, true)
-		if procErr != nil {
-			return wrap(procErr)
-		}
-		f := dstCommitOpenFileLocked(vfd, pf, displayPath)
-		committed = true
-		f.inRoot = true
-		return f, nil
-	}
-	d, openErr := dstBuildVFSOpenBackendLocked(r.disk, displayPath, name, res, effFlag, perm, opath, true)
+	d, needsPipeRendezvous, openErr := dstPrepareOpenBackendLocked(r.disk, displayPath, name, res, effFlag, perm, opath, true, vfd)
 	if openErr != nil {
+		dstFS.mu.Unlock()
 		return wrap(openErr)
 	}
-	f := dstCommitOpenFileLocked(vfd, d, displayPath)
+	f, completeErr := dstCompletePreparedOpenFile(vfd, d, needsPipeRendezvous, displayPath, effFlag)
+	if completeErr != nil {
+		return wrap(completeErr)
+	}
 	committed = true
 	f.inRoot = true
 	return f, nil

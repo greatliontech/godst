@@ -53,7 +53,7 @@ func dstChown(op, name string, uid, gid int) (bool, error) { return false, nil }
 
 func dstChtimes(name string, atime, mtime time.Time) (bool, error) { return false, nil }
 
-func dstNewPipe() (*File, *File, bool) { return nil, nil, false }
+func dstNewPipe() (*File, *File, error, bool) { return nil, nil, nil, false }
 
 func dstFD(file *file) int { return -1 }
 

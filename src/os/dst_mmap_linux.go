@@ -204,6 +204,23 @@ func dstFDMmap(fd int, offset int64, length int, prot int, flags int) ([]byte, s
 		return nil, syscall.EACCES, true
 	}
 	writable := prot&syscall.PROT_WRITE != 0
+	if pe, isPipe := entry.backend.(*dstPipeEnd); isPipe {
+		if flags != syscall.MAP_SHARED && flags != syscall.MAP_PRIVATE {
+			return nil, syscall.EINVAL, true
+		}
+		pe.coarseStateStep(nil, false, true)
+		if err := pe.enter(); err != nil {
+			return nil, dstFDErr(err), true
+		}
+		defer pe.p.mu.Unlock()
+		if cerr := pe.checkMountConnectedLocked(); cerr != 0 {
+			return nil, cerr, true
+		}
+		if !pe.canRead || (flags == syscall.MAP_SHARED && writable && !pe.canWrite) {
+			return nil, syscall.EACCES, true
+		}
+		return nil, syscall.ENODEV, true
+	}
 	if flags != syscall.MAP_SHARED {
 		return nil, syscall.EINVAL, true
 	}

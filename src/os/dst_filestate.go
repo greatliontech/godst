@@ -167,18 +167,22 @@ func dstStateSlot(idx int) int { return -2 - idx }
 type dstOpenDesc any
 
 type dstFileState struct {
-	backend        dstOpenDesc
-	name           string
-	epoch          uint64
-	openerHost     uint32
-	openerProc     uint32
-	primaryFD      int            // -1 when non-virtual-FD or unbound, guarded by dstFDRegistry.mu
-	auxFDs         map[uint32]int // cross-proc Fd() slots on openerHost, guarded by dstFDRegistry.mu
-	closeCalled    bool           // (*os.File).Close() called, guarded by dstFDRegistry.mu
-	rawInvalidated bool           // primaryFD closed or overwritten via raw FD or teardown, guarded by dstFDRegistry.mu
-	badFinalized   bool           // deferred *dstBadFDFile close Sync emitted, guarded by dstFDRegistry.mu
-	rawRefs        int            // active RawConn callbacks across all procs, guarded by dstFDRegistry.mu
-	closeSync      uint64         // guarded by dstFDRegistry.mu
+	backend           dstOpenDesc
+	name              string
+	epoch             uint64
+	openerHost        uint32
+	openerProc        uint32
+	primaryFD         int            // -1 when non-virtual-FD or unbound, guarded by dstFDRegistry.mu
+	auxFDs            map[uint32]int // cross-proc Fd() slots on openerHost, guarded by dstFDRegistry.mu
+	closeCalled       bool           // (*os.File).Close() called, guarded by dstFDRegistry.mu
+	rawInvalidated    bool           // primaryFD closed or overwritten via raw FD or teardown, guarded by dstFDRegistry.mu
+	badFinalized      bool           // deferred *dstBadFDFile close Sync emitted, guarded by dstFDRegistry.mu
+	rawRefs           int            // active RawConn callbacks across all procs, guarded by dstFDRegistry.mu
+	pollable          bool           // handle registered with virtual poller for deadlines and EAGAIN waits
+	clearNonblockOnFd bool           // (*os.File).Fd() clears O_NONBLOCK on shared open description, guarded by dstFDRegistry.mu
+	rd                time.Time      // per-handle read deadline, guarded by pe.p.mu for *dstPipeEnd
+	wd                time.Time      // per-handle write deadline, guarded by pe.p.mu for *dstPipeEnd
+	closeSync         uint64         // guarded by dstFDRegistry.mu
 }
 
 var _ dstFileBackend = (*dstFileState)(nil)
@@ -281,6 +285,8 @@ func (s *dstFileState) read(b []byte) (int, error) {
 		return d.readForState(s, b, false)
 	case *dstProcFile:
 		return d.readForState(s, b, false)
+	case *dstPipeEnd:
+		return d.readForState(s, b, false)
 	default:
 		return s.backend.(dstFileBackend).read(b)
 	}
@@ -292,6 +298,8 @@ func (s *dstFileState) pread(b []byte, off int64) (int, error) {
 		return d.preadForState(s, b, off, false)
 	case *dstProcFile:
 		return d.preadForState(s, b, off, false)
+	case *dstPipeEnd:
+		return d.preadForState(s, off, false)
 	default:
 		return s.backend.(dstFileBackend).pread(b, off)
 	}
@@ -303,6 +311,8 @@ func (s *dstFileState) write(b []byte) (int, error) {
 		return d.writeForState(s, b, true, false)
 	case *dstProcFile:
 		return d.writeForState(s, false)
+	case *dstPipeEnd:
+		return d.writeForState(s, b, false)
 	default:
 		return s.backend.(dstFileBackend).write(b)
 	}
@@ -313,6 +323,8 @@ func (s *dstFileState) pwrite(b []byte, off int64) (int, error) {
 	case *dstFile:
 		return d.pwriteForState(s, b, off, false)
 	case *dstProcFile:
+		return d.pwriteForState(s, off, false)
+	case *dstPipeEnd:
 		return d.pwriteForState(s, off, false)
 	default:
 		return s.backend.(dstFileBackend).pwrite(b, off)
@@ -325,6 +337,8 @@ func (s *dstFileState) seek(offset int64, whence int) (int64, error) {
 		return d.seekForState(s, offset, whence, false)
 	case *dstProcFile:
 		return d.seekForState(s, offset, whence, false)
+	case *dstPipeEnd:
+		return d.seekForState(s, false)
 	default:
 		return s.backend.(dstFileBackend).seek(offset, whence)
 	}
@@ -335,6 +349,8 @@ func (s *dstFileState) truncate(size int64) error {
 	case *dstFile:
 		return d.truncateForState(s, size)
 	case *dstProcFile:
+		return d.truncateForState(s, size)
+	case *dstPipeEnd:
 		return d.truncateForState(s, size)
 	default:
 		return s.backend.(dstFileBackend).truncate(size)
@@ -347,6 +363,8 @@ func (s *dstFileState) sync() error {
 		return d.syncForState(s, false)
 	case *dstProcFile:
 		return d.syncForState(s, false)
+	case *dstPipeEnd:
+		return d.syncForState(s, false)
 	default:
 		return s.backend.(dstFileBackend).sync()
 	}
@@ -357,6 +375,8 @@ func (s *dstFileState) chdirHandle() error {
 	case *dstFile:
 		return d.chdirForState(s)
 	case *dstProcFile:
+		return d.chdirForState(s)
+	case *dstPipeEnd:
 		return d.chdirForState(s)
 	default:
 		return s.backend.(dstFileBackend).chdirHandle()
@@ -369,6 +389,8 @@ func (s *dstFileState) stat() (FileInfo, error) {
 		return d.statForState(s, false)
 	case *dstProcFile:
 		return d.statForState(s, false)
+	case *dstPipeEnd:
+		return d.statForState(s, false)
 	default:
 		return s.backend.(dstFileBackend).stat()
 	}
@@ -380,6 +402,8 @@ func (s *dstFileState) readdir(n int, mode readdirMode, inRoot bool) ([]string, 
 		return d.readdirForState(s, n, mode, inRoot)
 	case *dstProcFile:
 		return d.readdirForState(s, n, mode, inRoot)
+	case *dstPipeEnd:
+		return d.readdirForState(s)
 	default:
 		return s.backend.(dstFileBackend).readdir(n, mode, inRoot)
 	}
@@ -390,6 +414,8 @@ func (s *dstFileState) chmodHandle(mode FileMode) error {
 	case *dstFile:
 		return d.chmodForState(s, mode)
 	case *dstProcFile:
+		return d.chmodForState(s, mode)
+	case *dstPipeEnd:
 		return d.chmodForState(s, mode)
 	default:
 		return s.backend.(dstFileBackend).chmodHandle(mode)
@@ -402,6 +428,8 @@ func (s *dstFileState) chownHandle(uid, gid int) error {
 		return d.chownForState(s, uid, gid)
 	case *dstProcFile:
 		return d.chownForState(s, uid, gid)
+	case *dstPipeEnd:
+		return d.chownForState(s, uid, gid)
 	default:
 		return s.backend.(dstFileBackend).chownHandle(uid, gid)
 	}
@@ -412,6 +440,8 @@ func (s *dstFileState) setDeadline(rd, wd bool, t time.Time) error {
 	case *dstFile:
 		return d.setDeadlineForState(s, rd, wd, t)
 	case *dstProcFile:
+		return d.setDeadlineForState(s, rd, wd, t)
+	case *dstPipeEnd:
 		return d.setDeadlineForState(s, rd, wd, t)
 	default:
 		return s.backend.(dstFileBackend).setDeadline(rd, wd, t)

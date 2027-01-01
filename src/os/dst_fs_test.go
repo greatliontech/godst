@@ -299,8 +299,13 @@ func TestDSTFSCopyAndIdentity(t *testing.T) {
 		if pr, pw, err := os.Pipe(); err != nil {
 			t.Fatalf("Pipe = %v, want simulated pair", err)
 		} else {
-			if _, err := pr.SyscallConn(); !isDSTUnsupportedFS(err) {
-				t.Fatalf("Pipe SyscallConn = %v, want unsupported", err)
+			if prc, err := pr.SyscallConn(); err != nil {
+				t.Fatalf("Pipe SyscallConn = %v, want nil", err)
+			} else {
+				var pipeRawFD uintptr
+				if cerr := prc.Control(func(fd uintptr) { pipeRawFD = fd }); cerr != nil || int(pipeRawFD) < 1<<30 {
+					t.Fatalf("Pipe SyscallConn.Control = (%d, %v), want virtual descriptor", pipeRawFD, cerr)
+				}
 			}
 			pr.Close()
 			pw.Close()

@@ -190,30 +190,64 @@ func dstNodeRemovexattrLocked(node *dstFSNode, mnt *dstVFSMount, name string) sy
 	return 0
 }
 
-func dstEnterXattrFD(fd int, nodeWrite bool) (f *dstFile, procUID uint32, procMode FileMode, isProc bool, errno syscall.Errno, handled bool) {
+func dstEnterXattrFD(fd int, nodeWrite bool) (node *dstFSNode, mnt *dstVFSMount, leave func(), procUID uint32, procMode FileMode, isRegOrDir, isPseudo bool, errno syscall.Errno, handled bool) {
 	entry, handled, errno := dstFDLookup(fd)
 	if !handled || errno != 0 {
-		return nil, 0, 0, false, errno, handled
+		return nil, nil, nil, 0, 0, false, false, errno, handled
 	}
-	if tf, ok := entry.backend.(*dstFile); ok {
-		tf.coarseRecordAfterDep(false, nodeWrite)
-		tf.diskDelay()
-		if err := tf.enter(); err != nil {
-			return nil, 0, 0, false, dstFDErr(err), true
+	switch b := entry.backend.(type) {
+	case *dstFile:
+		b.coarseRecordAfterDep(false, nodeWrite)
+		b.diskDelay()
+		if err := b.enter(); err != nil {
+			return nil, nil, nil, 0, 0, false, false, dstFDErr(err), true
 		}
-		return tf, 0, 0, false, 0, true
-	}
-	pf := entry.backend.(*dstProcFile)
-	pf.coarseStep(false, true)
-	pf.mu.Lock()
-	if !pf.liveLocked() {
-		pf.acquireCloseSyncLocked()
+		return b.node, b.mnt, b.leave, 0, 0, false, false, 0, true
+	case *dstPipeEnd:
+		b.coarseStateStep(nil, false, true)
+		if b.p.node == nil {
+			if err := b.enter(); err != nil {
+				return nil, nil, nil, 0, 0, false, false, dstFDErr(err), true
+			}
+			dstKernelRaceAcquire(unsafe.Pointer(&b.p.metaSync))
+			mode := b.p.mode
+			b.p.mu.Unlock()
+			return nil, nil, nil, dstSimUID, mode, false, true, 0, true
+		}
+		if dstFSActive() {
+			dstCoarseNodeRecord(b.p.node, nodeWrite)
+		}
+		b.diskDelay()
+		if err := b.enter(); err != nil {
+			return nil, nil, nil, 0, 0, false, false, dstFDErr(err), true
+		}
+		dstFS.mu.Lock()
+		if cerr := b.mnt.checkConnectedLocked(false); cerr != 0 {
+			dstFS.mu.Unlock()
+			b.p.mu.Unlock()
+			return nil, nil, nil, 0, 0, false, false, cerr, true
+		}
+		return b.p.node, b.mnt, func() {
+			dstFS.mu.Unlock()
+			b.p.mu.Unlock()
+		}, 0, 0, false, false, 0, true
+	default:
+		pf := entry.backend.(*dstProcFile)
+		pf.coarseStep(false, true)
+		pf.mu.Lock()
+		if !pf.liveLocked() {
+			pf.acquireCloseSyncLocked()
+			pf.mu.Unlock()
+			return nil, nil, nil, 0, 0, false, false, syscall.EBADF, true
+		}
+		uid, mode := pf.permModeLocked()
 		pf.mu.Unlock()
-		return nil, 0, 0, false, syscall.EBADF, true
+		return nil, nil, nil, uid, mode, true, true, 0, true
 	}
-	procUID, mode := pf.permModeLocked()
-	pf.mu.Unlock()
-	return nil, procUID, mode, true, 0, true
+}
+
+func dstAnonPipeXattrAccess(ap *dstPipe, wantWrite bool, name string) syscall.Errno {
+	return dstXattrCheckAccess(false, true, false, false, dstSimUID, ap.readMode(), wantWrite, name)
 }
 
 func dstSetxattr(path, name string, val []byte, flags int, nofollow bool) (syscall.Errno, bool) {
@@ -224,12 +258,18 @@ func dstSetxattr(path, name string, val []byte, flags int, nofollow bool) (sysca
 	dstCoarsePathDep(path, true)
 	dstDiskDelayPathFlags(path, lookupFlags&dstLookupNoFollow)
 	dstFS.mu.Lock()
-	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	res, err := dstFSNameiHereFlagsLocked(path, lookupFlags)
 	if err != nil {
+		dstFS.mu.Unlock()
 		return err.(syscall.Errno), true
 	}
+	if res.anonPipe != nil {
+		ap := res.anonPipe
+		dstFS.mu.Unlock()
+		return dstAnonPipeXattrAccess(ap, true, name), true
+	}
+	defer dstFS.mu.Unlock()
 	if res.procAbs != "" {
 		isRegOrDir, imm, deadTask, uid, mode := dstProcXattrTargetRes(res, false)
 		return dstXattrCheckAccess(isRegOrDir, true, imm, deadTask, uid, mode, true, name), true
@@ -241,15 +281,15 @@ func dstSetxattr(path, name string, val []byte, flags int, nofollow bool) (sysca
 }
 
 func dstFsetxattr(fd int, name string, val []byte, flags int) (syscall.Errno, bool) {
-	f, procUID, procMode, isProc, errno, handled := dstEnterXattrFD(fd, true)
+	node, mnt, leave, procUID, procMode, isRegOrDir, isPseudo, errno, handled := dstEnterXattrFD(fd, true)
 	if !handled || errno != 0 {
 		return errno, handled
 	}
-	if isProc {
-		return dstXattrCheckAccess(true, true, false, false, procUID, procMode, true, name), true
+	if isPseudo {
+		return dstXattrCheckAccess(isRegOrDir, true, false, false, procUID, procMode, true, name), true
 	}
-	defer f.leave()
-	return dstNodeSetxattrLocked(f.node, f.mnt, name, val, flags), true
+	defer leave()
+	return dstNodeSetxattrLocked(node, mnt, name, val, flags), true
 }
 
 func dstGetxattr(path, name string, nofollow bool) ([]byte, syscall.Errno, bool) {
@@ -260,12 +300,18 @@ func dstGetxattr(path, name string, nofollow bool) ([]byte, syscall.Errno, bool)
 	dstCoarsePathDep(path, false)
 	dstDiskDelayPathFlags(path, lookupFlags&dstLookupNoFollow)
 	dstFS.mu.Lock()
-	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	res, err := dstFSNameiHereFlagsLocked(path, lookupFlags)
 	if err != nil {
+		dstFS.mu.Unlock()
 		return nil, err.(syscall.Errno), true
 	}
+	if res.anonPipe != nil {
+		ap := res.anonPipe
+		dstFS.mu.Unlock()
+		return nil, dstAnonPipeXattrAccess(ap, false, name), true
+	}
+	defer dstFS.mu.Unlock()
 	if res.procAbs != "" {
 		checkPerm := !stringslite.HasPrefix(name, "security.") && !stringslite.HasPrefix(name, "system.") && !stringslite.HasPrefix(name, "trusted.")
 		isRegOrDir, imm, deadTask, uid, mode := dstProcXattrTargetRes(res, checkPerm)
@@ -279,15 +325,15 @@ func dstGetxattr(path, name string, nofollow bool) ([]byte, syscall.Errno, bool)
 }
 
 func dstFgetxattr(fd int, name string) ([]byte, syscall.Errno, bool) {
-	f, procUID, procMode, isProc, errno, handled := dstEnterXattrFD(fd, false)
+	node, _, leave, procUID, procMode, isRegOrDir, isPseudo, errno, handled := dstEnterXattrFD(fd, false)
 	if !handled || errno != 0 {
 		return nil, errno, handled
 	}
-	if isProc {
-		return nil, dstXattrCheckAccess(true, true, false, false, procUID, procMode, false, name), true
+	if isPseudo {
+		return nil, dstXattrCheckAccess(isRegOrDir, true, false, false, procUID, procMode, false, name), true
 	}
-	defer f.leave()
-	val, xerr := dstNodeGetxattrLocked(f.node, name)
+	defer leave()
+	val, xerr := dstNodeGetxattrLocked(node, name)
 	return val, xerr, true
 }
 
@@ -305,7 +351,7 @@ func dstListxattr(path string, nofollow bool) ([]byte, syscall.Errno, bool) {
 	if err != nil {
 		return nil, err.(syscall.Errno), true
 	}
-	if res.procAbs != "" {
+	if res.procAbs != "" || res.anonPipe != nil {
 		return nil, 0, true
 	}
 	if res.node == nil {
@@ -315,15 +361,15 @@ func dstListxattr(path string, nofollow bool) ([]byte, syscall.Errno, bool) {
 }
 
 func dstFlistxattr(fd int) ([]byte, syscall.Errno, bool) {
-	f, _, _, isProc, errno, handled := dstEnterXattrFD(fd, false)
+	node, _, leave, _, _, _, isPseudo, errno, handled := dstEnterXattrFD(fd, false)
 	if !handled || errno != 0 {
 		return nil, errno, handled
 	}
-	if isProc {
+	if isPseudo {
 		return nil, 0, true
 	}
-	defer f.leave()
-	return dstNodeListxattrLocked(f.node), 0, true
+	defer leave()
+	return dstNodeListxattrLocked(node), 0, true
 }
 
 func dstRemovexattr(path, name string, nofollow bool) (syscall.Errno, bool) {
@@ -334,12 +380,18 @@ func dstRemovexattr(path, name string, nofollow bool) (syscall.Errno, bool) {
 	dstCoarsePathDep(path, true)
 	dstDiskDelayPathFlags(path, lookupFlags&dstLookupNoFollow)
 	dstFS.mu.Lock()
-	defer dstFS.mu.Unlock()
 	dstFSRoll()
 	res, err := dstFSNameiHereFlagsLocked(path, lookupFlags)
 	if err != nil {
+		dstFS.mu.Unlock()
 		return err.(syscall.Errno), true
 	}
+	if res.anonPipe != nil {
+		ap := res.anonPipe
+		dstFS.mu.Unlock()
+		return dstAnonPipeXattrAccess(ap, true, name), true
+	}
+	defer dstFS.mu.Unlock()
 	if res.procAbs != "" {
 		isRegOrDir, imm, deadTask, uid, mode := dstProcXattrTargetRes(res, false)
 		return dstXattrCheckAccess(isRegOrDir, true, imm, deadTask, uid, mode, true, name), true
@@ -351,15 +403,15 @@ func dstRemovexattr(path, name string, nofollow bool) (syscall.Errno, bool) {
 }
 
 func dstFremovexattr(fd int, name string) (syscall.Errno, bool) {
-	f, procUID, procMode, isProc, errno, handled := dstEnterXattrFD(fd, true)
+	node, mnt, leave, procUID, procMode, isRegOrDir, isPseudo, errno, handled := dstEnterXattrFD(fd, true)
 	if !handled || errno != 0 {
 		return errno, handled
 	}
-	if isProc {
-		return dstXattrCheckAccess(true, true, false, false, procUID, procMode, true, name), true
+	if isPseudo {
+		return dstXattrCheckAccess(isRegOrDir, true, false, false, procUID, procMode, true, name), true
 	}
-	defer f.leave()
-	return dstNodeRemovexattrLocked(f.node, f.mnt, name), true
+	defer leave()
+	return dstNodeRemovexattrLocked(node, mnt, name), true
 }
 
 // dstProbeDirFDStart snapshots an already-looked-up virtual dirfd handle's
@@ -466,13 +518,23 @@ func dstSysMknodat(dirfd int, useCwd, inVirtRange bool, path string, pathErr sys
 			if !ok {
 				return syscall.EBADF, true
 			}
-			if pf, isProc := entry.backend.(*dstProcFile); isProc {
-				dstCoarseRecord(uintptr(unsafe.Pointer(pf)), false)
-				if !pf.isDir {
+			switch b := entry.backend.(type) {
+			case *dstProcFile:
+				dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
+				if !b.isDir {
 					return syscall.ENOTDIR, true
 				}
-				dirProc = pf
-			} else {
+				dirProc = b
+			case *dstPipeEnd:
+				dstCoarseRecord(uintptr(unsafe.Pointer(b)), false)
+				b.p.mu.Lock()
+				cerr := b.checkMountConnectedLocked()
+				b.p.mu.Unlock()
+				if cerr != 0 {
+					return cerr, true
+				}
+				return syscall.ENOTDIR, true
+			default:
 				dirFile = entry.backend.(*dstFile)
 				dstCoarseRecord(uintptr(unsafe.Pointer(dirFile)), false)
 			}

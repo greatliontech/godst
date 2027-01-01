@@ -26,7 +26,7 @@ func dstFDOFDFlock(fd int, cmd int, lk *syscall.Flock_t) (syscall.Errno, bool) {
 	if !handled || errno != 0 {
 		return errno, handled
 	}
-	file, ok := entry.backend.(*dstFile)
+	desc, ok := entry.backend.(dstLockableDesc)
 	if !ok {
 		if lk == nil {
 			return syscall.EFAULT, true
@@ -40,89 +40,64 @@ func dstFDOFDFlock(fd int, cmd int, lk *syscall.Flock_t) (syscall.Errno, bool) {
 		return syscall.EINVAL, true
 	}
 
-	// Coarse DPOR dependency: OFD byte-range locks coordinate cross-process
-	// reader/writer ownership. F_OFD_GETLK reads node lock state (commuting with
-	// other GETLK calls while racing SETLK/SETLKW); SETLK/SETLKW mutate it.
-	if dstFSActive() {
-		file.mu.Lock()
-		peekNode := file.node
-		peekLive := !file.closed && file.epoch == dstFSEpoch()
-		file.mu.Unlock()
-		dstCoarseRecord(uintptr(unsafe.Pointer(file)), false)
-		if peekLive && peekNode != nil {
-			dstCoarseRecord(uintptr(unsafe.Pointer(peekNode)), cmd != dstFcntlOFDGetlk)
-		}
-	}
+	desc.coarseLockDep(cmd != dstFcntlOFDGetlk)
 
-	// Snapshot the caller's Flock_t outside KernelMutex so TSan/DPOR observe
-	// caller memory accesses normally, then validate in Linux fs/locks.c order:
-	// flock_to_posix_lock (whence, range, type) -> l_pid != 0 -> check_fmode_for_setlk.
 	req := *lk
-	if err := file.enter(); err != nil {
+	_, ofd, canRead, canWrite, seekCur, seekEnd, err := desc.enterLock()
+	if err != nil {
 		return dstFDErr(err), true
-	}
-	node := file.node
-	if node == nil {
-		file.leave()
-		return syscall.EBADF, true
 	}
 	var base int64
 	switch req.Whence {
 	case 0: // SEEK_SET
 		base = 0
 	case 1: // SEEK_CUR
-		if node.isDir {
-			base = int64(file.dirpos)
-		} else {
-			base = file.off
-		}
+		base = seekCur
 	case 2: // SEEK_END
-		base = int64(len(node.data))
+		base = seekEnd
 	default:
-		file.leave()
+		desc.leaveLock()
 		return syscall.EINVAL, true
 	}
 	start, end, rerr := dstResolveOFDRange(base, req.Start, req.Len)
 	if rerr != 0 {
-		file.leave()
+		desc.leaveLock()
 		return rerr, true
 	}
 	switch req.Type {
 	case syscall.F_RDLCK, syscall.F_WRLCK, syscall.F_UNLCK:
 	default:
-		file.leave()
+		desc.leaveLock()
 		return syscall.EINVAL, true
 	}
 	if req.Pid != 0 {
-		file.leave()
+		desc.leaveLock()
 		return syscall.EINVAL, true
 	}
 	if cmd != dstFcntlOFDGetlk {
-		if req.Type == syscall.F_RDLCK && !file.rd {
-			file.leave()
+		if req.Type == syscall.F_RDLCK && !canRead {
+			desc.leaveLock()
 			return syscall.EBADF, true
 		}
-		if req.Type == syscall.F_WRLCK && !file.wr {
-			file.leave()
+		if req.Type == syscall.F_WRLCK && !canWrite {
+			desc.leaveLock()
 			return syscall.EBADF, true
 		}
 	}
 
-	openSeq := file.openSeq
+	openSeq := desc.openSeqVal()
 	exclusive := req.Type == syscall.F_WRLCK
 
 	if cmd == dstFcntlOFDGetlk {
 		var c dstOFDLock
 		var found bool
 		if req.Type == syscall.F_UNLCK {
-			// Linux >= 6.6 posix_test_locks_conflict: F_UNLCK in F_OFD_GETLK
-			// inspects overlapping locks held by the SAME open file description.
-			c, found = node.ofd.firstOwnOverlap(file, start, end)
+			c, found = ofd.firstOwnOverlap(desc, start, end)
 		} else {
-			c, found = node.ofd.firstConflict(file, start, end, exclusive)
+			c, found = ofd.firstConflict(desc, start, end, exclusive)
 		}
-		dstKernelRaceAcquire(unsafe.Pointer(&node.ofd.raceSync))
-		file.leave()
+		dstKernelRaceAcquire(unsafe.Pointer(&ofd.raceSync))
+		desc.leaveLock()
 		if !found {
 			lk.Type = syscall.F_UNLCK
 			return 0, true
@@ -146,79 +121,60 @@ func dstFDOFDFlock(fd int, cmd int, lk *syscall.Flock_t) (syscall.Errno, bool) {
 	}
 
 	if req.Type == syscall.F_UNLCK {
-		node.ofd.apply(node, file, openSeq, start, end, syscall.F_UNLCK)
-		file.leave()
+		ofd.apply(desc, openSeq, start, end, syscall.F_UNLCK)
+		desc.leaveLock()
 		return 0, true
 	}
 
-	// Unlike BSD flock, posix_lock_inode checks for conflicts BEFORE splitting or
-	// converting the caller's existing intervals: a failed F_OFD_SETLK (or a
-	// blocked F_OFD_SETLKW) retains any existing locks held by this description.
-	if _, conflict := node.ofd.firstConflict(file, start, end, exclusive); !conflict {
-		node.ofd.apply(node, file, openSeq, start, end, req.Type)
-		dstKernelRaceAcquire(unsafe.Pointer(&node.ofd.raceSync))
-		file.leave()
+	if _, conflict := ofd.firstConflict(desc, start, end, exclusive); !conflict {
+		ofd.apply(desc, openSeq, start, end, req.Type)
+		dstKernelRaceAcquire(unsafe.Pointer(&ofd.raceSync))
+		desc.leaveLock()
 		return 0, true
 	}
 	if cmd == dstFcntlOFDSetlk {
-		file.leave()
+		desc.leaveLock()
 		return syscall.EAGAIN, true
 	}
 
-	file.pinOpenLocked(entry.proc)
-	wait := node.ofd.waiter()
-	file.leave()
-	defer file.unpinOpen(entry.proc)
+	desc.pinOpenLocked(entry.proc)
+	wait := ofd.waiter()
+	desc.leaveLock()
+	defer desc.unpinOpen(entry.proc)
 	for {
 		<-wait
-		if dstFSActive() {
-			dstCoarseDep(uintptr(unsafe.Pointer(file)), false)
-			dstCoarseRecord(uintptr(unsafe.Pointer(node)), true)
-		}
-		if err := file.enter(); err != nil {
-			if !file.flockClosedInRun() {
+		desc.coarseLockWakeDep(true)
+		_, ofd, _, _, _, _, err = desc.enterLock()
+		if err != nil {
+			if !desc.flockClosedInRun() {
 				return dstFDErr(err), true
 			}
-			// Closed while blocked: Linux keeps the F_OFD_SETLKW wait alive on
-			// the pinned struct file and grants when conflicts clear;
-			// defer file.unpinOpen() releases the grant via finishReleaseLocked
-			// once the last fdget and MAP_SHARED reference drops.
-			dstFS.mu.Lock()
-			if file.mntReleased {
-				dstFS.mu.Unlock()
-				return syscall.EBADF, true
+			_, cOFD, cerr := desc.enterClosedLock()
+			if cerr != 0 {
+				return cerr, true
 			}
-			if errno := file.mnt.checkConnectedLocked(false); errno != 0 {
-				dstFS.mu.Unlock()
-				return errno, true
-			}
-			if _, conflict := node.ofd.firstConflict(file, start, end, exclusive); !conflict {
-				node.ofd.apply(node, file, openSeq, start, end, req.Type)
-				dstMMapRegistry.mu.Lock()
-				dstStorePendingLocksLocked(file, node, false, false, true, node.ofd.hasOwner(file))
-				dstMMapRegistry.mu.Unlock()
-				dstKernelRaceAcquire(unsafe.Pointer(&node.ofd.raceSync))
+			if _, conflict := cOFD.firstConflict(desc, start, end, exclusive); !conflict {
+				cOFD.apply(desc, openSeq, start, end, req.Type)
+				desc.storePendingLocksLocked(false, false, true, cOFD.hasOwner(desc))
+				dstKernelRaceAcquire(unsafe.Pointer(&cOFD.raceSync))
 				dstFS.mu.Unlock()
 				return 0, true
 			}
-			wait = node.ofd.waiter()
+			wait = cOFD.waiter()
 			dstFS.mu.Unlock()
 			continue
 		}
-		if _, conflict := node.ofd.firstConflict(file, start, end, exclusive); !conflict {
-			node.ofd.apply(node, file, openSeq, start, end, req.Type)
-			dstKernelRaceAcquire(unsafe.Pointer(&node.ofd.raceSync))
-			file.leave()
+		if _, conflict := ofd.firstConflict(desc, start, end, exclusive); !conflict {
+			ofd.apply(desc, openSeq, start, end, req.Type)
+			dstKernelRaceAcquire(unsafe.Pointer(&ofd.raceSync))
+			desc.leaveLock()
 			return 0, true
 		}
-		wait = node.ofd.waiter()
-		file.leave()
+		wait = ofd.waiter()
+		desc.leaveLock()
 	}
 }
 
-// dstResolveOFDRange converts (base, l_start, l_len) into an inclusive byte
-// interval [start, end] matching Linux's flock_to_posix_lock (fs/locks.c).
-// base is always >= 0 (0, file.off/dirpos, or file size).
 func dstResolveOFDRange(base, lstart, llen int64) (start, end int64, errno syscall.Errno) {
 	if lstart > 0 && base > dstOffsetMax-lstart {
 		return 0, 0, syscall.EOVERFLOW
@@ -243,11 +199,11 @@ func dstResolveOFDRange(base, lstart, llen int64) (start, end int64, errno sysca
 	return start, end, 0
 }
 
-func (node *dstFSNode) ofdReleaseHBLocked() {
-	dstKernelRaceReleaseMerge(unsafe.Pointer(&node.ofd.raceSync))
+func (s *dstOFDState) releaseHBLocked() {
+	dstKernelRaceReleaseMerge(unsafe.Pointer(&s.raceSync))
 }
 
-func (s *dstOFDState) hasOwner(owner *dstFile) bool {
+func (s *dstOFDState) hasOwner(owner dstOpenDesc) bool {
 	if owner == nil {
 		return false
 	}
@@ -259,7 +215,7 @@ func (s *dstOFDState) hasOwner(owner *dstFile) bool {
 	return false
 }
 
-func (s *dstOFDState) firstOwnOverlap(owner *dstFile, start, end int64) (dstOFDLock, bool) {
+func (s *dstOFDState) firstOwnOverlap(owner dstOpenDesc, start, end int64) (dstOFDLock, bool) {
 	for i := range s.locks {
 		l := s.locks[i]
 		if l.owner != owner {
@@ -273,7 +229,7 @@ func (s *dstOFDState) firstOwnOverlap(owner *dstFile, start, end int64) (dstOFDL
 	return dstOFDLock{}, false
 }
 
-func (s *dstOFDState) firstConflict(owner *dstFile, start, end int64, exclusive bool) (dstOFDLock, bool) {
+func (s *dstOFDState) firstConflict(owner dstOpenDesc, start, end int64, exclusive bool) (dstOFDLock, bool) {
 	for i := range s.locks {
 		l := s.locks[i]
 		if l.owner == owner {
@@ -289,7 +245,7 @@ func (s *dstOFDState) firstConflict(owner *dstFile, start, end int64, exclusive 
 	return dstOFDLock{}, false
 }
 
-func (s *dstOFDState) apply(node *dstFSNode, owner *dstFile, ownerSeq uint64, start, end int64, typ int16) {
+func (s *dstOFDState) apply(owner dstOpenDesc, ownerSeq uint64, start, end int64, typ int16) {
 	var others []dstOFDLock
 	var mine []dstOFDLock
 	var released bool
@@ -367,12 +323,12 @@ func (s *dstOFDState) apply(node *dstFSNode, owner *dstFile, ownerSeq uint64, st
 	}
 
 	if released {
-		node.ofdReleaseHBLocked()
+		s.releaseHBLocked()
 		s.broadcast()
 	}
 }
 
-func (s *dstOFDState) unlockOwner(node *dstFSNode, owner *dstFile) {
+func (s *dstOFDState) unlockOwner(owner dstOpenDesc) {
 	if owner == nil || len(s.locks) == 0 {
 		return
 	}
@@ -391,7 +347,7 @@ func (s *dstOFDState) unlockOwner(node *dstFSNode, owner *dstFile) {
 		s.locks = out
 	}
 	if removed {
-		node.ofdReleaseHBLocked()
+		s.releaseHBLocked()
 		s.broadcast()
 	}
 }

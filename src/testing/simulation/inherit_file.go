@@ -28,9 +28,9 @@ func dstFSRunTeardown()
 // it does not close file. Inside a simulation, its Fd method panics and its
 // SyscallConn method returns an unsupported-operation error because authority
 // is carried by the returned File capability rather than by a numeric
-// descriptor, unlike simulated VFS and /proc files which expose per-process
-// virtual FDs. The capability supports Read, ReadAt, Write, WriteAt, Seek,
-// Stat, Sync, Truncate, Chmod, Readdir, deadlines, and Close, while other
+// descriptor, unlike simulated VFS, /proc, pipe, and FIFO handles which expose
+// per-process virtual FDs. The capability supports Read, ReadAt, Write, WriteAt,
+// Seek, Stat, Sync, Truncate, Chmod, Readdir, deadlines, and Close, while other
 // methods retain simulated-file unsupported behavior. Other operating systems
 // return an error until they provide the same numeric-fd fence.
 func InheritFile(file *os.File) (*os.File, error) {

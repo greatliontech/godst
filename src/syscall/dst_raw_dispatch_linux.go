@@ -65,6 +65,9 @@ func dstRawDispatch(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1 uintptr, err Errno
 	if trap == ^uintptr(0) {
 		return 0, 0, false
 	}
+	if r1, err, handled := dstRawNbDispatch(trap, a1, a2); handled {
+		return r1, err, true
+	}
 	if trap == SYS_MOUNT {
 		var srcp, tgtp, fsp, datap *byte
 		if a1 != 0 {
@@ -1208,4 +1211,63 @@ func dstTryStdioWrite(fd int, p []byte) (int, bool) {
 //go:noinline
 func dstRawStdioWrite(fd int, data []byte) (r1 uintptr, err Errno, handled bool) {
 	return uintptr(dstBubbleStdioAppend(fd, data)), 0, true
+}
+
+var dstSysPipe = func() uintptr {
+	switch goarch.GOARCH {
+	case "amd64":
+		return 22
+	case "386", "arm", "ppc64", "ppc64le", "s390x":
+		return 42
+	case "arm64", "riscv64":
+		return ^uintptr(0)
+	}
+	panic("dst: pipe number unknown for " + goarch.GOARCH)
+}()
+
+// dstRawNbDispatch handles non-blocking descriptor-minting traps (PIPE and
+// PIPE2) that std/syscall and golang.org/x/sys/unix invoke via RawSyscall and
+// RawSyscall6 as well as Syscall and Syscall6. Reached only on live bubble
+// goroutines holding a P (dstFenceActive && !dstHostIOActive), it converts a1
+// to a typed Go pointer in nosplit code before entering the noinline helper so
+// RawSyscall6 keeps zero runtime.morestack on its entry frame.
+//
+//go:nosplit
+//go:nocheckptr
+//go:norace
+func dstRawNbDispatch(trap, a1, a2 uintptr) (r1 uintptr, err Errno, handled bool) {
+	if trap != SYS_PIPE2 && (dstSysPipe == ^uintptr(0) || trap != dstSysPipe) {
+		return 0, 0, false
+	}
+	flags := 0
+	if trap == SYS_PIPE2 {
+		flags = int(int32(a2))
+		const pipe2Known = O_CLOEXEC | O_NONBLOCK | O_DIRECT | O_EXCL
+		if flags&^pipe2Known != 0 {
+			return 0, EINVAL, true
+		}
+		if flags&(O_DIRECT|O_EXCL) != 0 {
+			return 0, 0, false
+		}
+	}
+	if a1 == 0 {
+		return 0, EFAULT, true
+	}
+	p := (*[2]_C_int)(unsafe.Pointer(a1))
+	return dstRawPipe(trap, p, flags)
+}
+
+//go:noinline
+func dstRawPipe(trap uintptr, p *[2]_C_int, flags int) (r1 uintptr, err Errno, handled bool) {
+	rfd, wfd, e, ok := dstTryPipe2(flags)
+	if !ok {
+		dstSyscallRefuse(trap)
+		return 0, 0, true
+	}
+	if e != 0 {
+		return 0, e, true
+	}
+	p[0] = _C_int(rfd)
+	p[1] = _C_int(wfd)
+	return 0, 0, true
 }

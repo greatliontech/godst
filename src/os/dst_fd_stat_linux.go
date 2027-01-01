@@ -33,9 +33,12 @@ func dstFDFstat(fd int, stat *syscall.Stat_t) (syscall.Errno, bool) {
 	}
 	var info FileInfo
 	var err error
-	if f, ok := entry.backend.(*dstFile); ok {
-		info, err = f.statForState(nil, true)
-	} else {
+	switch b := entry.backend.(type) {
+	case *dstFile:
+		info, err = b.statForState(nil, true)
+	case *dstPipeEnd:
+		info, err = b.statForState(nil, true)
+	default:
 		info, err = entry.backend.(*dstProcFile).statForState(nil, true)
 	}
 	if errno := dstFDErr(err); errno != 0 {
@@ -191,6 +194,17 @@ func dstFillProcStatfsLocked(buf *syscall.Statfs_t, mnt *dstVFSMount) {
 	buf.Flags = dstStatfsVal(buf.Flags, flags)
 }
 
+func dstFillPipefsStatfs(buf *syscall.Statfs_t, host uint32) {
+	*buf = syscall.Statfs_t{}
+	buf.Type = dstStatfsVal(buf.Type, dstStatfsPipefsMagic)
+	buf.Bsize = dstStatfsVal(buf.Bsize, dstPageSize)
+	buf.Frsize = dstStatfsVal(buf.Frsize, dstPageSize)
+	buf.Namelen = dstStatfsVal(buf.Namelen, 255)
+	buf.Flags = dstStatfsVal(buf.Flags, int64(dstMntValid))
+	buf.Fsid.X__val[0] = int32(host) + 1
+	buf.Fsid.X__val[1] = int32(dstPipefsDevMinor(host))
+}
+
 func dstStatfs(path string, buf *syscall.Statfs_t) (syscall.Errno, bool) {
 	dstCoarsePathDep(path, false)
 	dstDiskDelayPath(path)
@@ -202,6 +216,13 @@ func dstStatfs(path string, buf *syscall.Statfs_t) (syscall.Errno, bool) {
 		res, nameiErr := dstFSNameiHereFlagsLocked(path, dstLookupAssertFinalSlash|dstLookupAllowProc|dstLookupNoDentry)
 		if nameiErr != nil {
 			return nameiErr.(syscall.Errno)
+		}
+		if res.anonPipe != nil {
+			if buf == nil {
+				return syscall.EFAULT
+			}
+			dstFillPipefsStatfs(&kbuf, res.anonPipe.host)
+			return 0
 		}
 		if res.procAbs != "" {
 			if buf == nil {
@@ -238,42 +259,79 @@ func dstFDFstatfs(fd int, buf *syscall.Statfs_t) (syscall.Errno, bool) {
 		return errno, handled
 	}
 	var kbuf syscall.Statfs_t
-	if f, ok := entry.backend.(*dstFile); ok {
-		f.coarseRecordAfterDep(false, false)
+	switch b := entry.backend.(type) {
+	case *dstFile:
+		b.coarseRecordAfterDep(false, false)
 		dstCoarseRecord(dstCoarseNamespaceForHost(entry.host), false)
 		errno = func() syscall.Errno {
-			if err := f.enter(); err != nil {
+			if err := b.enter(); err != nil {
 				return dstFDErr(err)
 			}
-			defer f.leave()
+			defer b.leave()
 			if buf == nil {
 				return syscall.EFAULT
 			}
-			sb := f.node.sb
-			if f.mnt != nil && f.mnt.sb != nil {
-				sb = f.mnt.sb
+			sb := b.node.sb
+			if b.mnt != nil && b.mnt.sb != nil {
+				sb = b.mnt.sb
 			}
 			sb.recordCapDepLocked(false)
-			return dstFillSuperblockStatfsLocked(&kbuf, entry.host, f.mnt, sb)
+			return dstFillSuperblockStatfsLocked(&kbuf, entry.host, b.mnt, sb)
 		}()
 		if errno != 0 {
 			return errno, true
 		}
 		*buf = kbuf
 		return 0, true
-	}
-	pf := entry.backend.(*dstProcFile)
-	pf.coarseStep(false, true)
-	dstCoarseRecord(dstCoarseNamespaceForHost(entry.host), false)
-	if err := pf.enterMount(); err != nil {
-		return dstFDErr(err), true
-	}
-	if buf == nil {
+	case *dstPipeEnd:
+		b.coarseStateStep(nil, false, true)
+		dstCoarseRecord(dstCoarseNamespaceForHost(entry.host), false)
+		errno = func() syscall.Errno {
+			if err := b.enter(); err != nil {
+				return dstFDErr(err)
+			}
+			defer b.p.mu.Unlock()
+			if b.p.node == nil {
+				if buf == nil {
+					return syscall.EFAULT
+				}
+				dstFillPipefsStatfs(&kbuf, b.p.host)
+				return 0
+			}
+			dstFS.mu.Lock()
+			defer dstFS.mu.Unlock()
+			if cerr := b.mnt.checkConnectedLocked(false); cerr != 0 {
+				return cerr
+			}
+			if buf == nil {
+				return syscall.EFAULT
+			}
+			sb := b.p.node.sb
+			if b.mnt != nil && b.mnt.sb != nil {
+				sb = b.mnt.sb
+			}
+			sb.recordCapDepLocked(false)
+			return dstFillSuperblockStatfsLocked(&kbuf, entry.host, b.mnt, sb)
+		}()
+		if errno != 0 {
+			return errno, true
+		}
+		*buf = kbuf
+		return 0, true
+	default:
+		pf := entry.backend.(*dstProcFile)
+		pf.coarseStep(false, true)
+		dstCoarseRecord(dstCoarseNamespaceForHost(entry.host), false)
+		if err := pf.enterMount(); err != nil {
+			return dstFDErr(err), true
+		}
+		if buf == nil {
+			pf.leaveMount()
+			return syscall.EFAULT, true
+		}
+		dstFillProcStatfsLocked(&kbuf, pf.mnt)
 		pf.leaveMount()
-		return syscall.EFAULT, true
+		*buf = kbuf
+		return 0, true
 	}
-	dstFillProcStatfsLocked(&kbuf, pf.mnt)
-	pf.leaveMount()
-	*buf = kbuf
-	return 0, true
 }

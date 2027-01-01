@@ -41,6 +41,7 @@ type dstDupHook func(oldfd int) (fd int, err Errno, handled bool)
 type dstDup2Hook func(oldfd, newfd int) (fd int, err Errno, handled bool)
 type dstDup3Hook func(oldfd, newfd, flags int) (fd int, err Errno, handled bool)
 type dstFcntlHook func(fd, cmd, arg int) (val int, err Errno, handled bool)
+type dstPipe2Hook func(flags int) (rfd, wfd int, err Errno, handled bool)
 
 var dstStatfsHookFn dstStatfsHook
 var dstFstatfsHookFn dstFstatfsHook
@@ -62,6 +63,7 @@ var dstDupHookFn dstDupHook
 var dstDup2HookFn dstDup2Hook
 var dstDup3HookFn dstDup3Hook
 var dstFcntlHookFn dstFcntlHook
+var dstPipe2HookFn dstPipe2Hook
 
 //go:linkname dstSetStatfsHook
 func dstSetStatfsHook(fn dstStatfsHook) { dstStatfsHookFn = fn }
@@ -122,6 +124,9 @@ func dstSetDup3Hook(fn dstDup3Hook) { dstDup3HookFn = fn }
 
 //go:linkname dstSetFcntlHook
 func dstSetFcntlHook(fn dstFcntlHook) { dstFcntlHookFn = fn }
+
+//go:linkname dstSetPipe2Hook
+func dstSetPipe2Hook(fn dstPipe2Hook) { dstPipe2HookFn = fn }
 
 func dstTryStatfs(path string, buf *Statfs_t) (err Errno, handled bool) {
 	if !dstHookActive() || dstStatfsHookFn == nil {
@@ -261,6 +266,13 @@ func dstTryFcntl(fd, cmd, arg int) (val int, err Errno, handled bool) {
 		return 0, 0, false
 	}
 	return dstFcntlHookFn(fd, cmd, arg)
+}
+
+func dstTryPipe2(flags int) (rfd, wfd int, err Errno, handled bool) {
+	if !dstHookActive() || dstPipe2HookFn == nil {
+		return 0, 0, 0, false
+	}
+	return dstPipe2HookFn(flags)
 }
 
 // dstSyscallHostClose reports whether a bubble goroutine is closing a real

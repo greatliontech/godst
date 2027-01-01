@@ -429,6 +429,7 @@ func dstDestroyTmpfsSuperblockLocked(sb *dstSuperblock) {
 		n.nlink = 0
 		n.durableRefs = 0
 		n.mountRefs = 0
+		n.fifo = nil
 		if n.isRegular() {
 			dstNodeMaybeReleaseLocked(n)
 		}
@@ -1295,7 +1296,7 @@ func dstSysMount(source string, hasSrc bool, target string, fstype string, hasFS
 	if errno != nil {
 		return errno.(syscall.Errno), true
 	}
-	if res.procAbs != "" {
+	if res.procAbs != "" || res.anonPipe != nil {
 		return 0, false
 	}
 	if res.node == nil {
@@ -1374,7 +1375,7 @@ func dstSysMount(source string, hasSrc bool, target string, fstype string, hasFS
 		if srcErr != nil {
 			return srcErr.(syscall.Errno), true
 		}
-		if srcRes.procAbs != "" {
+		if srcRes.procAbs != "" || srcRes.anonPipe != nil {
 			return 0, false
 		}
 		if srcRes.node == nil {
@@ -1539,6 +1540,9 @@ func dstSysUmount2(target string, flags int) (syscall.Errno, bool) {
 		return errno.(syscall.Errno), true
 	}
 	var mnt *dstVFSMount
+	if res.anonPipe != nil {
+		return syscall.EINVAL, true
+	}
 	if res.procAbs != "" {
 		if res.procAbs != "/proc" {
 			return syscall.EINVAL, true

@@ -7,6 +7,7 @@
 package os
 
 import (
+	"internal/filepathlite"
 	"internal/poll"
 	isync "internal/sync"
 	"io"
@@ -15,214 +16,596 @@ import (
 	"unsafe"
 )
 
-// Under deterministic simulation, os.Pipe returns a pair of Files backed by
-// an in-memory byte stream — the second implementation of the dstFileBackend
-// seam, the stream-shaped backend the disk feature's design reserved this
-// slot for. Determinism rides the schedule as everywhere else: operations are
-// ordered by the deterministic scheduler, blocking waits on channels created
-// inside the bubble (so a blocked pipe read or write is synctest-durably
-// blocked), and deadlines ride the bubble's fake clock exactly as the
-// simulated network's do. No host descriptor is ever allocated.
-//
-// Error identity and operation ordering are host-probed (Linux): an expired
-// deadline beats both buffered data and the wrong-direction EBADF check; a
-// blocked write that already transferred bytes reports the partial count
-// alongside EPIPE or the deadline error; a zero-length read or write returns
-// (0, nil) ahead of the remaining checks in a direction-specific order
-// (reads: after only the closed check; writes: after the closed, deadline,
-// and access-mode checks, ahead of EPIPE). Authoritative model:
-// docs/dst/design.md, "Deterministic pipes and the stdio stance".
+// Under deterministic simulation, anonymous pipes created via os.Pipe,
+// syscall.Pipe, syscall.Pipe2, or raw PIPE and PIPE2 traps and named VFS FIFOs
+// (S_IFIFO) share one in-memory byte-stream kernel (dstPipe) and enroll their
+// open ends (dstPipeEnd) as first-class shared open descriptions in the
+// per-process [2^30, 2^30+2^20) virtual FD table. Blocking waits park on
+// channels inside the synctest bubble and per-handle deadlines ride the virtual
+// clock. No host file descriptor is ever allocated.
 
-// Linux shapes (host-probed):
 const (
-	dstPipeCap = 65536 // default pipe capacity (fcntl F_GETPIPE_SZ)
-	dstPipeBuf = 4096  // PIPE_BUF: a write of at most this size is atomic
+	dstPipeCap           = 65536      // default Linux pipe capacity
+	dstPipeBuf           = 4096       // Linux PIPE_BUF atomic write bound
+	dstStatfsPipefsMagic = 0x50495045 // Linux PIPEFS_MAGIC
 )
 
-// The buffer is a byte-exact ring; the kernel's is a ring of 16 page slots
-// whose fragmentation (partially-read head, merge-overflow spills,
-// interrupted writes' tails) can admit page-granular slack less than the
-// byte count suggests. Byte-exactness is the recorded stance (design.md, the
-// pipe section): the divergence is one-directional (the simulation admits at
-// least what the kernel would — never a sim-only block, i.e. never a false
-// positive), and mirroring the slot ring would couple the model to
-// kernel-version-dependent merge semantics.
+const dstPipefsDevMinorBase uint32 = 1 << 19
 
-// dstPipe is the shared stream: one per os.Pipe call, referenced by both
-// ends — the analogue of the single pipe inode both host fds share (which is
-// also why SameFile(rfi, wfi) is true, via the FileInfo identity field).
-// All state is guarded by mu.
-type dstPipe struct {
-	mu        isync.KernelMutex
-	epoch     uint64        // run the pipe belongs to; see dstPipeEnd.enter
-	buf       []byte        // unread bytes; len(buf) <= dstPipeCap
-	gen       chan struct{} // broadcast: closed and replaced on every state change
-	rclosed   bool          // read end closed
-	wclosed   bool          // write end closed
-	mode      FileMode      // permission bits (fchmod works on a host pipe fd)
-	ctime     time.Time     // creation time on the bubble clock, for Stat
-	raceSync  uint64        // per-pipe data happens-before word (writer -> reader)
-	eofSync   uint64        // writer close -> reader io.EOF happens-before word
-	epipeSync uint64        // reader close -> writer syscall.EPIPE happens-before word
+func dstPipefsDevMinor(host uint32) uint32 {
+	return dstPipefsDevMinorBase + host + 1
 }
 
-// bump wakes every goroutine blocked on the pipe's state. Caller holds mu.
-// Only in-run callers reach bump: gen is a bubble channel, and touching it
-// from outside the pipe's run would panic in synctest (see closeFile for the
-// one op that can legitimately run there).
+var dstPipeIno struct {
+	mu      isync.KernelMutex
+	epoch   uint64
+	nextIno uint64
+}
+
+// dstAllocPipeIno allocates a per-run synthetic pipefs inode number from a
+// dedicated counter so pipe-only runs never instantiate dstFSDisk or perturb
+// dstFS.nextIno.
+func dstAllocPipeIno() uint64 {
+	e := dstFSEpoch()
+	dstPipeIno.mu.Lock()
+	if dstPipeIno.epoch != e {
+		dstPipeIno.epoch = e
+		dstPipeIno.nextIno = 0
+	}
+	dstPipeIno.nextIno++
+	ino := dstPipeIno.nextIno
+	dstPipeIno.mu.Unlock()
+	return ino
+}
+
+// dstPipe is the shared stream backing an anonymous pipe (node == nil) or an
+// open named VFS S_IFIFO inode (node != nil). Stream state is guarded by mu,
+// which sits at the top of the canonical lock hierarchy ahead of dstFS.mu.
+type dstPipe struct {
+	mu        isync.KernelMutex
+	epoch     uint64
+	host      uint32
+	ino       uint64
+	node      *dstFSNode
+	buf       []byte
+	gen       chan struct{}
+	readers   int
+	writers   int
+	rgen      uint64
+	wgen      uint64
+	ioGen     uint64
+	mode      FileMode
+	ctime     time.Time
+	openSync  uint64
+	metaSync  uint64
+	raceSync  uint64
+	eofSync   uint64
+	epipeSync uint64
+
+	// Advisory locks for anonymous pipes, guarded by dstFS.mu. Named FIFOs use
+	// node.flock and node.ofd under dstFS.mu.
+	flock dstFlockState
+	ofd   dstOFDState
+}
+
+// bump wakes every goroutine blocked on p's open, read, write, or timer state.
+// Caller holds p.mu inside an active run.
 func (p *dstPipe) bump() {
 	close(p.gen)
 	p.gen = make(chan struct{})
 }
 
-// dstPipeEnd is one direction of a dstPipe wired behind an *os.File: the
-// read end ("|0") or the write end ("|1"). Whether an end is closed lives on
-// the shared pipe (rclosed/wclosed) — single source, also read by the peer
-// for EOF/EPIPE — never duplicated here.
-var _ dstFileBackend = (*dstPipeEnd)(nil)
-
-type dstPipeEnd struct {
-	p         *dstPipe
-	reader    bool
-	rd, wd    time.Time // read/write deadlines, guarded by p.mu
-	closeSync uint64    // per-end close happens-before word (Close -> own-end ErrClosed)
+// bumpIO records a stream data or peer-count readiness transition and wakes
+// blocked waiters. Control-only wakes such as SetDeadline timer updates and
+// single-handle invalidations call bump directly so netpoll waiters do not see
+// false readiness edges. Caller holds p.mu inside an active run.
+func (p *dstPipe) bumpIO() {
+	p.ioGen++
+	p.bump()
 }
 
-// dstNewPipe builds the simulated pipe pair while a run is active.
-func dstNewPipe() (r, w *File, handled bool) {
+func (p *dstPipe) readMode() FileMode {
+	p.mu.Lock()
+	if dstFSActive() && p.epoch == dstFSEpoch() {
+		dstKernelRaceAcquire(unsafe.Pointer(&p.metaSync))
+	}
+	m := p.mode
+	p.mu.Unlock()
+	return m
+}
+
+func (p *dstPipe) statInfo(name string) *dstFileInfo {
+	p.mu.Lock()
+	if dstFSActive() && p.epoch == dstFSEpoch() {
+		dstKernelRaceAcquire(unsafe.Pointer(&p.metaSync))
+	}
+	mode, ctime := p.mode, p.ctime
+	p.mu.Unlock()
+	return dstFileInfoForAnonPipe(name, p, mode, ctime)
+}
+
+func (p *dstPipe) chmod(mode FileMode) {
+	p.mu.Lock()
+	p.mode = p.mode&^dstFSModeMask | mode&dstFSModeMask
+	if dstFSActive() && p.epoch == dstFSEpoch() {
+		dstKernelRaceReleaseMerge(unsafe.Pointer(&p.metaSync))
+	}
+	p.mu.Unlock()
+}
+
+func (p *dstPipe) chown(uid, gid int) syscall.Errno {
+	p.mu.Lock()
+	cerr := dstCheckChownCred(dstSimUID, uid, gid)
+	if cerr == 0 {
+		p.mode = dstDropChownPrivBits(p.mode)
+		if dstFSActive() && p.epoch == dstFSEpoch() {
+			dstKernelRaceReleaseMerge(unsafe.Pointer(&p.metaSync))
+		}
+	}
+	p.mu.Unlock()
+	return cerr
+}
+
+func (p *dstPipe) chtimes(mtime time.Time) {
+	p.mu.Lock()
+	if !mtime.IsZero() {
+		p.ctime = mtime
+		if dstFSActive() && p.epoch == dstFSEpoch() {
+			dstKernelRaceReleaseMerge(unsafe.Pointer(&p.metaSync))
+		}
+	}
+	p.mu.Unlock()
+}
+
+var _ dstOpenDesc = (*dstPipeEnd)(nil)
+
+// dstPipeEnd is a refcounted shared open file description over a dstPipe.
+// Per-*os.File poller registration, clear-on-Fd flag, and deadlines live on
+// dstFileState so duplicated descriptors and os.NewFile handles share the
+// underlying stream description and status flags cleanly.
+type dstPipeEnd struct {
+	p            *dstPipe
+	mnt          *dstVFSMount
+	dentry       *dstFSDentry
+	mntReleased  bool
+	openRefs     int
+	openSeq      uint64
+	procRefs     map[uint32]int
+	refs         int
+	canRead      bool
+	canWrite     bool
+	opath        bool
+	openFlags    int
+	app          bool
+	nonblock     bool
+	noatime      bool
+	closed       bool
+	countsActive bool
+	closeSync    uint64
+}
+
+func dstBuildAnonPipeEndsLocked(host, proc uint32, now time.Time, nonblock bool) (*dstPipeEnd, *dstPipeEnd) {
+	epoch := dstFSEpoch()
+	p := &dstPipe{
+		epoch:   epoch,
+		host:    host,
+		ino:     dstAllocPipeIno(),
+		gen:     make(chan struct{}),
+		readers: 1,
+		writers: 1,
+		rgen:    1,
+		wgen:    1,
+		mode:    0o600,
+		ctime:   now,
+	}
+	peR := &dstPipeEnd{
+		p:            p,
+		canRead:      true,
+		openFlags:    O_RDONLY,
+		nonblock:     nonblock,
+		countsActive: true,
+	}
+	peW := &dstPipeEnd{
+		p:            p,
+		canWrite:     true,
+		openFlags:    O_WRONLY,
+		nonblock:     nonblock,
+		countsActive: true,
+	}
+	_ = dstInitOpenBackendLocked(peR, host, proc)
+	_ = dstInitOpenBackendLocked(peW, host, proc)
+	return peR, peW
+}
+
+// dstNewPipe builds a simulated os.Pipe pair while a run is active, minting
+// two O_CLOEXEC virtual descriptors and registering both *os.File handles as
+// pollable with clearNonblockOnFd set.
+func dstNewPipe() (r, w *File, err error, handled bool) {
 	if !dstFSActive() {
-		return nil, nil, false
+		return nil, nil, nil, false
+	}
+	host, proc := dstFSCurrentNode()
+	dstCoarseDep(dstCoarseProcFDTableIDFor(host, proc), true)
+	rfd, errno := dstReserveProcFD(true)
+	if errno != 0 {
+		return nil, nil, NewSyscallError("pipe2", errno), true
+	}
+	wfd, errno := dstReserveProcFD(true)
+	if errno != 0 {
+		dstAbortReservedProcFD(rfd)
+		return nil, nil, NewSyscallError("pipe2", errno), true
 	}
 	now := time.Now()
 	dstKernelSectionEnter()
 	defer dstKernelSectionExit()
-	p := &dstPipe{
-		epoch: dstFSEpoch(),
-		gen:   make(chan struct{}),
-		mode:  0o600,
-		ctime: now,
-	}
-	return dstNewFile(&dstPipeEnd{p: p, reader: true}, "|0"),
-		dstNewFile(&dstPipeEnd{p: p, reader: false}, "|1"), true
+	epoch := dstFSEpoch()
+	peR, peW := dstBuildAnonPipeEndsLocked(host, proc, now, true)
+	rf := &File{&file{name: "|0"}}
+	wf := &File{&file{name: "|1"}}
+	rState := dstRegisterFileState(rf.file, dstFileState{
+		backend:           peR,
+		name:              "|0",
+		epoch:             epoch,
+		openerHost:        host,
+		openerProc:        proc,
+		primaryFD:         rfd,
+		pollable:          true,
+		clearNonblockOnFd: true,
+	})
+	wState := dstRegisterFileState(wf.file, dstFileState{
+		backend:           peW,
+		name:              "|1",
+		epoch:             epoch,
+		openerHost:        host,
+		openerProc:        proc,
+		primaryFD:         wfd,
+		pollable:          true,
+		clearNonblockOnFd: true,
+	})
+	dstCommitReservedDesc(rfd, peR, rState)
+	dstCommitReservedDesc(wfd, peW, wState)
+	return rf, wf, nil, true
 }
 
-// enter validates that the operation runs inside the pipe's own run and
-// acquires p.mu. A pipe end leaked out of its run is FENCED (unsupported
-// shape): unlike a leaked tree file, whose orphaned nodes still work
-// meaningfully nowhere, a pipe op may need to block on the old bubble's
-// channels, which a later run (or no run) cannot do. Own-end closure is
-// checked by the operations themselves, which also re-check it after every
-// wait.
-func (e *dstPipeEnd) enter() error {
-	if !dstFSActive() {
-		return dstErrUnsupportedFS
+// dstSysPipe2 implements split-safe SYS_PIPE and SYS_PIPE2 inside a bubble,
+// minting two virtual FDs in the calling process's FD table without creating
+// *os.File wrappers.
+func dstSysPipe2(flags int) (rfd, wfd int, err syscall.Errno, handled bool) {
+	host, proc := dstFSCurrentNode()
+	dstCoarseDep(dstCoarseProcFDTableIDFor(host, proc), true)
+	cloexec := flags&syscall.O_CLOEXEC != 0
+	nonblock := flags&syscall.O_NONBLOCK != 0
+	rfd, errno := dstReserveProcFD(cloexec)
+	if errno != 0 {
+		return -1, -1, errno, true
 	}
+	wfd, errno = dstReserveProcFD(cloexec)
+	if errno != 0 {
+		dstAbortReservedProcFD(rfd)
+		return -1, -1, errno, true
+	}
+	now := time.Now()
+	dstKernelSectionEnter()
+	defer dstKernelSectionExit()
+	peR, peW := dstBuildAnonPipeEndsLocked(host, proc, now, nonblock)
+	dstCommitReservedDesc(rfd, peR, nil)
+	dstCommitReservedDesc(wfd, peW, nil)
+	return rfd, wfd, 0, true
+}
+
+// dstFinishPipeOpen performs Linux fs/fifo.c fifo_open validation, active
+// reader/writer counting, and blocking reader/writer rendezvous after dstFS.mu
+// has been released.
+func dstFinishPipeOpen(pe *dstPipeEnd, effFlag int) error {
+	p := pe.p
+	if dstFSActive() && dstInSimBubble() {
+		dstCoarseRecord(uintptr(unsafe.Pointer(p)), true)
+	}
+	p.mu.Lock()
+	if p.node == nil {
+		dstKernelRaceAcquire(unsafe.Pointer(&p.metaSync))
+		rawAcc := effFlag & 0x3
+		var wantPerm FileMode
+		if rawAcc != O_WRONLY {
+			wantPerm |= dstPermRead
+		}
+		if rawAcc != O_RDONLY || effFlag&O_TRUNC != 0 {
+			wantPerm |= dstPermWrite
+		}
+		if p.mode&wantPerm != wantPerm {
+			p.mu.Unlock()
+			return syscall.EACCES
+		}
+		if rawAcc == 0x3 || effFlag&syscall.O_DIRECT != 0 {
+			p.mu.Unlock()
+			return syscall.EINVAL
+		}
+	} else if pe.canWrite && !pe.canRead && pe.nonblock && p.readers == 0 {
+		dstKernelRaceAcquire(unsafe.Pointer(&p.epipeSync))
+		dstKernelRaceAcquire(unsafe.Pointer(&p.openSync))
+		p.mu.Unlock()
+		return syscall.ENXIO
+	}
+
+	startRGen := p.rgen
+	startWGen := p.wgen
+	pe.countsActive = true
+	if pe.canRead {
+		p.readers++
+		p.rgen++
+	}
+	if pe.canWrite {
+		p.writers++
+		p.wgen++
+	}
+	dstKernelRaceReleaseMerge(unsafe.Pointer(&p.openSync))
+	p.bumpIO()
+
+	if p.node != nil && !pe.nonblock {
+		needWriter := pe.canRead && !pe.canWrite
+		needReader := pe.canWrite && !pe.canRead
+		for (needWriter && p.writers == 0 && p.wgen == startWGen) ||
+			(needReader && p.readers == 0 && p.rgen == startRGen) {
+			gen := p.gen
+			p.mu.Unlock()
+			<-gen
+			if dstFSActive() && dstInSimBubble() {
+				dstCoarseDep(uintptr(unsafe.Pointer(p)), true)
+			}
+			p.mu.Lock()
+		}
+	}
+	dstKernelRaceAcquire(unsafe.Pointer(&p.openSync))
+	p.mu.Unlock()
+	return nil
+}
+
+// wakeHandleClose broadcasts on p.gen when a per-*os.File handle or virtual FD
+// slot closes while shared references or RawConn pins still keep pe open.
+// Callers invoke this after releasing dstFDRegistry.mu inside an active run.
+func (e *dstPipeEnd) wakeHandleClose() {
+	p := e.p
+	p.mu.Lock()
+	if dstFSActive() && p.epoch == dstFSEpoch() {
+		p.bump()
+	}
+	p.mu.Unlock()
+}
+
+func (e *dstPipeEnd) enter() error {
 	e.p.mu.Lock()
-	if e.p.epoch != dstFSEpoch() {
+	if e.closed || !dstFSActive() || e.p.epoch != dstFSEpoch() {
+		if e.closed && dstFSActive() && e.p.epoch == dstFSEpoch() {
+			dstKernelRaceAcquire(unsafe.Pointer(&e.closeSync))
+		}
 		e.p.mu.Unlock()
-		return dstErrUnsupportedFS
+		return poll.ErrFileClosing
 	}
 	return nil
 }
 
-func (e *dstPipeEnd) coarseCloseRead() {
-	if dstFSActive() && dstInSimBubble() {
-		dstCoarseDep(uintptr(unsafe.Pointer(&e.closeSync)), false)
+func (e *dstPipeEnd) enterForState(s *dstFileState) error {
+	if err := s.pipeHandleErr(); err != nil {
+		return err
+	}
+	return e.enter()
+}
+
+func (e *dstPipeEnd) ownClosedLocked() bool {
+	if e.closed {
+		if dstFSActive() && e.p.epoch == dstFSEpoch() {
+			dstKernelRaceAcquire(unsafe.Pointer(&e.closeSync))
+		}
+		return true
+	}
+	return false
+}
+
+func (e *dstPipeEnd) checkMountConnectedLocked() syscall.Errno {
+	if e.mnt == nil || e.mnt.sb == nil || e.mnt.sb.backend == nil {
+		return 0
+	}
+	dstFS.mu.Lock()
+	errno := e.mnt.checkConnectedLocked(false)
+	dstFS.mu.Unlock()
+	return errno
+}
+
+func (e *dstPipeEnd) diskDelay() {
+	if e.p.node == nil {
+		return
+	}
+	dstKernelSectionEnter()
+	if !dstDiskSlow.Load() {
+		dstKernelSectionExit()
+		return
+	}
+	e.p.mu.Lock()
+	var lat int64
+	if !e.opath && !e.closed && dstFSActive() && e.p.epoch == dstFSEpoch() && e.p.node != nil && !e.p.node.isEphemeralSB() && e.p.node.disk != nil {
+		lat = e.p.node.disk.latency.Load()
+	}
+	e.p.mu.Unlock()
+	dstKernelSectionExit()
+	if lat > 0 {
+		time.Sleep(time.Duration(lat))
 	}
 }
 
-// ownClosed reports whether this end has been closed. Caller holds p.mu.
-func (e *dstPipeEnd) ownClosed() bool {
-	closed := e.p.wclosed
-	if e.reader {
-		closed = e.p.rclosed
+func (e *dstPipeEnd) touchNamedFIFOModTimeLocked() {
+	if e.p.node == nil {
+		return
 	}
-	if closed {
-		dstKernelRaceAcquire(unsafe.Pointer(&e.closeSync))
+	dstFS.mu.Lock()
+	if dstFS.disks != nil && e.p.epoch == dstFSEpoch() && e.mnt != nil && e.mnt.checkWriteLocked() == 0 {
+		e.p.node.touchModTimeLocked()
 	}
-	return closed
+	dstFS.mu.Unlock()
 }
 
-// deadline returns the deadline governing the given direction.
-// Caller holds p.mu.
-func (e *dstPipeEnd) deadline(read bool) time.Time {
+func (e *dstPipeEnd) stateDeadlineLocked(s *dstFileState, read bool) time.Time {
 	if read {
-		return e.rd
+		return s.rd
 	}
-	return e.wd
+	return s.wd
 }
 
-// deadlineExpired reports whether the direction's deadline is set and has
-// passed on the bubble clock. Caller holds p.mu.
-func (e *dstPipeEnd) deadlineExpired(read bool) bool {
-	d := e.deadline(read)
+func (e *dstPipeEnd) stateDeadlineExpiredLocked(s *dstFileState, read bool) bool {
+	d := e.stateDeadlineLocked(s, read)
 	return !d.IsZero() && !time.Now().Before(d)
 }
 
-// wait blocks until the pipe's state changes or the direction's deadline
-// fires, releasing p.mu while blocked and reacquiring it before returning.
-// The broadcast channel and the timer are bubble resources: a goroutine
-// blocked here is synctest-durably blocked, and the deadline rides the fake
-// clock. Callers loop and re-derive everything (closure, deadline, space,
-// data) from current state after each wake, so a stale wake — or a timer
-// armed from a deadline that has since been moved — is harmless.
-func (e *dstPipeEnd) wait(read bool) {
-	p := e.p
-	gen := p.gen
-	d := e.deadline(read)
-	p.mu.Unlock()
-	if d.IsZero() {
-		<-gen
-		p.mu.Lock()
-		return
+func (e *dstPipeEnd) netpollReadyLocked(read bool, needWriteSpace int) bool {
+	if read {
+		return len(e.p.buf) > 0 || e.p.writers == 0
 	}
-	t := time.NewTimer(time.Until(d))
-	defer t.Stop()
-	select {
-	case <-gen:
-	case <-t.C:
-	}
-	p.mu.Lock()
+	return dstPipeCap-len(e.p.buf) >= needWriteSpace || e.p.readers == 0
 }
 
-func (e *dstPipeEnd) read(b []byte) (n int, err error) {
+func (e *dstPipeEnd) netpollWaitLocked(s *dstFileState, read bool, prevIOGen uint64, needWriteSpace int) error {
 	p := e.p
-	pipeID := uintptr(unsafe.Pointer(p))
+	for {
+		if e.stateDeadlineExpiredLocked(s, read) {
+			return poll.ErrDeadlineExceeded
+		}
+		if (p.ioGen != prevIOGen && e.netpollReadyLocked(read, needWriteSpace)) || e.checkMountConnectedLocked() != 0 {
+			return nil
+		}
+		gen := p.gen
+		d := e.stateDeadlineLocked(s, read)
+		p.mu.Unlock()
+		if d.IsZero() {
+			<-gen
+		} else {
+			t := time.NewTimer(time.Until(d))
+			select {
+			case <-gen:
+			case <-t.C:
+			}
+			t.Stop()
+		}
+		hErr := s.pipeHandleErr()
+		p.mu.Lock()
+		if hErr != nil {
+			return hErr
+		}
+	}
+}
+
+func (e *dstPipeEnd) waitForStateLocked(s *dstFileState, read, useDeadline bool, needWriteSpace int) error {
+	p := e.p
+	if !useDeadline {
+		gen := p.gen
+		p.mu.Unlock()
+		<-gen
+		hErr := s.pipeHandleErr()
+		p.mu.Lock()
+		return hErr
+	}
+	return e.netpollWaitLocked(s, read, p.ioGen, needWriteSpace)
+}
+
+func (e *dstPipeEnd) rawPrepareForState(s *dstFileState, read bool) (uint64, error) {
 	if dstFSActive() && dstInSimBubble() {
-		dstCoarseDep(pipeID, true)
-		dstCoarseRecord(uintptr(unsafe.Pointer(&e.closeSync)), false)
-		dstCoarseRecord(uintptr(unsafe.Pointer(&e.rd)), false)
+		dstCoarseDep(uintptr(unsafe.Pointer(&s.closeSync)), false)
+		dstCoarseRecord(uintptr(unsafe.Pointer(e)), false)
+		if read {
+			dstCoarseRecord(uintptr(unsafe.Pointer(&s.rd)), false)
+		} else {
+			dstCoarseRecord(uintptr(unsafe.Pointer(&s.wd)), false)
+		}
+	}
+	if err := e.enterForState(s); err != nil {
+		return 0, err
+	}
+	if e.stateDeadlineExpiredLocked(s, read) {
+		e.p.mu.Unlock()
+		return 0, poll.ErrDeadlineExceeded
+	}
+	ioGen := e.p.ioGen
+	e.p.mu.Unlock()
+	return ioGen, nil
+}
+
+func (e *dstPipeEnd) rawWaitIOGenForState(s *dstFileState, read bool, prevIOGen uint64) error {
+	if err := e.enterForState(s); err != nil {
+		return err
+	}
+	defer e.p.mu.Unlock()
+	return e.netpollWaitLocked(s, read, prevIOGen, 1)
+}
+
+func (e *dstPipeEnd) coarseStateStep(s *dstFileState, pipeWrite, afterDep bool) {
+	if !dstFSActive() || !dstInSimBubble() {
+		return
+	}
+	id := uintptr(unsafe.Pointer(e.p))
+	if afterDep {
+		dstCoarseRecord(id, pipeWrite)
+	} else {
+		dstCoarseDep(id, pipeWrite)
+	}
+	dstCoarseRecord(uintptr(unsafe.Pointer(e)), false)
+	if s != nil {
+		dstCoarseRecord(uintptr(unsafe.Pointer(&s.closeSync)), false)
+	}
+}
+
+func (e *dstPipeEnd) zeroIO(write bool) syscall.Errno {
+	e.coarseStateStep(nil, false, true)
+	if err := e.enter(); err != nil {
+		return dstFDErr(err)
+	}
+	defer e.p.mu.Unlock()
+	if errno := e.checkMountConnectedLocked(); errno != 0 {
+		return errno
+	}
+	okDir := e.canRead
+	if write {
+		okDir = e.canWrite
+	}
+	if e.opath || !okDir {
+		return syscall.EBADF
+	}
+	return 0
+}
+
+func (e *dstPipeEnd) readForState(s *dstFileState, b []byte, afterDep bool) (n int, err error) {
+	p := e.p
+	e.coarseStateStep(s, true, afterDep)
+	if s != nil && s.pollable && dstFSActive() && dstInSimBubble() {
+		dstCoarseRecord(uintptr(unsafe.Pointer(&s.rd)), false)
 	}
 	var kbuf []byte
 	err = func() error {
-		if err := e.enter(); err != nil {
+		if err := e.enterForState(s); err != nil {
 			return err
 		}
 		defer p.mu.Unlock()
-		// Host-probed entry order for reads: the closed-fd check, then the
-		// zero-length early return — ahead of the deadline and access-mode
-		// checks (r.Read(nil) with an expired deadline, and w.Read(nil), are
-		// both (0, nil) on the host; a closed own end is ErrClosed even for
-		// zero-length).
-		if e.ownClosed() {
-			return poll.ErrFileClosing
+		if errno := e.checkMountConnectedLocked(); errno != 0 {
+			return errno
 		}
-		if len(b) == 0 {
+		if s != nil && len(b) == 0 {
 			return nil
 		}
+		first := true
 		for {
-			// Host-probed loop order: closed fd (re-checked after every wait —
-			// close while blocked), then expired deadline, then the
-			// access-mode check (an expired read deadline on the WRITE end
-			// still wins over EBADF).
-			if e.ownClosed() {
-				return poll.ErrFileClosing
+			if !first {
+				if e.ownClosedLocked() {
+					return poll.ErrFileClosing
+				}
+				if errno := e.checkMountConnectedLocked(); errno != 0 {
+					return errno
+				}
 			}
-			if e.deadlineExpired(true) {
+			if s != nil && s.pollable && (first || e.nonblock) && e.stateDeadlineExpiredLocked(s, true) {
 				return poll.ErrDeadlineExceeded
 			}
-			if !e.reader {
-				return syscall.EBADF
+			if first {
+				first = false
+				if e.opath || !e.canRead {
+					return syscall.EBADF
+				}
 			}
 			if len(p.buf) > 0 {
 				take := min(len(b), len(p.buf))
@@ -230,15 +613,21 @@ func (e *dstPipeEnd) read(b []byte) (n int, err error) {
 				copy(kbuf, p.buf[:take])
 				p.buf = p.buf[:copy(p.buf, p.buf[take:])]
 				dstKernelRaceAcquire(unsafe.Pointer(&p.raceSync))
-				p.bump() // space freed: wake blocked writers
+				p.bumpIO()
 				return nil
 			}
-			if p.wclosed {
+			if p.writers == 0 {
 				dstKernelRaceAcquire(unsafe.Pointer(&p.raceSync))
 				dstKernelRaceAcquire(unsafe.Pointer(&p.eofSync))
+				dstKernelRaceAcquire(unsafe.Pointer(&p.openSync))
 				return io.EOF
 			}
-			e.wait(true)
+			if e.nonblock && (s == nil || !s.pollable) {
+				return syscall.EAGAIN
+			}
+			if werr := e.waitForStateLocked(s, true, s != nil && s.pollable && e.nonblock, 0); werr != nil {
+				return werr
+			}
 		}
 	}()
 	if len(kbuf) > 0 {
@@ -247,32 +636,43 @@ func (e *dstPipeEnd) read(b []byte) (n int, err error) {
 	return n, err
 }
 
-func (e *dstPipeEnd) write(b []byte) (n int, err error) {
-	p := e.p
-	pipeID := uintptr(unsafe.Pointer(p))
-	if dstFSActive() && dstInSimBubble() {
-		dstCoarseDep(pipeID, true)
-		dstCoarseRecord(uintptr(unsafe.Pointer(&e.closeSync)), false)
-		dstCoarseRecord(uintptr(unsafe.Pointer(&e.wd)), false)
+func (e *dstPipeEnd) checkWriteLiveLocked(s *dstFileState) error {
+	if errno := e.checkMountConnectedLocked(); errno != 0 {
+		return errno
 	}
-	// Host-probed entry order for writes — stricter than reads: closed fd,
-	// then expired deadline, then access mode, and only then the
-	// zero-length early return (w.Write(nil) with an expired write
-	// deadline is ErrDeadlineExceeded and r.Write(nil) is EBADF on the
-	// host), which in turn precedes the EPIPE check (w.Write(nil) with the
-	// read end closed is (0, nil)).
+	if s != nil && s.pollable && e.nonblock && e.stateDeadlineExpiredLocked(s, false) {
+		return poll.ErrDeadlineExceeded
+	}
+	if e.p.readers == 0 {
+		dstKernelRaceAcquire(unsafe.Pointer(&e.p.epipeSync))
+		return syscall.EPIPE
+	}
+	return nil
+}
+
+func (e *dstPipeEnd) writeForState(s *dstFileState, b []byte, afterDep bool) (n int, err error) {
+	p := e.p
+	e.coarseStateStep(s, true, afterDep)
+	if dstFSActive() && dstInSimBubble() {
+		if s != nil && s.pollable {
+			dstCoarseRecord(uintptr(unsafe.Pointer(&s.wd)), false)
+		}
+		if p.node != nil && len(b) > 0 && !e.opath && e.canWrite {
+			dstCoarseNodeRecord(p.node, true)
+		}
+	}
 	done, entryErr := func() (bool, error) {
-		if err := e.enter(); err != nil {
+		if err := e.enterForState(s); err != nil {
 			return true, err
 		}
 		defer p.mu.Unlock()
-		if e.ownClosed() {
-			return true, poll.ErrFileClosing
+		if errno := e.checkMountConnectedLocked(); errno != 0 {
+			return true, errno
 		}
-		if e.deadlineExpired(false) {
+		if s != nil && s.pollable && e.stateDeadlineExpiredLocked(s, false) {
 			return true, poll.ErrDeadlineExceeded
 		}
-		if e.reader {
+		if e.opath || !e.canWrite {
 			return true, syscall.EBADF
 		}
 		if len(b) == 0 {
@@ -283,285 +683,548 @@ func (e *dstPipeEnd) write(b []byte) (n int, err error) {
 	if done {
 		return 0, entryErr
 	}
+
 	for n < len(b) {
 		remLen := len(b) - n
 		want, waitErr := func() (int, error) {
-			if err := e.enter(); err != nil {
+			if err := e.enterForState(s); err != nil {
 				return 0, err
 			}
 			defer p.mu.Unlock()
+			first := true
 			for {
-				// Same host-probed order as read; EPIPE after them. A wake-up
-				// that lands on an error path reports the bytes already
-				// transferred alongside the error (host-probed partial count).
-				if e.ownClosed() {
+				if !first && e.ownClosedLocked() {
 					return 0, poll.ErrFileClosing
 				}
-				if e.deadlineExpired(false) {
-					return 0, poll.ErrDeadlineExceeded
-				}
-				if e.reader {
-					return 0, syscall.EBADF
-				}
-				if p.rclosed {
-					dstKernelRaceAcquire(unsafe.Pointer(&p.epipeSync))
-					return 0, syscall.EPIPE
+				first = false
+				if cerr := e.checkWriteLiveLocked(s); cerr != nil {
+					return 0, cerr
 				}
 				free := dstPipeCap - len(p.buf)
 				if remLen <= dstPipeBuf {
-					// PIPE_BUF atomicity: the remainder goes in whole or not at
-					// all, so concurrent small writes never interleave.
 					if free >= remLen {
 						return remLen, nil
 					}
 				} else if free > 0 {
 					return min(free, remLen), nil
 				}
-				e.wait(false)
+				if e.nonblock && (s == nil || !s.pollable) {
+					return 0, syscall.EAGAIN
+				}
+				needWriteSpace := 1
+				if remLen <= dstPipeBuf {
+					needWriteSpace = remLen
+				}
+				if werr := e.waitForStateLocked(s, false, s != nil && s.pollable && e.nonblock, needWriteSpace); werr != nil {
+					return 0, werr
+				}
 			}
 		}()
 		if waitErr != nil {
 			return n, waitErr
 		}
-		// Copy only this chunk outside p.mu so caller slice accesses remain
-		// race- and DPOR-visible per chunk and mapping traps/panics never hold
-		// kernel locks.
 		chunk := make([]byte, want)
 		copy(chunk, b[n:n+want])
-		wrote, postErr := func() (int, error) {
-			if err := e.enter(); err != nil {
-				return 0, err
+		wrote, stopSingleCall, postErr := func() (int, bool, error) {
+			if err := e.enterForState(s); err != nil {
+				return 0, false, err
 			}
 			defer p.mu.Unlock()
-			if e.ownClosed() {
-				return 0, poll.ErrFileClosing
-			}
-			if e.deadlineExpired(false) {
-				return 0, poll.ErrDeadlineExceeded
-			}
-			if e.reader {
-				return 0, syscall.EBADF
-			}
-			if p.rclosed {
-				dstKernelRaceAcquire(unsafe.Pointer(&p.epipeSync))
-				return 0, syscall.EPIPE
+			if cerr := e.checkWriteLiveLocked(s); cerr != nil {
+				return 0, false, cerr
 			}
 			free := dstPipeCap - len(p.buf)
+			singleNB := s == nil && e.nonblock
+			needSpace := 1
 			if remLen <= dstPipeBuf {
-				if free < len(chunk) {
-					return 0, nil // raced with another writer; re-wait
-				}
-				p.buf = append(p.buf, chunk...)
-				dstKernelRaceReleaseMerge(unsafe.Pointer(&p.raceSync))
-				p.bump()
-				return len(chunk), nil
+				needSpace = len(chunk)
 			}
-			if free == 0 {
-				return 0, nil // raced with another writer; re-wait
+			if free < needSpace {
+				if e.nonblock && (s == nil || !s.pollable) {
+					return 0, false, syscall.EAGAIN
+				}
+				return 0, false, nil
 			}
 			k := min(free, len(chunk))
 			p.buf = append(p.buf, chunk[:k]...)
+			e.touchNamedFIFOModTimeLocked()
 			dstKernelRaceReleaseMerge(unsafe.Pointer(&p.raceSync))
-			p.bump() // data available: wake blocked readers
-			return k, nil
+			p.bumpIO()
+			return k, singleNB, nil
 		}()
 		n += wrote
 		if postErr != nil {
 			return n, postErr
 		}
+		if stopSingleCall && wrote > 0 {
+			return n, nil
+		}
 	}
 	return n, nil
 }
 
-// pread/pwrite: a pipe is not seekable, and deadlines deliberately do NOT
-// apply — host poll.FD.Pread/Pwrite bypass the poller entirely ("using the
-// poller doesn't make sense for pread"): only the closed check precedes the
-// syscall, so ESPIPE wins even over an expired deadline (host-probed).
-func (e *dstPipeEnd) pread(b []byte, off int64) (int, error) {
-	return 0, e.simpleErr(syscall.ESPIPE)
+func (e *dstPipeEnd) positionalErrForState(s *dstFileState, afterDep bool) error {
+	e.coarseStateStep(s, false, afterDep)
+	if err := e.enterForState(s); err != nil {
+		return err
+	}
+	defer e.p.mu.Unlock()
+	if e.opath {
+		return syscall.EBADF
+	}
+	return syscall.ESPIPE
 }
 
-func (e *dstPipeEnd) pwrite(b []byte, off int64) (int, error) {
-	return 0, e.simpleErr(syscall.ESPIPE)
+func (e *dstPipeEnd) preadForState(s *dstFileState, _ int64, afterDep bool) (int, error) {
+	return 0, e.positionalErrForState(s, afterDep)
 }
 
-func (e *dstPipeEnd) seek(offset int64, whence int) (int64, error) {
-	e.coarseCloseRead()
-	if err := e.enter(); err != nil {
+func (e *dstPipeEnd) pwriteForState(s *dstFileState, _ int64, afterDep bool) (int, error) {
+	return 0, e.positionalErrForState(s, afterDep)
+}
+
+func (e *dstPipeEnd) seekForState(s *dstFileState, afterDep bool) (int64, error) {
+	e.coarseStateStep(s, false, afterDep)
+	if err := e.enterForState(s); err != nil {
 		return 0, err
 	}
 	defer e.p.mu.Unlock()
-	if e.ownClosed() {
-		return 0, poll.ErrFileClosing
+	if e.opath {
+		return 0, syscall.EBADF
 	}
 	return 0, syscall.ESPIPE
 }
 
-func (e *dstPipeEnd) truncate(size int64) error {
-	return e.simpleErr(syscall.EINVAL)
-}
-
-// sync: fsync(2) on a pipe is EINVAL — a pipe has no durable image, and is
-// deliberately outside the filesystem durability contract.
-func (e *dstPipeEnd) sync() error {
-	return e.simpleErr(syscall.EINVAL)
-}
-
-func (e *dstPipeEnd) chdirHandle() error {
-	return e.simpleErr(syscall.ENOTDIR)
-}
-
-// simpleErr is the shared shape of the always-failing metadata ops: validate
-// the run, report closure, then the fixed errno.
-func (e *dstPipeEnd) simpleErr(errno error) error {
-	e.coarseCloseRead()
-	if err := e.enter(); err != nil {
+func (e *dstPipeEnd) truncateForState(s *dstFileState, size int64) error {
+	e.coarseStateStep(s, false, false)
+	if err := e.enterForState(s); err != nil {
 		return err
 	}
 	defer e.p.mu.Unlock()
-	if e.ownClosed() {
-		return poll.ErrFileClosing
+	if size < 0 {
+		return syscall.EINVAL
 	}
-	return errno
+	if e.opath {
+		return syscall.EBADF
+	}
+	return syscall.EINVAL
 }
 
-func (e *dstPipeEnd) readdir(n int, _ readdirMode, _ bool) ([]string, []DirEntry, []FileInfo, error) {
-	e.coarseCloseRead()
-	if err := e.enter(); err != nil {
+func (e *dstPipeEnd) syncForState(s *dstFileState, afterDep bool) error {
+	e.coarseStateStep(s, false, afterDep)
+	if err := e.enterForState(s); err != nil {
+		return err
+	}
+	defer e.p.mu.Unlock()
+	if e.opath {
+		return syscall.EBADF
+	}
+	return syscall.EINVAL
+}
+
+func (e *dstPipeEnd) chdirForState(s *dstFileState) error {
+	e.coarseStateStep(s, false, false)
+	if err := e.enterForState(s); err != nil {
+		return err
+	}
+	defer e.p.mu.Unlock()
+	if errno := e.checkMountConnectedLocked(); errno != 0 {
+		return errno
+	}
+	return syscall.ENOTDIR
+}
+
+func (e *dstPipeEnd) readdirForState(s *dstFileState) ([]string, []DirEntry, []FileInfo, error) {
+	e.coarseStateStep(s, false, false)
+	if err := e.enterForState(s); err != nil {
 		return nil, nil, nil, err
 	}
 	defer e.p.mu.Unlock()
-	if e.ownClosed() {
-		return nil, nil, nil, poll.ErrFileClosing
+	if e.opath {
+		return nil, nil, nil, syscall.EBADF
 	}
 	return nil, nil, nil, syscall.ENOTDIR
 }
 
-func (e *dstPipeEnd) chmodHandle(mode FileMode) error {
-	if dstFSActive() && dstInSimBubble() {
-		dstCoarseDep(uintptr(unsafe.Pointer(e.p)), true)
-		dstCoarseRecord(uintptr(unsafe.Pointer(&e.closeSync)), false)
+func (e *dstPipeEnd) chmodForState(s *dstFileState, mode FileMode) error {
+	e.coarseStateStep(s, true, false)
+	if err := s.pipeHandleErr(); err != nil {
+		return err
 	}
+	e.diskDelay()
 	if err := e.enter(); err != nil {
 		return err
 	}
 	defer e.p.mu.Unlock()
-	if e.ownClosed() {
-		return poll.ErrFileClosing
+	if e.opath {
+		return syscall.EBADF
+	}
+	if e.p.node != nil {
+		dstFS.mu.Lock()
+		defer dstFS.mu.Unlock()
+		if errno := e.mnt.checkConnectedLocked(false); errno != 0 {
+			return errno
+		}
+		if errno := e.mnt.checkWriteLocked(); errno != 0 {
+			return errno
+		}
+		e.p.node.chmodLocked(mode)
+		return nil
 	}
 	e.p.mode = e.p.mode&^dstFSModeMask | mode&dstFSModeMask
+	dstKernelRaceReleaseMerge(unsafe.Pointer(&e.p.metaSync))
 	return nil
 }
 
-func (e *dstPipeEnd) chownHandle(uid, gid int) error {
-	if dstFSActive() && dstInSimBubble() {
-		dstCoarseDep(uintptr(unsafe.Pointer(e.p)), true)
-		dstCoarseRecord(uintptr(unsafe.Pointer(&e.closeSync)), false)
+func (e *dstPipeEnd) chownForState(s *dstFileState, uid, gid int) error {
+	e.coarseStateStep(s, true, false)
+	if err := s.pipeHandleErr(); err != nil {
+		return err
 	}
+	e.diskDelay()
 	if err := e.enter(); err != nil {
 		return err
 	}
 	defer e.p.mu.Unlock()
-	if e.ownClosed() {
-		return poll.ErrFileClosing
+	if e.opath {
+		return syscall.EBADF
+	}
+	if e.p.node != nil {
+		dstFS.mu.Lock()
+		defer dstFS.mu.Unlock()
+		if errno := e.mnt.checkConnectedLocked(false); errno != 0 {
+			return errno
+		}
+		if errno := e.mnt.checkWriteLocked(); errno != 0 {
+			return errno
+		}
+		return e.p.node.chownLocked(uid, gid)
 	}
 	if errno := dstCheckChownCred(dstSimUID, uid, gid); errno != 0 {
 		return errno
 	}
 	e.p.mode = dstDropChownPrivBits(e.p.mode)
+	dstKernelRaceReleaseMerge(unsafe.Pointer(&e.p.metaSync))
 	return nil
 }
 
-func (e *dstPipeEnd) stat() (FileInfo, error) {
-	if dstFSActive() && dstInSimBubble() {
-		dstCoarseDep(uintptr(unsafe.Pointer(e.p)), false)
-		dstCoarseRecord(uintptr(unsafe.Pointer(&e.closeSync)), false)
+func dstFileInfoForAnonPipe(name string, p *dstPipe, mode FileMode, modTime time.Time) *dstFileInfo {
+	return &dstFileInfo{
+		name:     name,
+		size:     0,
+		mode:     ModeNamedPipe | mode,
+		modTime:  modTime,
+		ident:    p,
+		host:     p.host,
+		devMinor: dstPipefsDevMinor(p.host),
+		hasTree:  true,
+		ino:      p.ino,
+		nlink:    1,
+		uid:      dstSimUID,
+		gid:      dstSimGID,
 	}
-	if err := e.enter(); err != nil {
+}
+
+func (e *dstPipeEnd) statForState(s *dstFileState, afterDep bool) (FileInfo, error) {
+	e.coarseStateStep(s, false, afterDep)
+	if err := e.enterForState(s); err != nil {
 		return nil, err
 	}
 	defer e.p.mu.Unlock()
-	if e.ownClosed() {
-		return nil, poll.ErrFileClosing
-	}
 	name := "|0"
-	if !e.reader {
+	if !e.canRead && e.canWrite {
 		name = "|1"
 	}
-	return &dstFileInfo{
-		name:    name,
-		size:    0, // the host reports st_size 0 for pipes regardless of buffered bytes
-		mode:    ModeNamedPipe | e.p.mode,
-		modTime: e.p.ctime,
-		ident:   e.p,
-		nlink:   1,
-		uid:     dstSimUID,
-		gid:     dstSimGID,
-	}, nil
+	if s != nil {
+		name = filepathlite.Base(s.name)
+	}
+	if e.p.node != nil {
+		dstFS.mu.Lock()
+		defer dstFS.mu.Unlock()
+		if errno := e.mnt.checkConnectedLocked(false); errno != 0 {
+			return nil, errno
+		}
+		dstCoarseNodeRecord(e.p.node, false)
+		if s == nil && e.dentry != nil && e.dentry.name != "" {
+			name = e.dentry.name
+		}
+		return dstFileInfoForNode(name, e.p.node), nil
+	}
+	dstKernelRaceAcquire(unsafe.Pointer(&e.p.metaSync))
+	return dstFileInfoForAnonPipe(name, e.p, e.p.mode, e.p.ctime), nil
 }
 
-// setDeadline. On a leaked end the enter() fence error surfaces BARE (the
-// setDeadline funnels never wrap) — consistent with every other SetDeadline
-// error shape, which the host also reports unwrapped.
-func (e *dstPipeEnd) setDeadline(rd, wd bool, t time.Time) error {
+func (e *dstPipeEnd) setDeadlineForState(s *dstFileState, rd, wd bool, t time.Time) error {
 	if dstFSActive() && dstInSimBubble() {
-		dstCoarseDep(uintptr(unsafe.Pointer(&e.closeSync)), false)
+		dstCoarseDep(uintptr(unsafe.Pointer(&s.closeSync)), false)
+		dstCoarseRecord(uintptr(unsafe.Pointer(e)), false)
 		if rd {
-			dstCoarseRecord(uintptr(unsafe.Pointer(&e.rd)), true)
+			dstCoarseRecord(uintptr(unsafe.Pointer(&s.rd)), true)
 		}
 		if wd {
-			dstCoarseRecord(uintptr(unsafe.Pointer(&e.wd)), true)
+			dstCoarseRecord(uintptr(unsafe.Pointer(&s.wd)), true)
 		}
 	}
-	if err := e.enter(); err != nil {
+	if err := e.enterForState(s); err != nil {
 		return err
 	}
 	defer e.p.mu.Unlock()
-	if e.ownClosed() {
-		return poll.ErrFileClosing
+	if e.opath || !s.pollable {
+		return poll.ErrNoDeadline
 	}
 	if rd {
-		e.rd = t
+		s.rd = t
 	}
 	if wd {
-		e.wd = t
+		s.wd = t
 	}
-	e.p.bump() // wake blocked ops to re-arm against the new deadline
+	e.p.bump()
 	return nil
 }
 
-func (e *dstPipeEnd) coarseCloseDep() {
-	if dstFSActive() && dstInSimBubble() {
-		dstCoarseDep(uintptr(unsafe.Pointer(e.p)), true)
-		dstCoarseRecord(uintptr(unsafe.Pointer(&e.closeSync)), true)
+func (e *dstPipeEnd) coarseCloseStep(afterDep bool) {
+	if !dstFSActive() || !dstInSimBubble() {
+		return
 	}
+	id := uintptr(unsafe.Pointer(e.p))
+	if afterDep {
+		dstCoarseRecord(id, true)
+	} else {
+		dstCoarseDep(id, true)
+	}
+	dstCoarseRecord(uintptr(unsafe.Pointer(e)), true)
 }
 
-// closeFile closes this end. Unlike every other operation it is NOT fenced
-// outside the pipe's run: Close must always work (defers, finalizers — the
-// File finalizer runs it, possibly outside any bubble). It only flips state
-// under the mutex; the channel broadcast is skipped outside the run, where
-// no waiter can exist (the run's goroutines are gone with its bubble).
 func (e *dstPipeEnd) closeFile() error {
 	p := e.p
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e.ownClosed() {
+	if e.ownClosedLocked() {
 		return poll.ErrFileClosing
 	}
-	if e.reader {
-		p.rclosed = true
-	} else {
-		p.wclosed = true
+	e.closed = true
+	var droppedLastReader, droppedLastWriter bool
+	if e.countsActive {
+		e.countsActive = false
+		if e.canRead && p.readers > 0 {
+			p.readers--
+			droppedLastReader = p.readers == 0
+		}
+		if e.canWrite && p.writers > 0 {
+			p.writers--
+			droppedLastWriter = p.writers == 0
+		}
+		if p.readers == 0 && p.writers == 0 {
+			p.buf = nil
+		}
 	}
 	if dstFSActive() && p.epoch == dstFSEpoch() {
 		dstKernelRaceReleaseMerge(unsafe.Pointer(&e.closeSync))
-		if e.reader {
+		if droppedLastReader {
 			dstKernelRaceReleaseMerge(unsafe.Pointer(&p.epipeSync))
-		} else {
+		}
+		if droppedLastWriter {
 			dstKernelRaceReleaseMerge(unsafe.Pointer(&p.eofSync))
 		}
-		p.bump() // readers see EOF, writers EPIPE, blocked ops on this end ErrClosed
+		p.bumpIO()
 	}
 	return nil
+}
+
+func (e *dstPipeEnd) openSeqVal() uint64 { return e.openSeq }
+
+func (e *dstPipeEnd) lockTargetID() uintptr {
+	if e.p.node != nil {
+		return uintptr(unsafe.Pointer(e.p.node))
+	}
+	return uintptr(unsafe.Pointer(e.p))
+}
+
+func (e *dstPipeEnd) coarseLockDep(writeLockTable bool) {
+	e.p.mu.Lock()
+	live := !e.closed && e.p.epoch == dstFSEpoch()
+	e.p.mu.Unlock()
+	dstCoarseRecord(uintptr(unsafe.Pointer(e)), false)
+	if live {
+		dstCoarseRecord(e.lockTargetID(), writeLockTable)
+	}
+}
+
+func (e *dstPipeEnd) coarseLockWakeDep(writeLockTable bool) {
+	dstCoarseDep(uintptr(unsafe.Pointer(e)), false)
+	dstCoarseRecord(e.lockTargetID(), writeLockTable)
+}
+
+func (e *dstPipeEnd) lockTables() (*dstFlockState, *dstOFDState) {
+	if e.p.node != nil {
+		return &e.p.node.flock, &e.p.node.ofd
+	}
+	return &e.p.flock, &e.p.ofd
+}
+
+func (e *dstPipeEnd) enterLock() (flock *dstFlockState, ofd *dstOFDState, canRead, canWrite bool, seekCur, seekEnd int64, err error) {
+	if err := e.enter(); err != nil {
+		return nil, nil, false, false, 0, 0, err
+	}
+	dstFS.mu.Lock()
+	dstFSRoll()
+	if e.mnt != nil {
+		if errno := e.mnt.checkConnectedLocked(false); errno != 0 {
+			dstFS.mu.Unlock()
+			e.p.mu.Unlock()
+			return nil, nil, false, false, 0, 0, errno
+		}
+	}
+	fl, of := e.lockTables()
+	return fl, of, e.canRead, e.canWrite, 0, 0, nil
+}
+
+func (e *dstPipeEnd) leaveLock() {
+	dstFS.mu.Unlock()
+	e.p.mu.Unlock()
+}
+
+func (e *dstPipeEnd) flockClosedInRun() bool {
+	e.p.mu.Lock()
+	defer e.p.mu.Unlock()
+	return dstFSActive() && e.closed && e.p.epoch == dstFSEpoch()
+}
+
+func (e *dstPipeEnd) enterClosedLock() (flock *dstFlockState, ofd *dstOFDState, errno syscall.Errno) {
+	dstFS.mu.Lock()
+	if e.mnt != nil {
+		if cerr := e.mnt.checkConnectedLocked(false); cerr != 0 {
+			dstFS.mu.Unlock()
+			return nil, nil, cerr
+		}
+	}
+	fl, of := e.lockTables()
+	return fl, of, 0
+}
+
+func (e *dstPipeEnd) storePendingLocksLocked(_, _, _, _ bool) {}
+
+func (e *dstPipeEnd) pinOpenLocked(proc uint32) {
+	e.refs++
+	if e.procRefs == nil {
+		e.procRefs = make(map[uint32]int)
+	}
+	if e.procRefs[proc] == 0 {
+		if dstFS.procPins == nil {
+			dstFS.procPins = make(map[uint32][]dstLockableDesc)
+		}
+		dstFS.procPins[proc] = append(dstFS.procPins[proc], e)
+	}
+	e.procRefs[proc]++
+}
+
+func (e *dstPipeEnd) unpinOpen(proc uint32) {
+	dstKernelSectionEnter()
+	defer dstKernelSectionExit()
+	e.p.mu.Lock()
+	dstFS.mu.Lock()
+	if e.procRefs[proc] > 0 {
+		e.procRefs[proc]--
+		if e.procRefs[proc] == 0 {
+			delete(e.procRefs, proc)
+			if len(e.procRefs) == 0 {
+				e.procRefs = nil
+			}
+			dstRemoveProcPinLocked(proc, e)
+		}
+		e.refs--
+	}
+	if !e.closed || e.mntReleased || e.refs > 0 {
+		dstFS.mu.Unlock()
+		e.p.mu.Unlock()
+		return
+	}
+	e.finishReleaseLocked()
+	dstUnregisterOpenFile(e)
+}
+
+func (e *dstPipeEnd) releaseProcPin(proc uint32) {
+	e.p.mu.Lock()
+	dstFS.mu.Lock()
+	n := e.procRefs[proc]
+	delete(e.procRefs, proc)
+	if len(e.procRefs) == 0 {
+		e.procRefs = nil
+	}
+	e.refs -= n
+	if !e.closed || e.mntReleased || e.refs > 0 {
+		dstFS.mu.Unlock()
+		e.p.mu.Unlock()
+		return
+	}
+	e.finishReleaseLocked()
+	dstUnregisterOpenFile(e)
+}
+
+func (e *dstPipeEnd) releaseResources(force bool) bool {
+	e.p.mu.Lock()
+	dstFS.mu.Lock()
+	if (!e.closed && !force) || e.mntReleased || (!force && e.refs > 0) {
+		dstFS.mu.Unlock()
+		e.p.mu.Unlock()
+		return false
+	}
+	e.finishReleaseLocked()
+	return true
+}
+
+// finishReleaseLocked drops e's open-description mount, inode, and advisory
+// lock references, consuming both e.p.mu and dstFS.mu in canonical lock order.
+func (e *dstPipeEnd) finishReleaseLocked() {
+	e.mntReleased = true
+	for proc := range e.procRefs {
+		dstRemoveProcPinLocked(proc, e)
+	}
+	e.procRefs = nil
+	e.refs = 0
+	p := e.p
+	node := p.node
+	mnt := e.mnt
+	epoch := p.epoch
+	e.mnt = nil
+	e.dentry = nil
+	e.p.mu.Unlock()
+
+	if dstFSActive() && epoch == dstFSEpoch() {
+		if node != nil {
+			if dstFS.disks != nil && dstFS.epoch == epoch {
+				hasFlock := node.flock.hasOwner(e)
+				hasOFD := node.ofd.hasOwner(e)
+				if hasFlock || hasOFD {
+					dstCoarseRecord(uintptr(unsafe.Pointer(node)), true)
+					if hasFlock {
+						node.flock.unlock(e)
+					}
+					if hasOFD {
+						node.ofd.unlockOwner(e)
+					}
+				}
+				if mnt != nil {
+					mnt.dropOpenRefLocked(false)
+				}
+				if node.openFiles > 0 {
+					node.openFiles--
+					dstNodeNotifyPinDropLocked(node)
+				}
+			}
+		} else if dstFS.epoch == epoch {
+			hasFlock := p.flock.hasOwner(e)
+			hasOFD := p.ofd.hasOwner(e)
+			if hasFlock || hasOFD {
+				dstCoarseRecord(uintptr(unsafe.Pointer(p)), true)
+				if hasFlock {
+					p.flock.unlock(e)
+				}
+				if hasOFD {
+					p.ofd.unlockOwner(e)
+				}
+			}
+		}
+	}
+	dstFS.mu.Unlock()
 }

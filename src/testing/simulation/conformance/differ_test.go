@@ -26,6 +26,7 @@ func fullAllowlist() []allowEntry {
 	all = append(all, fsAllowlist()...)
 	all = append(all, rootAllowlist()...)
 	all = append(all, pipeAllowlist()...)
+	all = append(all, fifoAllowlist()...)
 	all = append(all, tcpAllowlist()...)
 	all = append(all, udpAllowlist()...)
 	return all
@@ -73,15 +74,6 @@ func TestDSTConformanceAllowlistMatchesOnlyRecordedShapes(t *testing.T) {
 			simOK:    outcome{N: -1, State: "kind=f perm=0666 size=3"},
 			hostMiss: outcome{N: -1, State: "kind=f perm=0600 size=3"}, // unrelated to 0666&^umask
 			simMiss:  outcome{N: -1, State: "kind=f perm=0666 size=3"},
-		},
-		{
-			name:     "pipe-fd",
-			key:      "pipe-fd-fenced",
-			op:       op{name: "pipe-fd(slot 3)"},
-			hostOK:   outcome{N: -1, State: "fd=ok"},
-			simOK:    outcome{Err: "panic:dst-unsupported", N: -1},
-			hostMiss: outcome{N: -1, State: "fd=ok"},
-			simMiss:  outcome{Err: "panic:opaque", N: -1},
 		},
 		{
 			name:     "first-write-after-fin",
@@ -307,6 +299,9 @@ func TestDSTConformanceGeneratorDeterminism(t *testing.T) {
 		if a, b := opNames(genPipeOps(seed, 120)), opNames(genPipeOps(seed, 120)); !slices.Equal(a, b) {
 			t.Errorf("pipe generator diverged from itself at seed %d", seed)
 		}
+		if a, b := opNames(genFIFOOps(seed, 100)), opNames(genFIFOOps(seed, 100)); !slices.Equal(a, b) {
+			t.Errorf("fifo generator diverged from itself at seed %d", seed)
+		}
 		if a, b := opNames(genTCPOps(seed, 80)), opNames(genTCPOps(seed, 80)); !slices.Equal(a, b) {
 			t.Errorf("tcp generator diverged from itself at seed %d", seed)
 		}
@@ -324,6 +319,9 @@ func TestDSTConformanceGeneratorDeterminism(t *testing.T) {
 	}
 	if slices.Equal(opNames(genUDPOps(1, 90)), opNames(genUDPOps(2, 90))) {
 		t.Error("udp generator emitted identical sequences for different seeds")
+	}
+	if slices.Equal(opNames(genFIFOOps(1, 100)), opNames(genFIFOOps(2, 100))) {
+		t.Error("fifo generator emitted identical sequences for different seeds")
 	}
 }
 
@@ -343,6 +341,10 @@ func TestDSTConformanceSimSameSeedStable(t *testing.T) {
 	pipeOps := genPipeOps(seed, 100)
 	if a, b := runOpsSim(t, seed, pipeOps), runOpsSim(t, seed, pipeOps); !slices.Equal(a, b) {
 		t.Error("pipe sim leg transcript differs across same-seed runs")
+	}
+	fifoOps := genFIFOOps(seed, 90)
+	if a, b := runOpsSim(t, seed, fifoOps), runOpsSim(t, seed, fifoOps); !slices.Equal(a, b) {
+		t.Error("fifo sim leg transcript differs across same-seed runs")
 	}
 	tcpOps := genTCPOps(seed, 60)
 	if a, b := runOpsSim(t, seed, tcpOps), runOpsSim(t, seed, tcpOps); !slices.Equal(a, b) {

@@ -4,8 +4,9 @@
 
 // Package conformance holds the differential host-vs-sim conformance
 // harness for the deterministic simulation's modeled I/O surfaces:
-// pipes, TCP, UDP, os.Root, and the simulated VFS covering owner DAC,
-// Chown, symlinks, mounts, xattrs, virtual FDs, and O_PATH/openat2. The
+// pipes, named FIFOs, TCP, UDP, os.Root, and the simulated VFS covering
+// owner DAC, Chown, symlinks, mounts, xattrs, virtual FDs, and
+// O_PATH/openat2. The
 // package carries no library code: everything lives in -tags dst Linux
 // test files run by the `test:conformance` Taskfile leg.
 //

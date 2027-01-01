@@ -165,6 +165,7 @@ func dstRestoreNodeLocked(node *dstFSNode, restored, ancestors map[*dstFSNode]bo
 	node.modTime = node.syncedModTime
 	node.xattrs = dstCloneXattrs(node.syncedXattrs)
 	node.unlinked = false
+	node.fifo = nil
 	// Advisory locks need no explicit clearing here: every flock is owned by a
 	// virtual descriptor, and dstCloseHostFilesFor released the host's entire
 	// descriptor table before the disk was restored — the locks went with it.
