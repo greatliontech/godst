@@ -9,17 +9,20 @@ resolved entry is deleted.
 
 ## Open
 
-- **remaining L3 fault primitives (`OOM`, `Straggle`, `PauseProcess`/`PauseHost`, stream `ShortRead`, disk latency jitter, `EvictCache`)** —
-  Lands: pending feature (`godst` L3 fault-primitives completion track, ahead of
-  L4 fault orchestration). Completes allocation-budget `OOM` self-crash,
-  `Straggle` runnable-priority floor, virtual-time process/host freeze
-  (`PauseProcess` / `PauseHost` advancing universe virtual time across the
-  pause), seeded TCP/pipe read-boundary splitting, seeded `SlowDisk` tail-latency
-  jitter, and spontaneous clean page-cache eviction surfacing `CorruptFile`
-  platter bit-rot on live hosts. See
+- **remaining L3 fault primitives (`OOM`, `Straggle*`, `PauseProcess`/`PauseHost`, stream `ShortRead`, `SlowDiskJitter`, `EvictCache`/`EvictCacheFile`)** —
+  Lands: chunks 15 and 16 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md)
+  (ahead of L4 fault orchestration). Completes per-invocation allocation-budget
+  `OOM` self-crash (`ProcessConfig.MemoryLimit` and `LimitProcessMemory`),
+  `StraggleProcess`/`StraggleHost` runnable-priority floor, virtual-time
+  process/host freeze (`PauseProcess` / `PauseHost` advancing universe virtual
+  time across the pause), seeded TCP/`AF_UNIX`/pipe stream read-boundary
+  splitting (`Options.ShortRead`), seeded `SlowDiskJitter` tail-latency draws,
+  and spontaneous clean page-cache eviction (`EvictCache` / `EvictCacheFile`)
+  surfacing `CorruptFile` platter bit-rot on live hosts. See
   [l3-gray-and-resource-faults.md](l3-gray-and-resource-faults.md).
 - **declarative fault orchestration, seeded `FaultPolicy` exploration, `Reached` non-vacuity gates, and `WitnessLog` (`Options.Faults`, `Options.FaultPolicy`, `Failure.Faults`)** —
   Lands: pending feature (`godst` L4 fault-orchestration track; follows
+  [virtual-process-signals.md](virtual-process-signals.md) and
   [l3-gray-and-resource-faults.md](l3-gray-and-resource-faults.md)). Adds
   declarative `{Kind, Victim, Activation}` fault sets across
   `RunWith`/`TestWith`/`World`/`WorldTest`/`ExploreWith`/`ExploreTest`,
@@ -41,10 +44,10 @@ resolved entry is deleted.
   deterministic `MaxShrinkTrials` convergence reporting. See
   [failure-shrinking.md](failure-shrinking.md).
 - **deterministic virtual process signals (`os/signal`, `SignalProcess`, `syscall.Kill(pid, sig)`)** —
-  Lands: pending feature (`godst` process-lifecycle track; follows L4 fault
-  orchestration). Models per-`(host, procSlot)` virtual signal tables for
-  in-bubble `os/signal` without mutating host `rt_sigaction` state, plus
-  `simulation.SignalProcess` and namespace-scoped `syscall.Kill(pid, sig)` for
+  Lands: chunk 14 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md).
+  Models per-`(host, procSlot)` virtual signal tables for in-bubble `os/signal`
+  without mutating host `rt_sigaction` state, plus `simulation.SignalProcess`
+  and namespace-scoped `syscall.Kill(pid, sig)` / `SYS_KILL` / `SYS_TGKILL` for
   graceful `SIGTERM`/`SIGINT`/`SIGHUP` drain vs. `SIGKILL`/`CrashHost` races.
   See [virtual-process-signals.md](virtual-process-signals.md).
 - **simulated `/dev/fuse` character device and Linux FUSE wire-protocol bridge (`hanwen/go-fuse/v2` `DirectMount`, async `FUSE_RELEASE` vs. `Unmount` `EBUSY`, `CrashProcess -> ECONNABORTED` / `ENOTCONN`)** —
@@ -64,7 +67,7 @@ resolved entry is deleted.
   `CrashProcess -> ECONNABORTED / ENOTCONN` recovery via `MNT_DETACH`. See
   [simulated-fuse.md](simulated-fuse.md).
 - **simulated local IPC (`AF_UNIX` `unix` / `unixpacket` / `unixgram`, `@abstract`, `SO_PEERCRED`, `SCM_RIGHTS`, `socketpair`, named FIFO `S_IFIFO` stream I/O, and pipe virtual FDs)** —
-  Lands: chunks 7 and 12 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md).
+  Lands: chunks 7 and 13 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md).
   Models stream, seqpacket, and datagram Unix domain sockets returning concrete
   `*net.UnixConn`/`*net.UnixListener` over per-host VFS `ModeSocket` entries and
   abstract `@name` namespaces (plus `SO_PEERCRED`, `SCM_RIGHTS`, and
@@ -86,7 +89,9 @@ resolved entry is deleted.
   zero retrofit to existing `testing/simulation` signatures or filesystem
   consumers). See [raw-and-zoned-block-devices.md](raw-and-zoned-block-devices.md).
 - **declarative sub-host process UTS and root-directory overrides (`ProcessConfig.Hostname` / `RootDir`)** —
-  Lands: deferred until triggered by user if a co-pod container workload requires
-  distinct hostnames or chroot trees on a shared host filesystem (user-authorized
-  deferral; zero retrofit — additive fields on `ProcessConfig`). See
-  [sub-host-process-uts-and-rootdir.md](sub-host-process-uts-and-rootdir.md).
+  Lands: chunk 12 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md)
+  (ahead of `AF_UNIX` so filesystem `S_IFSOCK` sockets inherit per-invocation
+  `RootDir` `RESOLVE_IN_ROOT` confinement on pass 1). Adds optional
+  `ProcessConfig.Hostname` and `ProcessConfig.RootDir` overrides for co-pod
+  multi-container workloads sharing a simulated `Host` filesystem and loopback.
+  See [sub-host-process-uts-and-rootdir.md](sub-host-process-uts-and-rootdir.md).

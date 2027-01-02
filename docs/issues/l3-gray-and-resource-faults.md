@@ -1,9 +1,9 @@
 # Remaining L3 fault axes: `OOM`, `Straggle`, `Pause*` virtual-time freeze, stream short-reads, and storage gray failures
 
-**Lands:** pending feature — `godst` L3 fault-primitives completion track (lands
-ahead of [declarative-faults-and-policy-exploration.md](declarative-faults-and-policy-exploration.md)
+**Lands:** chunks 15 and 16 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md)
+(lands ahead of [declarative-faults-and-policy-exploration.md](declarative-faults-and-policy-exploration.md)
 so L4's declarative `Fault` / `FaultPolicy` algebra and shrinker cover the
-complete L3 fault vocabulary in one `api/go1-godst.txt` addition).
+complete L3 and signal fault vocabulary).
 
 ## Context
 
@@ -41,34 +41,41 @@ orchestration closes five real-world degrees of freedom:
 
 ## Scope
 
-1. **Allocation-triggered `OOM` kill (`OOM` / process allocation budget):**
-   - Trigger an organic `CrashProcess` self-crash when a simulated `(host, proc)`
-     crosses a configured cumulative (or per-invocation) byte allocation budget
-     in `dstProcAllocBytes` (above the sub-observable allocator noise band,
-     `DST-MEMALLOC-DET`).
+1. **Allocation-triggered `OOM` kill (`ProcessConfig.MemoryLimit` and `LimitProcessMemory` / `UnlimitProcessMemory`):**
+   - Trigger an organic `CrashProcess` self-crash outside modeled kernel sections
+     (`dstInKernelSection() == 0 && gp.m.locks == 0`) when a simulated
+     `(host, proc)` invocation's allocation delta since start in
+     `dstProcAllocBytes` crosses its configured byte budget (above the
+     sub-observable allocator noise band, `DST-MEMALLOC-DET`), giving restarted
+     invocations a fresh budget.
 2. **Scheduling straggler (`StraggleProcess` / `StraggleHost` + `Unstraggle*`):**
    - Pin a victim `(host, proc)`'s or `host`'s runnable goroutines to a floor
-     priority at `dstSchedSelect` (`DST-SCHED-1` sound: reorders only already-runnable
-     goroutines).
+     priority at `dstSchedSelect` under `Random` and `PCT` (`DST-SCHED-1` sound:
+     reorders only already-runnable goroutines while preserving `Explore`
+     completeness).
 3. **Virtual-time process/host freeze (`PauseProcess(host, proc, d)` / `PauseHost(host, d)`):**
-   - Park all goroutines belonging to the victim `(host, proc)` or `host` across
-     a universe base-virtual-time barrier `[now, now + d]` without closing open
-     FDs/sockets, releasing locks, or discarding memory, allowing virtual timers,
-     peer elections, and network/retransmit horizons to advance across the pause
-     before the victim's goroutines become runnable again at `now + d` (unless
-     killed earlier by `CrashProcess` / `CrashHost`).
-4. **Stream read-boundary fragmentation (`ReadSplit` / `ShortRead` policy):**
-   - When enabled on `Options` / `NetworkConfig`, draw seeded `1..avail` read
-     chunk boundaries from stream-isolated `dstFaultRand` on `dstWireEnd` (TCP)
-     and `dstPipeEnd` (pipes), preserving FIFO byte order (`DST-NET-FIFO`) and
-     `PIPE_BUF` write atomicity while exercising partial-read framing paths.
-5. **Storage tail-latency jitter & clean page-cache eviction (`EvictCache`):**
-   - Extend per-host `SlowDisk` policy with seeded `[0, jitter)` virtual delay
-     draws from `dstFaultRand` (mirroring `LinkConfig.Jitter`).
-   - Add `EvictCache(host)` (and per-file form) evicting clean synced 4 KiB
-     pages so any pending `CorruptFile` platter bit-rot (`node.rot`) reloads
-     into live `node.data` without requiring a `CrashHost` reboot, while leaving
-     dirty unsynced pages untouched (`DST-FAULT-SOUND`).
+   - Durably park all goroutines belonging to the victim `(host, proc)` or `host`
+     across a universe base-virtual-time barrier `[now, now + d]` without closing
+     open FDs/sockets, releasing locks, or discarding memory, allowing virtual
+     timers, peer elections, and network/retransmit horizons to advance across
+     the pause before the victim's goroutines become runnable again at `now + d`
+     (unless killed earlier by `CrashProcess` / `CrashHost`).
+4. **Stream read-boundary fragmentation (`Options.ShortRead`):**
+   - When `Options.ShortRead` is enabled (keeping `Options` `==`-comparable), draw
+     seeded `1..avail` read chunk boundaries from stream-isolated `dstFaultRand`
+     across TCP (`dstWireEnd`), `AF_UNIX` `"unix"` (`SOCK_STREAM`), and anonymous
+     pipes / named FIFOs (`dstPipeEnd`), preserving FIFO byte order
+     (`DST-NET-FIFO`), `PIPE_BUF` write atomicity, and `MSG_PEEK` non-consumption
+     while exercising partial-read framing paths.
+5. **Storage tail-latency jitter & clean page-cache eviction (`SlowDiskJitter`, `EvictCache`, `EvictCacheFile`):**
+   - Add `SlowDiskJitter(host, perOp, jitter)` extending per-host `SlowDisk` /
+     `UnslowDisk` policy with seeded `[0, jitter)` virtual delay draws from
+     `dstFaultRand` outside `dstFS.mu` (mirroring `LinkConfig.Jitter`).
+   - Add `EvictCache(host)` and host-root-anchored `EvictCacheFile(host, path)`
+     evicting clean synced 4 KiB pages so any pending `CorruptFile` platter
+     bit-rot (`node.rot`) reloads into live `node.data` and `node.synced.pages`
+     without requiring a `CrashHost` reboot, while leaving dirty unsynced pages
+     untouched (`DST-FAULT-SOUND`).
 
 ## References
 

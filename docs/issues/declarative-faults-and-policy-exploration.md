@@ -1,9 +1,10 @@
 # Declarative fault orchestration and seeded fault exploration (`Options.Faults`, `Options.FaultPolicy`, `Failure.Faults`)
 
-**Lands:** pending feature — `godst` fault-orchestration L4 track (follows the
-L3 fault-primitives completion track in
+**Lands:** pending feature — `godst` fault-orchestration L4 track (follows
+chunks 14–16 in [virtual-process-signals.md](virtual-process-signals.md) and
 [l3-gray-and-resource-faults.md](l3-gray-and-resource-faults.md) so the
-declarative `Fault` / `FaultPolicy` surface covers the complete L3 vocabulary).
+declarative `Fault` / `FaultPolicy` surface covers the complete L3 and signal
+fault vocabulary).
 
 ## Context
 
@@ -27,11 +28,12 @@ capture a discovered fault scenario as a replayable declarative configuration.
 
 1. **Declarative fault specification (`Options.Faults []Fault`) across `RunWith`/`TestWith`/`World`/`WorldTest`/`ExploreWith`/`ExploreTest`:**
    - Represent each fault as a concrete `{Kind, Victim, Activation}` record
-     spanning all L3 axes (network partition/reset/link-policy/stream-short-read,
+     spanning all L3 and signal axes (network partition/reset/link-policy/stream-short-read,
      disk `EIO`/writeback/ENOSPC/latency+jitter/bit-rot/cache-eviction, clock
-     step/drift, process/host crash, allocation-budget `OOM`, scheduling
-     `Straggle`, and virtual-time `PauseProcess`/`PauseHost`) without changing
-     the targeting or replay contract (`DST-FAULT-NONFORECLOSE`).
+     step/drift, process/host crash, virtual process signals `SignalProcess`,
+     allocation-budget `OOM`, scheduling `Straggle*`, and virtual-time
+     `PauseProcess`/`PauseHost`) without changing the targeting or replay
+     contract (`DST-FAULT-NONFORECLOSE`).
    - Support deterministic activation schedules: immediate, after a virtual
      duration, bounded between two virtual times, or on the *N*th matching seam
      event.

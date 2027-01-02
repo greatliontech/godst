@@ -1,8 +1,8 @@
 # Declarative sub-host process UTS and root-directory overrides (`ProcessConfig.Hostname` / `RootDir`)
 
-**Lands:** deferred until triggered by user if a co-pod container workload
-requires distinct hostnames or chroot trees on a shared host filesystem
-(user-authorized deferral; zero retrofit — additive fields on `ProcessConfig`).
+**Lands:** chunk 12 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md)
+(lands ahead of `AF_UNIX` in chunk 13 so filesystem `S_IFSOCK` socket binds and
+connects inherit per-invocation `RootDir` confinement on pass 1).
 
 ## Architectural stance: why kernel namespace syscalls stay out of scope
 
@@ -34,18 +34,20 @@ Therefore:
   remains deliberately out of scope (per-host VFS mount tables are modeled at the
   enclosing `Host` boundary).
 
-## Additive scope if triggered
+## Scope
 
-If a multi-container pod workload ever needs co-located processes on the **same**
-`Host` (sharing a volume or loopback) to observe different UTS hostnames or
-container-private root views alongside a shared volume path, extend `ProcessConfig`
-declaratively rather than modeling namespace syscalls:
+Co-located processes on the **same** `Host` (sharing a volume or loopback) that
+require distinct UTS hostnames or container-private root views configure
+`ProcessConfig` declaratively rather than calling kernel namespace syscalls:
 
 1. **`ProcessConfig.Hostname string`:** Optional per-process-invocation UTS override
    returned by `os.Hostname()` for goroutines in that invocation (`""` inherits the
-   enclosing `Host`'s hostname, preserving current behavior).
-2. **`ProcessConfig.RootDir string`:** Optional host-absolute directory acting as `/`
-   for path resolution inside that process invocation (reusing `os.Root`'s
-   `..`-clamped / escape-safe path walk logic over the host's `dstFSDisk` tree), or
-   explicit bind-subdir mounts from the host tree, while sharing underlying inode
-   durability and `CrashHost` power-loss fate with the enclosing `Host`.
+   enclosing `Host`'s hostname, preserving current behavior while keeping `Sim-DNS`
+   scoped to host-level network identities).
+2. **`ProcessConfig.RootDir string`:** Optional host-absolute existing directory on
+   the enclosing `Host` acting as `/` (`RESOLVE_IN_ROOT` `(vfsmount, dentry)`
+   confinement ceiling in `dstNameiLocked` and initial `cwd`) for all VFS and
+   filesystem `AF_UNIX` path operations inside that process invocation, reporting
+   root-relative paths from `Getwd()`, `/proc/<pid>/fd/<vfd>` `readlink`, and
+   `/proc/<pid>/mounts` & `mountinfo` while sharing underlying inode durability and
+   `CrashHost` power-loss fate with the enclosing `Host`.
