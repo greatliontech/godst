@@ -1,9 +1,9 @@
 # Network fidelity and `Sim-DNS`: concrete `*net.TCPConn`, post-`FIN` delayed `RST`, `MSG_PEEK`, `x/net/quic` UDP polish, and declared-host DNS
 
-**Lands:** chunks 10–11 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md)
-(zero changes to `api/go1-godst.txt`; retires `net-first-write-after-fin` from
-conformance and eliminates remaining downstream `//go:build ... !dst` network
-shims).
+**Lands:** chunks 10 through 14 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md).
+Zero changes to `api/go1-godst.txt` are required. Retires `net-first-write-after-fin`
+and `udp-file-fenced` from conformance and removes remaining downstream
+`//go:build ... !dst` network shims.
 
 ## Context
 

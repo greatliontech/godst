@@ -1,7 +1,7 @@
 # Simulated local IPC: Unix domain sockets (`unix` / `unixpacket` / `unixgram`), named FIFO (`S_IFIFO`) stream I/O, and pipe virtual FDs
 
-**Lands:** chunks 7 and 13 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md)
-(zero changes to `testing/simulation`'s exported API for local IPC).
+**Lands:** chunks 7, 16, and 17 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md).
+Zero changes to `testing/simulation`'s exported API are required for local IPC.
 
 ## Context
 

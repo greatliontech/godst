@@ -1,8 +1,8 @@
 # Declarative sub-host process UTS and root-directory overrides (`ProcessConfig.Hostname` / `RootDir`)
 
-**Lands:** chunk 12 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md)
-(lands ahead of `AF_UNIX` in chunk 13 so filesystem `S_IFSOCK` socket binds and
-connects inherit per-invocation `RootDir` confinement on pass 1).
+**Lands:** chunk 15 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md).
+This chunk lands ahead of `AF_UNIX` in chunk 16 so filesystem `S_IFSOCK` socket
+binds and connects inherit per-invocation `RootDir` confinement on pass 1.
 
 ## Architectural stance: why kernel namespace syscalls stay out of scope
 

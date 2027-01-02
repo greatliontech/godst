@@ -1,10 +1,10 @@
 # Declarative fault orchestration and seeded fault exploration (`Options.Faults`, `Options.FaultPolicy`, `Failure.Faults`)
 
-**Lands:** pending feature — `godst` fault-orchestration L4 track (follows
-chunks 14–16 in [virtual-process-signals.md](virtual-process-signals.md) and
-[l3-gray-and-resource-faults.md](l3-gray-and-resource-faults.md) so the
-declarative `Fault` / `FaultPolicy` surface covers the complete L3 and signal
-fault vocabulary).
+**Lands:** pending feature in the `godst` fault-orchestration L4 track. Follows
+chunks 18 through 20 in [virtual-process-signals.md](virtual-process-signals.md)
+and [l3-gray-and-resource-faults.md](l3-gray-and-resource-faults.md) so the
+declarative `Fault` and `FaultPolicy` surface covers the complete L3 and signal
+fault vocabulary.
 
 ## Context
 

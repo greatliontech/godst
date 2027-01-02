@@ -1,9 +1,9 @@
 # Deterministic virtual process signals (`os/signal`, `SignalProcess`, and `syscall.Kill(pid, sig)`)
 
-**Lands:** chunk 14 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md)
-(lands ahead of L4 fault orchestration so graceful-termination signals compose
-with future `Options.Faults` / `FaultPolicy` timelines alongside `CrashProcess`
-and `CrashHost`).
+**Lands:** chunk 18 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md).
+This chunk lands ahead of L4 fault orchestration so graceful-termination signals
+compose with future `Options.Faults` and `FaultPolicy` timelines alongside
+`CrashProcess` and `CrashHost`.
 
 ## Context
 

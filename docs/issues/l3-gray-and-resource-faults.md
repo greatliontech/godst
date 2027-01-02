@@ -1,9 +1,9 @@
 # Remaining L3 fault axes: `OOM`, `Straggle`, `Pause*` virtual-time freeze, stream short-reads, and storage gray failures
 
-**Lands:** chunks 15 and 16 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md)
-(lands ahead of [declarative-faults-and-policy-exploration.md](declarative-faults-and-policy-exploration.md)
-so L4's declarative `Fault` / `FaultPolicy` algebra and shrinker cover the
-complete L3 and signal fault vocabulary).
+**Lands:** chunks 19 and 20 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md).
+These chunks land ahead of [declarative-faults-and-policy-exploration.md](declarative-faults-and-policy-exploration.md)
+so L4's declarative `Fault` and `FaultPolicy` algebra and shrinker cover the
+complete L3 and signal fault vocabulary.
 
 ## Context
 

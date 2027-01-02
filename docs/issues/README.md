@@ -9,9 +9,9 @@ resolved entry is deleted.
 
 ## Open
 
-- **remaining L3 fault primitives (`OOM`, `Straggle*`, `PauseProcess`/`PauseHost`, stream `ShortRead`, `SlowDiskJitter`, `EvictCache`/`EvictCacheFile`)** —
-  Lands: chunks 15 and 16 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md)
-  (ahead of L4 fault orchestration). Completes per-invocation allocation-budget
+- **remaining L3 fault primitives: `OOM`, `Straggle*`, `PauseProcess`/`PauseHost`, stream `ShortRead`, `SlowDiskJitter`, and `EvictCache`/`EvictCacheFile`**:
+  Lands: chunks 19 and 20 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md),
+  ahead of L4 fault orchestration. Completes per-invocation allocation-budget
   `OOM` self-crash (`ProcessConfig.MemoryLimit` and `LimitProcessMemory`),
   `StraggleProcess`/`StraggleHost` runnable-priority floor, virtual-time
   process/host freeze (`PauseProcess` / `PauseHost` advancing universe virtual
@@ -43,8 +43,8 @@ resolved entry is deleted.
   pinning with deferred final diagnostics, sound `-race` TSan boundaries, and
   deterministic `MaxShrinkTrials` convergence reporting. See
   [failure-shrinking.md](failure-shrinking.md).
-- **deterministic virtual process signals (`os/signal`, `SignalProcess`, `syscall.Kill(pid, sig)`)** —
-  Lands: chunk 14 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md).
+- **deterministic virtual process signals: `os/signal`, `SignalProcess`, and `syscall.Kill(pid, sig)`**:
+  Lands: chunk 18 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md).
   Models per-`(host, procSlot)` virtual signal tables for in-bubble `os/signal`
   without mutating host `rt_sigaction` state, plus `simulation.SignalProcess`
   and namespace-scoped `syscall.Kill(pid, sig)` / `SYS_KILL` / `SYS_TGKILL` for
@@ -66,16 +66,16 @@ resolved entry is deleted.
   holding `vfsmount` refcounts across `close(fd)` under DPOR and server
   `CrashProcess -> ECONNABORTED / ENOTCONN` recovery via `MNT_DETACH`. See
   [simulated-fuse.md](simulated-fuse.md).
-- **simulated local IPC (`AF_UNIX` `unix` / `unixpacket` / `unixgram`, `@abstract`, `SO_PEERCRED`, `SCM_RIGHTS`, `socketpair`, named FIFO `S_IFIFO` stream I/O, and pipe virtual FDs)** —
-  Lands: chunks 7 and 13 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md).
+- **simulated local IPC: `AF_UNIX` `unix` / `unixpacket` / `unixgram`, `@abstract`, `SO_PEERCRED`, `SCM_RIGHTS`, `socketpair`, named FIFO `S_IFIFO` stream I/O, and pipe virtual FDs**:
+  Lands: chunks 7, 16, and 17 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md).
   Models stream, seqpacket, and datagram Unix domain sockets returning concrete
   `*net.UnixConn`/`*net.UnixListener` over per-host VFS `ModeSocket` entries and
   abstract `@name` namespaces (plus `SO_PEERCRED`, `SCM_RIGHTS`, and
   `socketpair`), POSIX reader/writer rendezvous stream I/O on `ModeNamedPipe`
   VFS entries, and pipe virtual FDs (`(*os.File).Fd()` + `SYS_PIPE`/`SYS_PIPE2`,
   retiring `pipe-fd-fenced`). See [unix-domain-sockets.md](unix-domain-sockets.md).
-- **network fidelity and `Sim-DNS` (`*net.TCPConn`, post-`FIN` delayed `RST`, `MSG_PEEK`, `x/net/quic` UDP OOB, declared-host DNS)** —
-  Lands: chunks 10–11 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md).
+- **network fidelity and `Sim-DNS`: `*net.TCPConn`, post-`FIN` delayed `RST`, `MSG_PEEK`, `x/net/quic` UDP OOB, and declared-host DNS**:
+  Lands: chunks 10 through 14 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md).
   Attaches simulated TCP state out-of-line on `netFD` to return concrete
   `*net.TCPConn`/`*net.TCPListener` (`DialTCP`/`ListenTCP`), models 1-RTT
   post-`FIN` `RST` delivery (retiring `net-first-write-after-fin`), adds
@@ -88,10 +88,10 @@ resolved entry is deleted.
   `pread`/`pwrite` + `fdatasync` + `FADV_DONTNEED`; user-authorized deferral;
   zero retrofit to existing `testing/simulation` signatures or filesystem
   consumers). See [raw-and-zoned-block-devices.md](raw-and-zoned-block-devices.md).
-- **declarative sub-host process UTS and root-directory overrides (`ProcessConfig.Hostname` / `RootDir`)** —
-  Lands: chunk 12 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md)
-  (ahead of `AF_UNIX` so filesystem `S_IFSOCK` sockets inherit per-invocation
-  `RootDir` `RESOLVE_IN_ROOT` confinement on pass 1). Adds optional
+- **declarative sub-host process UTS and root-directory overrides (`ProcessConfig.Hostname` / `RootDir`)**:
+  Lands: chunk 15 of [../plans/dst-20-posix-vfs.md](../plans/dst-20-posix-vfs.md),
+  ahead of `AF_UNIX` so filesystem `S_IFSOCK` sockets inherit per-invocation
+  `RootDir` `RESOLVE_IN_ROOT` confinement on pass 1. Adds optional
   `ProcessConfig.Hostname` and `ProcessConfig.RootDir` overrides for co-pod
   multi-container workloads sharing a simulated `Host` filesystem and loopback.
   See [sub-host-process-uts-and-rootdir.md](sub-host-process-uts-and-rootdir.md).
